@@ -13,6 +13,7 @@ import json
 import time
 from pathlib import Path
 from datetime import datetime, timedelta, time as dtime
+from typing import Tuple
 
 CONFIG_DIR = Path("/home/matth/Documents/TheMeteo/frequencyconf")
 CONFIG_PATH = CONFIG_DIR / "freq.conf"
@@ -22,6 +23,32 @@ STATUS_PATH = CONFIG_DIR / "status.json"
 SYSFS_CPU_FREQ_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_max_freq"
 SYSFS_CPU_INFO_MAX_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq"
 RAPL_PL1_PATH = Path("/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw")
+
+try:
+    sys.path.insert(0, str(CONFIG_DIR))
+    from cpu_freq_daemon import detect_cpu_hardware, detect_max_hardware_power_w
+except Exception:
+    detect_cpu_hardware = None
+    detect_max_hardware_power_w = None
+
+
+def get_detected_max_power_w() -> Tuple[float, str]:
+    """Récupère la puissance max matérielle détectée depuis status.json ou sysfs."""
+    if STATUS_PATH.exists():
+        try:
+            with open(STATUS_PATH, "r", encoding="utf-8") as f:
+                sdata = json.load(f)
+            if "hw_max_power_w" in sdata:
+                return float(sdata["hw_max_power_w"]), sdata.get("hw_max_power_source", "Détectée")
+        except Exception:
+            pass
+    if detect_cpu_hardware:
+        try:
+            info = detect_cpu_hardware()
+            return float(info.get("max_power_w", 253.0)), info.get("max_power_source", "Détectée")
+        except Exception:
+            pass
+    return 253.0, "Défaut"
 
 
 def get_hw_max_freq_ghz() -> float:
@@ -128,6 +155,7 @@ def cmd_status():
     epp = sdata.get("current_epp", "balance_performance")
     boost_enabled = sdata.get("boost_enabled", True)
 
+    hw_max_w, hw_max_src = get_detected_max_power_w()
     hw_max = get_hw_max_freq_ghz()
     cur_freq = get_current_scaling_max_ghz()
     power_w = sdata.get("current_power_w", get_current_rapl_limit_w())
@@ -141,12 +169,13 @@ def cmd_status():
     print("=" * 72)
     print(f"🧠 Processeur détecté            : {cpu_model}")
     print(f"⚙️  Pilote / Backend matériel     : {power_backend}")
+    print(f"⚡ Puissance maximale matérielle : {hw_max_w:.0f} W ({hw_max_src})")
     print(f"🖥️  Fréquence maximale matérielle : {hw_max:.2f} GHz")
     if rapl_writable:
-        print(f"⚡ Enveloppe de puissance (RAPL)  : {power_w:.0f} W (Max: 253 W) -> {target_lbl}")
+        print(f"⚡ Enveloppe de puissance (RAPL)  : {power_w:.0f} W (Stock: {hw_max_w:.0f} W) -> {target_lbl}")
     else:
         boost_badge = "ON (Turbo actif)" if boost_enabled else "OFF (Éco Nuit hors-Turbo)"
-        print(f"⚡ Consigne de puissance ({cpu_vendor})    : {power_w:.0f} W -> {target_lbl}")
+        print(f"⚡ Consigne de puissance ({cpu_vendor})    : {power_w:.0f} W (Stock: {hw_max_w:.0f} W) -> {target_lbl}")
         print(f"🔋 Profil P-State / Turbo        : EPP={epp} | Core Boost={boost_badge}")
     print(f"🎯 Horloge processeur autorisée  : Jusqu'à {cur_freq:.2f} GHz")
     print("-" * 72)
@@ -160,7 +189,7 @@ def cmd_status():
             if expires_at and now_ts < expires_at:
                 rem_str = format_remaining_time(expires_at - now_ts)
                 exp_iso = data.get("expires_at_iso", "inconnu")
-                tval = data.get("target_power") or data.get("target_freq") or "253W"
+                tval = data.get("target_power") or data.get("target_freq") or f"{hw_max_w:.0f}W"
                 print("🔥 DÉROGATION MANUELLE ACTIVE (TÂCHE DE FOND) :")
                 print(f"   • Puissance maintenue          : {tval} (Plein régime)")
                 print(f"   • Veille automatique du PC    : ⛔ STRICTEMENT INTERDITE jusqu'à {exp_iso}")
@@ -173,7 +202,7 @@ def cmd_status():
         print("🌱 Dérogation manuelle            : Inactive (Mode automatique actif)")
         if user_active:
             print(f"👤 Statut utilisateur             : 🟢 PRÉSENT AU PC (Inactivité: {format_remaining_time(uidle)})")
-            print("   • Régime appliqué              : ⚡ 253W DÉBRIDÉ MAXIMUM (Pleine puissance)")
+            print(f"   • Régime appliqué              : ⚡ {hw_max_w:.0f}W DÉBRIDÉ MAXIMUM (Pleine puissance)")
         else:
             print(f"👤 Statut utilisateur             : 💤 ABSENT (Inactivité: {format_remaining_time(uidle)} >= 60s)")
             print(f"   • Régime appliqué              : 📋 PLANNING D'ABSENCE ({target_lbl})")
@@ -212,8 +241,9 @@ def cmd_boost(args):
         json.dump(override_data, f, indent=2)
 
     hw_max = get_hw_max_freq_ghz()
+    hw_max_w, _ = get_detected_max_power_w()
     print("=" * 72)
-    print(f"🚀 [BOOST CPU & TÂCHE DE FOND ACTIVÉ] Débridage maximal à 253 Watts ({hw_max:.2f} GHz) !")
+    print(f"🚀 [BOOST CPU & TÂCHE DE FOND ACTIVÉ] Débridage maximal à {hw_max_w:.0f} Watts ({hw_max:.2f} GHz) !")
     print("🛡️  Mise en veille du PC : ⛔ FORMELLEMENT INTERDITE pendant toute la durée.")
     print(f"⏱️  Durée : {duration_str} | Fin prévue à : {expires_dt.strftime('%H:%M:%S')}")
     print(f"ℹ️  À la seconde de fin ({expires_dt.strftime('%H:%M:%S')}), la veille reprendra et le CPU se calera sur le planning.")
@@ -258,9 +288,10 @@ def cmd_restore():
     if OVERRIDE_PATH.exists():
         try:
             OVERRIDE_PATH.unlink()
+            hw_max_w, _ = get_detected_max_power_w()
             print("=" * 72)
             print("🔄 [DÉROGATION ANNULÉE] Tâche de fond terminée.")
-            print("   • Le mode automatique (253W si actif / planning en absence) est rétabli.")
+            print(f"   • Le mode automatique ({hw_max_w:.0f}W si actif / planning en absence) est rétabli.")
             print("   • L'autorisation de veille pour themeteo-rtcwake est débloquée immédiatement.")
             print("=" * 72)
         except Exception as e:
@@ -270,19 +301,20 @@ def cmd_restore():
 
 
 def print_help():
-    print("""Usage : frequencyconf <commande> [options]
+    hw_max_w, _ = get_detected_max_power_w()
+    print(f"""Usage : frequencyconf <commande> [options]
 
 Commandes :
   status                   Affiche la puissance actuelle, le planning et la dérogation en cours
-  boost [durée]            Maintient 253W ET interdit la veille (défaut : 1h, ex: 30m, 2h, 4h)
+  boost [durée]            Maintient la puissance maximale ({hw_max_w:.0f}W) ET interdit la veille (défaut : 1h, ex: 30m, 2h, 4h)
   max [durée]              Synonyme de 'boost'
   set <valeur> [durée]     Fixe une puissance spécifique et interdit la veille (ex: frequencyconf set 65W 2h)
   restore / reset          Annule immédiatement la dérogation (réautorise la veille et reprend l'auto)
   help                     Affiche cette aide
 
 Exemples :
-  frequencyconf status     # Vérifie l'état actuel (253W actif ou planning d'absence)
-  frequencyconf boost      # Maintient le PC à fond (253W) sans jamais dormir pendant 1 heure
+  frequencyconf status     # Vérifie l'état actuel ({hw_max_w:.0f}W actif ou planning d'absence)
+  frequencyconf boost      # Maintient le PC à fond ({hw_max_w:.0f}W) sans jamais dormir pendant 1 heure
   frequencyconf boost 3h   # Idem pendant 3 heures (pour un gros encodage ou compilation)
   frequencyconf restore    # Annule le boost : veille autorisée et retour au planning
 """)

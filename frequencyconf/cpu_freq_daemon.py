@@ -13,6 +13,7 @@ import sys
 import glob
 import time
 import json
+import re
 import shutil
 import signal
 import logging
@@ -39,7 +40,6 @@ SYSFS_PLATFORM_CHOICES_PATH = Path("/sys/firmware/acpi/platform_profile_choices"
 RAPL_DIR = Path("/sys/class/powercap/intel-rapl:0")
 PL1_PATH = RAPL_DIR / "constraint_0_power_limit_uw"
 PL2_PATH = RAPL_DIR / "constraint_1_power_limit_uw"
-STOCK_POWER_UW = 253_000_000  # 253 Watts
 
 # État interne mémorisé pour les processeurs AMD sans lecture directe de limite RAPL
 _LAST_APPLIED_STATE: Dict[str, Any] = {
@@ -59,6 +59,110 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S"
 )
 logger = logging.getLogger("cpu_freq_daemon")
+
+
+def detect_max_hardware_power_w(cpu_hw: Dict[str, Any]) -> Tuple[float, str]:
+    """
+    Détecte la puissance maximale physique / TDP du processeur lorsque disponible :
+    1. Mesure via RAPL sysfs (constraint_*_max_power_uw et constraint_*_power_limit_uw).
+    2. Mesure via AMD ryzenadj (si installé).
+    3. Mesure via capteurs hwmon power1_cap_max / power1_max.
+    4. Heuristique basée sur la spécification TDP officielle du modèle CPU (AMD Ryzen U/H/X, Intel N/U/P/H/K).
+    5. Fallback par défaut sécurisé (65W ou 45W).
+    """
+    vendor = cpu_hw.get("vendor", "Generic")
+    model = cpu_hw.get("model_name", "")
+
+    # 1. RAPL sysfs (Intel & AMD si supporté)
+    rapl_vals = []
+    for p in glob.glob("/sys/class/powercap/intel-rapl:0/constraint_*_max_power_uw"):
+        try:
+            v = int(Path(p).read_text().strip())
+            if v > 0:
+                name_file = Path(p.replace("max_power_uw", "name"))
+                c_name = name_file.read_text().strip() if name_file.exists() else "power"
+                rapl_vals.append((v / 1_000_000, f"RAPL {c_name} max"))
+        except Exception:
+            pass
+
+    # N'inspecte power_limit_uw que sur Intel ou si RAPL est réellement inscriptible
+    if vendor == "Intel" or cpu_hw.get("rapl_writable"):
+        for p in glob.glob("/sys/class/powercap/intel-rapl:0/constraint_*_power_limit_uw"):
+            try:
+                v = int(Path(p).read_text().strip())
+                if v > 0:
+                    name_file = Path(p.replace("power_limit_uw", "name"))
+                    c_name = name_file.read_text().strip() if name_file.exists() else "power"
+                    rapl_vals.append((v / 1_000_000, f"RAPL {c_name} limit"))
+            except Exception:
+                pass
+
+    if rapl_vals:
+        best_w, best_src = max(rapl_vals, key=lambda x: x[0])
+        if best_w >= 10.0:
+            return round(best_w, 1), f"Matériel {best_src} ({best_w:.0f}W)"
+
+    # 2. AMD RyzenAdj (si disponible)
+    ryzenadj_bin = cpu_hw.get("ryzenadj_bin") or shutil.which("ryzenadj")
+    if ryzenadj_bin:
+        try:
+            res = subprocess.run([ryzenadj_bin, "-i"], capture_output=True, text=True, timeout=2.0)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    if any(k in line for k in ("fast-limit", "stapm-limit", "slow-limit")):
+                        m = re.search(r"\|\s*([0-9]+\.?[0-9]*)\s*\|", line)
+                        if m:
+                            val = float(m.group(1))
+                            if val > 1000:
+                                val /= 1000.0
+                            if 5.0 <= val <= 250.0:
+                                return round(val, 1), f"AMD RyzenAdj SMU ({val:.0f}W)"
+        except Exception:
+            pass
+
+    # 3. Hwmon power caps
+    for p in glob.glob("/sys/class/hwmon/hwmon*/power1_cap_max") + glob.glob("/sys/class/hwmon/hwmon*/power1_max"):
+        try:
+            v = int(Path(p).read_text().strip())
+            if v > 0:
+                val = v / 1_000_000
+                if 5.0 <= val <= 500.0:
+                    return round(val, 1), f"Hwmon power cap ({val:.0f}W)"
+        except Exception:
+            pass
+
+    # 4. Heuristiques basées sur le modèle CPU et son enveloppe TDP constructeur
+    m_lower = model.lower()
+    if vendor == "AMD" or "ryzen" in m_lower:
+        if re.search(r"\b\d{4,5}u\b", m_lower):
+            return 25.0, "Spécification AMD Ryzen U-Series (TDP 15-25W)"
+        if re.search(r"\b\d{4,5}(h|hs|hx)\b", m_lower):
+            return 54.0, "Spécification AMD Ryzen H-Series (TDP 45-54W)"
+        if re.search(r"\b\d{4,5}g\b", m_lower):
+            return 65.0, "Spécification AMD Ryzen Desktop APU (TDP 65W)"
+        if re.search(r"\b\d{4,5}x3d\b", m_lower):
+            return 120.0, "Spécification AMD Ryzen X3D (TDP 120W)"
+        if re.search(r"\b\d{4,5}x\b", m_lower):
+            return 105.0, "Spécification AMD Ryzen X-Series (TDP 105W)"
+        return 45.0, "Spécification AMD Ryzen par défaut (45W)"
+    elif vendor == "Intel" or "intel" in m_lower:
+        if re.search(r"\b(n100|n95|n97|n200|n300|n305)\b", m_lower):
+            return 15.0, "Spécification Intel N-Series Alder Lake-N (TDP 6-15W)"
+        if re.search(r"\b(n5105|n5095|j4125|j6412)\b", m_lower):
+            return 15.0, "Spécification Intel Celeron/Pentium (TDP 10-15W)"
+        if re.search(r"\b\d{4,5}(k|kf|ks)\b", m_lower):
+            return 253.0, "Spécification Intel K-Series Desktop MTP (253W)"
+        if re.search(r"\b\d{4,5}u\b", m_lower):
+            return 25.0, "Spécification Intel Mobile U-Series (TDP 15-25W)"
+        if re.search(r"\b\d{4,5}p\b", m_lower):
+            return 35.0, "Spécification Intel Mobile P-Series (TDP 28-35W)"
+        if re.search(r"\b\d{4,5}h\b", m_lower):
+            return 65.0, "Spécification Intel Mobile H-Series (TDP 45-65W)"
+        if re.search(r"\b\d{4,5}\b", m_lower):
+            return 65.0, "Spécification Intel Desktop non-K (TDP 65W)"
+        return 65.0, "Spécification Intel par défaut (65W)"
+
+    return 65.0, "Défaut générique (65W)"
 
 
 def detect_cpu_hardware() -> Dict[str, Any]:
@@ -127,7 +231,7 @@ def detect_cpu_hardware() -> Dict[str, Any]:
     else:
         primary_backend = f"CPUFreq ({scaling_driver})"
 
-    return {
+    info = {
         "vendor": vendor,
         "model_name": model_name,
         "scaling_driver": scaling_driver,
@@ -138,6 +242,11 @@ def detect_cpu_hardware() -> Dict[str, Any]:
         "has_boost_ctrl": has_boost_ctrl,
         "primary_backend": primary_backend
     }
+
+    max_w, max_src = detect_max_hardware_power_w(info)
+    info["max_power_w"] = max_w
+    info["max_power_source"] = max_src
+    return info
 
 
 def parse_time_str(t_str: str) -> dtime:
@@ -154,14 +263,14 @@ def is_time_in_range(start: dtime, end: dtime, current: dtime) -> bool:
         return current >= start or current < end
 
 
-def parse_target_val(val_str: str, hardware_max_khz: int) -> Tuple[str, float, str]:
+def parse_target_val(val_str: str, hardware_max_khz: int, max_stock_w: float = 253.0) -> Tuple[str, float, str]:
     """
     Parse une consigne en puissance (Watts) ou fréquence (kHz).
     Retourne : (mode, valeur, label_propre)
     """
     s = str(val_str).strip().lower()
     if s in ("max", "default", "unlimited", "stock", "boost"):
-        return "power", 253.0, "253W (Max Stock)"
+        return "power", max_stock_w, f"{max_stock_w:.0f}W (Max Stock)"
 
     if s.endswith("w") or s.endswith("watt") or s.endswith("watts"):
         clean_w = float(s.replace("watts", "").replace("watt", "").replace("w", "").strip())
@@ -178,12 +287,12 @@ def parse_target_val(val_str: str, hardware_max_khz: int) -> Tuple[str, float, s
 
     try:
         val = float(s)
-        if val <= 300:
+        if val <= max(350, max_stock_w + 50):
             return "power", val, f"{val:.0f}W"
         else:
             return "freq", val, f"{val / 1_000_000:.2f}GHz"
     except Exception:
-        return "power", 253.0, "253W (Max Stock)"
+        return "power", max_stock_w, f"{max_stock_w:.0f}W (Max Stock)"
 
 
 def get_hardware_max_freq_khz() -> int:
@@ -559,10 +668,11 @@ def get_current_power_limit_w(cpu_hw: Optional[Dict[str, Any]] = None) -> float:
                 return int(f.read().strip()) / 1_000_000
         except Exception:
             pass
-    return float(_LAST_APPLIED_STATE.get("power_w", 253.0))
+    fallback_w = cpu_hw.get("max_power_w", 253.0) if cpu_hw else 253.0
+    return float(_LAST_APPLIED_STATE.get("power_w", fallback_w))
 
 
-def load_config(config_file: Path, hardware_max_khz: int) -> List[Tuple[dtime, dtime, str, float, str]]:
+def load_config(config_file: Path, hardware_max_khz: int, max_stock_w: float = 253.0) -> List[Tuple[dtime, dtime, str, float, str]]:
     """
     Lit et parse freq.conf (planning d'absence uniquement).
     Retourne la liste des règles : [(start, end, mode, val, label)]
@@ -571,8 +681,8 @@ def load_config(config_file: Path, hardware_max_khz: int) -> List[Tuple[dtime, d
     if not config_file.exists():
         t_night_start = dtime(21, 0)
         t_night_end = dtime(7, 0)
-        rules.append((t_night_start, t_night_end, "power", 45.0, "45W (Nuit)"))
-        rules.append((t_night_end, t_night_start, "power", 65.0, "65W (Jour)"))
+        rules.append((t_night_start, t_night_end, "power", min(45.0, max_stock_w), "Nuit"))
+        rules.append((t_night_end, t_night_start, "power", min(65.0, max_stock_w), "Jour"))
         return rules
 
     try:
@@ -588,7 +698,7 @@ def load_config(config_file: Path, hardware_max_khz: int) -> List[Tuple[dtime, d
                         start_str, end_str = key.split("-")
                         start_t = parse_time_str(start_str)
                         end_t = parse_time_str(end_str)
-                        rmode, rval, rlabel = parse_target_val(val, hardware_max_khz)
+                        rmode, rval, rlabel = parse_target_val(val, hardware_max_khz, max_stock_w=max_stock_w)
                         rules.append((start_t, end_t, rmode, rval, rlabel))
                     except Exception as ex:
                         logger.error(f"Erreur de syntaxe sur la ligne '{line}' : {ex}")
@@ -596,13 +706,13 @@ def load_config(config_file: Path, hardware_max_khz: int) -> List[Tuple[dtime, d
         logger.error(f"Impossible de lire le fichier de config {config_file} : {e}")
 
     if not rules:
-        rules.append((dtime(21, 0), dtime(7, 0), "power", 45.0, "45W"))
-        rules.append((dtime(7, 0), dtime(21, 0), "power", 65.0, "65W"))
+        rules.append((dtime(21, 0), dtime(7, 0), "power", min(45.0, max_stock_w), "45W"))
+        rules.append((dtime(7, 0), dtime(21, 0), "power", min(65.0, max_stock_w), "65W"))
 
     return rules
 
 
-def check_override(hw_max_khz: int) -> Optional[Dict[str, Any]]:
+def check_override(hw_max_khz: int, max_stock_w: float = 253.0) -> Optional[Dict[str, Any]]:
     """Vérifie si une dérogation temporaire existe et est encore active."""
     if not OVERRIDE_PATH.exists():
         return None
@@ -623,7 +733,7 @@ def check_override(hw_max_khz: int) -> Optional[Dict[str, Any]]:
             return None
 
         target_str = data.get("target_power") or data.get("target_freq") or "max"
-        mode, val, label = parse_target_val(target_str, hw_max_khz)
+        mode, val, label = parse_target_val(target_str, hw_max_khz, max_stock_w=max_stock_w)
         remaining_sec = max(0, int(expires_at - now_ts)) if expires_at is not None else -1
         inhibit_sleep = data.get("inhibit_sleep", True)
 
@@ -666,6 +776,8 @@ def write_status_file(
             "scaling_driver": cpu_hw.get("scaling_driver", "unknown"),
             "power_backend": cpu_hw.get("primary_backend", "CPUFreq"),
             "rapl_writable": cpu_hw.get("rapl_writable", False),
+            "hw_max_power_w": cpu_hw.get("max_power_w", 253.0),
+            "hw_max_power_source": cpu_hw.get("max_power_source", "Défaut"),
             "current_mode": current_mode,
             "current_target_label": current_label,
             "current_power_w": power_w,
@@ -700,12 +812,14 @@ def run_daemon():
         sys.exit(1)
 
     cpu_hw = detect_cpu_hardware()
+    max_stock_w = cpu_hw.get("max_power_w", 253.0)
+    _LAST_APPLIED_STATE["power_w"] = max_stock_w
     daemon_start_ts = time.time()
     running = True
 
     def _sig_handler(sig, frame):
-        logger.info("Signal d'arrêt reçu, restauration de la puissance stock débridée...")
-        apply_power_limit(253.0, "restauration stock", cpu_hw=cpu_hw)
+        logger.info(f"Signal d'arrêt reçu, restauration de la puissance stock débridée ({max_stock_w:.0f}W)...")
+        apply_power_limit(max_stock_w, "restauration stock", cpu_hw=cpu_hw)
         sys.exit(0)
 
     signal.signal(signal.SIGINT, _sig_handler)
@@ -715,6 +829,7 @@ def run_daemon():
     logger.info("🚀 DÉMARRAGE DU DAEMON CPU (Compatible Intel & AMD — Desktop & Serveur)")
     logger.info(f"🧠 Processeur détecté : {cpu_hw['model_name']} ({cpu_hw['vendor']})")
     logger.info(f"⚙️  Pilote / Backend   : {cpu_hw['primary_backend']}")
+    logger.info(f"⚡ Puissance max stock : {max_stock_w:.0f} W ({cpu_hw.get('max_power_source', 'Détectée')})")
     logger.info(f"📁 Planning d'absence : {CONFIG_PATH}")
     logger.info(f"🔥 Dérogations       : {OVERRIDE_PATH}")
     logger.info("==============================================================================")
@@ -725,7 +840,7 @@ def run_daemon():
 
     while running:
         hw_max_khz = get_hardware_max_freq_khz()
-        override_info = check_override(hw_max_khz)
+        override_info = check_override(hw_max_khz, max_stock_w=max_stock_w)
 
         # 1. Mesure adaptative de l'inactivité utilisateur (Desktop GNOME / Serveur SSH ou Headless)
         user_idle_sec = get_user_idle_seconds(daemon_start_ts=daemon_start_ts)
@@ -740,13 +855,13 @@ def run_daemon():
         elif user_active:
             # CAS 2 : Utilisateur présent au PC (ou session SSH active) -> DÉBRIDAGE SYSTÉMATIQUE
             target_mode = "power"
-            target_val = 253.0
-            target_label = f"UTILISATEUR ACTIF (Débridé Max - inactivité: {int(user_idle_sec)}s)"
+            target_val = max_stock_w
+            target_label = f"UTILISATEUR ACTIF ({max_stock_w:.0f}W Débridé - inactivité: {int(user_idle_sec)}s)"
         else:
             # CAS 3 : Utilisateur absent (> 60s sans activité) -> Application du planning freq.conf
-            rules = load_config(CONFIG_PATH, hw_max_khz)
+            rules = load_config(CONFIG_PATH, hw_max_khz, max_stock_w=max_stock_w)
             now_t = datetime.now().time()
-            sched_mode, sched_val, sched_label = "power", 65.0, "65W"
+            sched_mode, sched_val, sched_label = "power", min(65.0, max_stock_w), "65W"
             for start_t, end_t, rmode, rval, rlabel in rules:
                 if is_time_in_range(start_t, end_t, now_t):
                     sched_mode, sched_val, sched_label = rmode, rval, rlabel
