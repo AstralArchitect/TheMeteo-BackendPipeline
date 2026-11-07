@@ -87,6 +87,27 @@ def load_config() -> Dict[str, Any]:
     except Exception as e:
         logger.warning(f"Erreur de lecture de {CONFIG_PATH} : {e}")
 
+    # Synchronisation optionnelle avec le seuil d'inactivité de freq.conf si présent
+    freq_conf = Path("/home/matth/Documents/TheMeteo/frequencyconf/freq.conf")
+    if freq_conf.exists():
+        try:
+            with open(freq_conf, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("#") or not line:
+                        continue
+                    if "=" in line:
+                        k, v = [p.strip() for p in line.split("=", 1)]
+                        if k in ("idle_threshold_sec", "idle_threshold", "inactivity_threshold_sec"):
+                            s_val = v.lower().replace("s", "")
+                            if "m" in s_val:
+                                val_sec = int(float(s_val.replace("m", "")) * 60)
+                            else:
+                                val_sec = int(s_val)
+                            cfg["idle_threshold_sec"] = max(10, val_sec)
+        except Exception:
+            pass
+
     return cfg
 
 
@@ -316,6 +337,18 @@ def is_themeteo_pipeline_active() -> Tuple[bool, str]:
 def is_frequencyconf_boost_active() -> Tuple[bool, str]:
     """Vérifie si une tâche de fond débridée (frequencyconf boost) est active avec interdiction de veille."""
     override_path = Path("/home/matth/Documents/TheMeteo/frequencyconf/override.json")
+    status_path = Path("/home/matth/Documents/TheMeteo/frequencyconf/status.json")
+
+    max_pwr_str = ""
+    if status_path.exists():
+        try:
+            with open(status_path, "r", encoding="utf-8") as f:
+                st_data = json.load(f)
+            if "hw_max_power_w" in st_data:
+                max_pwr_str = f"{float(st_data['hw_max_power_w']):.0f}W"
+        except Exception:
+            pass
+
     if override_path.exists():
         try:
             with open(override_path, "r", encoding="utf-8") as f:
@@ -324,7 +357,9 @@ def is_frequencyconf_boost_active() -> Tuple[bool, str]:
             now_ts = time.time()
             if expires_at and now_ts < expires_at:
                 rem_sec = max(0, int(expires_at - now_ts))
-                tval = data.get("target_power") or data.get("target_freq") or "253W"
+                tval = data.get("target_power") or data.get("target_freq") or max_pwr_str or "Max"
+                if tval == "max":
+                    tval = f"{max_pwr_str or 'Max'} (Plein régime)"
                 return True, f"Tâche de fond débridée en cours ({tval}, encore {rem_sec}s jusqu'à {data.get('expires_at_iso')}) — Veille interdite"
         except Exception:
             pass
@@ -699,7 +734,7 @@ def run_daemon():
         idle_threshold_sec=initial_cfg["idle_threshold_sec"],
         fast_idle_threshold_sec=initial_cfg["fast_idle_threshold_sec"]
     )
-    if init_has_sess and init_idle < 45.0:
+    if init_has_sess and init_idle < initial_cfg["idle_threshold_sec"]:
         tracker.human_present = True
 
     while running:
