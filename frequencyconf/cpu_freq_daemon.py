@@ -51,7 +51,8 @@ _LAST_APPLIED_STATE: Dict[str, Any] = {
 }
 
 # Délai d'inactivité avant de considérer l'utilisateur absent (en secondes)
-USER_ACTIVE_THRESHOLD_SEC = 60
+# 900 secondes = 15 minutes (identique au seuil bureautique themeteo-rtcwake)
+USER_ACTIVE_THRESHOLD_SEC = 900
 
 logging.basicConfig(
     level=logging.INFO,
@@ -672,18 +673,19 @@ def get_current_power_limit_w(cpu_hw: Optional[Dict[str, Any]] = None) -> float:
     return float(_LAST_APPLIED_STATE.get("power_w", fallback_w))
 
 
-def load_config(config_file: Path, hardware_max_khz: int, max_stock_w: float = 253.0) -> List[Tuple[dtime, dtime, str, float, str]]:
+def load_config(config_file: Path, hardware_max_khz: int, max_stock_w: float = 253.0) -> Tuple[List[Tuple[dtime, dtime, str, float, str]], int]:
     """
-    Lit et parse freq.conf (planning d'absence uniquement).
-    Retourne la liste des règles : [(start, end, mode, val, label)]
+    Lit et parse freq.conf (planning d'absence et seuil d'inactivité).
+    Retourne : (rules, idle_threshold_sec)
     """
     rules = []
+    idle_threshold_sec = USER_ACTIVE_THRESHOLD_SEC
     if not config_file.exists():
         t_night_start = dtime(21, 0)
         t_night_end = dtime(7, 0)
         rules.append((t_night_start, t_night_end, "power", min(45.0, max_stock_w), "Nuit"))
         rules.append((t_night_end, t_night_start, "power", min(65.0, max_stock_w), "Jour"))
-        return rules
+        return rules, idle_threshold_sec
 
     try:
         with open(config_file, "r", encoding="utf-8") as f:
@@ -692,16 +694,28 @@ def load_config(config_file: Path, hardware_max_khz: int, max_stock_w: float = 2
                 if not line or line.startswith("#"):
                     continue
 
-                if "=" in line and "-" in line:
+                if "=" in line:
                     key, val = [p.strip() for p in line.split("=", 1)]
-                    try:
-                        start_str, end_str = key.split("-")
-                        start_t = parse_time_str(start_str)
-                        end_t = parse_time_str(end_str)
-                        rmode, rval, rlabel = parse_target_val(val, hardware_max_khz, max_stock_w=max_stock_w)
-                        rules.append((start_t, end_t, rmode, rval, rlabel))
-                    except Exception as ex:
-                        logger.error(f"Erreur de syntaxe sur la ligne '{line}' : {ex}")
+                    if key in ("idle_threshold_sec", "idle_threshold", "inactivity_threshold_sec"):
+                        try:
+                            s_val = val.lower().replace("s", "")
+                            if "m" in s_val:
+                                idle_threshold_sec = int(float(s_val.replace("m", "")) * 60)
+                            else:
+                                idle_threshold_sec = int(s_val)
+                            idle_threshold_sec = max(10, idle_threshold_sec)
+                        except Exception:
+                            pass
+                        continue
+                    if "-" in key:
+                        try:
+                            start_str, end_str = key.split("-")
+                            start_t = parse_time_str(start_str)
+                            end_t = parse_time_str(end_str)
+                            rmode, rval, rlabel = parse_target_val(val, hardware_max_khz, max_stock_w=max_stock_w)
+                            rules.append((start_t, end_t, rmode, rval, rlabel))
+                        except Exception as ex:
+                            logger.error(f"Erreur de syntaxe sur la ligne '{line}' : {ex}")
     except Exception as e:
         logger.error(f"Impossible de lire le fichier de config {config_file} : {e}")
 
@@ -709,7 +723,7 @@ def load_config(config_file: Path, hardware_max_khz: int, max_stock_w: float = 2
         rules.append((dtime(21, 0), dtime(7, 0), "power", min(45.0, max_stock_w), "45W"))
         rules.append((dtime(7, 0), dtime(21, 0), "power", min(65.0, max_stock_w), "65W"))
 
-    return rules
+    return rules, idle_threshold_sec
 
 
 def check_override(hw_max_khz: int, max_stock_w: float = 253.0) -> Optional[Dict[str, Any]]:
@@ -761,7 +775,8 @@ def write_status_file(
     user_idle_sec: float,
     user_active: bool,
     override_info: Optional[Dict[str, Any]],
-    cpu_hw: Optional[Dict[str, Any]] = None
+    cpu_hw: Optional[Dict[str, Any]] = None,
+    idle_threshold_sec: int = USER_ACTIVE_THRESHOLD_SEC
 ):
     """Écrit le statut actuel dans status.json."""
     try:
@@ -786,6 +801,7 @@ def write_status_file(
             "boost_enabled": _LAST_APPLIED_STATE.get("boost_enabled", True),
             "hw_max_ghz": round(hw_max_khz / 1_000_000, 2),
             "user_idle_sec": round(user_idle_sec, 1),
+            "idle_threshold_sec": idle_threshold_sec,
             "user_is_active": user_active,
             "override_active": override_info is not None,
             "override": override_info,
@@ -842,11 +858,14 @@ def run_daemon():
         hw_max_khz = get_hardware_max_freq_khz()
         override_info = check_override(hw_max_khz, max_stock_w=max_stock_w)
 
-        # 1. Mesure adaptative de l'inactivité utilisateur (Desktop GNOME / Serveur SSH ou Headless)
-        user_idle_sec = get_user_idle_seconds(daemon_start_ts=daemon_start_ts)
-        user_active = user_idle_sec < USER_ACTIVE_THRESHOLD_SEC
+        # 1. Chargement du planning et du seuil d'inactivité
+        rules, idle_threshold_sec = load_config(CONFIG_PATH, hw_max_khz, max_stock_w=max_stock_w)
 
-        # 2. Arbitrage de la consigne
+        # 2. Mesure adaptative de l'inactivité utilisateur (Desktop GNOME / Serveur SSH ou Headless)
+        user_idle_sec = get_user_idle_seconds(daemon_start_ts=daemon_start_ts)
+        user_active = user_idle_sec < idle_threshold_sec
+
+        # 3. Arbitrage de la consigne
         if override_info is not None:
             # CAS 1 : Dérogation manuelle explicite (boost / tâche de fond) -> Pleine puissance et veille bloquée
             target_mode = override_info["mode"]
@@ -854,12 +873,12 @@ def run_daemon():
             target_label = override_info["label"]
         elif user_active:
             # CAS 2 : Utilisateur présent au PC (ou session SSH active) -> DÉBRIDAGE SYSTÉMATIQUE
+            rem_active = max(0, int(idle_threshold_sec - user_idle_sec))
             target_mode = "power"
             target_val = max_stock_w
-            target_label = f"UTILISATEUR ACTIF ({max_stock_w:.0f}W Débridé - inactivité: {int(user_idle_sec)}s)"
+            target_label = f"UTILISATEUR ACTIF ({max_stock_w:.0f}W Débridé - inactivité: {int(user_idle_sec)}s / seuil: {idle_threshold_sec}s, encore {rem_active}s)"
         else:
-            # CAS 3 : Utilisateur absent (> 60s sans activité) -> Application du planning freq.conf
-            rules = load_config(CONFIG_PATH, hw_max_khz, max_stock_w=max_stock_w)
+            # CAS 3 : Utilisateur absent (>= seuil d'inactivité) -> Application du planning freq.conf
             now_t = datetime.now().time()
             sched_mode, sched_val, sched_label = "power", min(65.0, max_stock_w), "65W"
             for start_t, end_t, rmode, rval, rlabel in rules:
@@ -869,7 +888,7 @@ def run_daemon():
 
             target_mode = sched_mode
             target_val = sched_val
-            target_label = f"PLANNING ABSENCE ({sched_label}) [inactivité: {int(user_idle_sec)}s]"
+            target_label = f"PLANNING ABSENCE ({sched_label}) [inactivité: {int(user_idle_sec)}s >= {idle_threshold_sec}s]"
 
         target_key = f"{target_mode}_{target_val}"
 
