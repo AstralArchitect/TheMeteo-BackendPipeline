@@ -1,0 +1,1038 @@
+#!/usr/bin/env python3
+"""
+Moteur d'Orchestration Dynamique Découplé — TheMeteo Pipeline Runner
+Découple la phase de Téléchargement (Thread 1) et la phase de Traitement (Thread 2).
+
+Fonctionnement :
+  • Thread 1 (Téléchargement Séquentiel Prioritaire) :
+      1. AROME (S3 OVH, ~15s) -> Active EVENT_AROME_DOWNLOADED
+      2. IFS (ECMWF, ~45s)   -> Active EVENT_IFS_DOWNLOADED
+      3. AIFS (ECMWF, ~50s)  -> Active EVENT_AIFS_DOWNLOADED
+  • Thread 2 (Consommateur Réactif & Ordonnanceur DAG) :
+      - Réordonne dynamiquement ses tâches selon les événements disponibles.
+      - Lance immédiatement le parsing et la génération des binaires d'AROME dès que son GRIB est prêt.
+      - Parse IFS Short et génère ifs_short_term.bin dès qu'IFS est prêt.
+      - Parse IFS Medium et AIFS Long Terme, puis produit global_extended_forecast.bin dès convergence.
+      - Se met en veille réactive (0% CPU) lorsqu'il attend un téléchargement.
+      - Téléverse vers Cloudflare R2 et purge les anciens runs.
+"""
+
+import os
+import sys
+import time
+import signal
+import argparse
+import logging
+import threading
+import traceback
+from pathlib import Path
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Callable, List, Dict, Set, Optional, Any
+
+project_root = Path(__file__).resolve().parent.parent
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
+
+
+class TaskState(Enum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    SKIPPED = "SKIPPED"
+
+
+@dataclass
+class PipelineTask:
+    name: str
+    action: Callable[[], Any]
+    required_events: List[str]
+    completion_event: str
+    priority: int = 10  # Plus le nombre est petit, plus la tâche est prioritaire
+    state: TaskState = TaskState.PENDING
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    error: Optional[Exception] = None
+
+    @property
+    def duration(self) -> float:
+        if self.start_time and self.end_time:
+            return round(self.end_time - self.start_time, 2)
+        return 0.0
+
+
+class ThreadLocalStream:
+    """
+    Redirige les flux stdout/stderr de tous les threads liés au téléchargement vers downloader.log.
+    Conserve les sorties terminal propres et intactes pour le thread de traitement et le main.
+    """
+    def __init__(self, console_stream, log_file_path: Path):
+        self.console_stream = console_stream
+        self.log_file_path = log_file_path
+        self.log_file_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_file = open(self.log_file_path, "a", encoding="utf-8", buffering=1)
+        self._lock = threading.Lock()
+
+    def write(self, data):
+        t_name = threading.current_thread().name
+        if "Downloader" in t_name or "ThreadPoolExecutor" in t_name or "ifs_downloader" in t_name or "arome_downloader" in t_name:
+            with self._lock:
+                self._log_file.write(data)
+                self._log_file.flush()
+        else:
+            self.console_stream.write(data)
+            self.console_stream.flush()
+
+    def flush(self):
+        t_name = threading.current_thread().name
+        if "Downloader" in t_name or "ThreadPoolExecutor" in t_name or "ifs_downloader" in t_name:
+            with self._lock:
+                self._log_file.flush()
+        else:
+            self.console_stream.flush()
+
+    def isatty(self):
+        return False
+
+    def close(self):
+        try:
+            self._log_file.close()
+        except Exception:
+            pass
+
+
+class DynamicPipelineOrchestrator:
+    def __init__(
+        self,
+        output_dir: str = "data",
+        run_time: Optional[int] = None,
+        source: str = "ecmwf",
+        threads: int = 10,
+        no_arome: bool = False,
+        no_ifs: bool = False,
+        no_aifs: bool = False,
+        no_upload: bool = False,
+        dry_run_upload: bool = False,
+        max_age_hours: float = 60.0,
+        debug: bool = False,
+        dedicated_server: bool = False,
+        keep_bin: bool = False
+    ):
+        self.output_dir = Path(output_dir)
+        self.log_file = self.output_dir / "downloader.log"
+        self.run_time = run_time
+        self.source = source
+        self.threads = threads
+        self.no_arome = bool(no_arome)
+        self.no_ifs = no_ifs
+        self.no_aifs = no_aifs
+        os.environ["THEMETEO_NO_AIFS"] = "1" if self.no_aifs else "0"
+        self.no_upload = no_upload
+        self.dry_run_upload = dry_run_upload
+        self.max_age_hours = max_age_hours
+        self.debug = debug
+        self.dedicated_server = dedicated_server
+        self.keep_bin = keep_bin
+
+        from src.utils.ram_storage import get_ram_base_dir
+        self.ram_dir = get_ram_base_dir()
+        # Court terme AROME en RAM tmpfs (zéro écriture SSD)
+        self.ram_arome_dir = self.ram_dir / "arome"
+        self.ram_bin_arome = self.ram_dir / "arome_short_term.bin"
+        self.ram_meta_arome = self.ram_dir / "arome_short_term_metadata.json"
+        self.latest_arome_runtime: Optional[str] = None
+        # Court terme IFS en RAM tmpfs
+        self.ram_ifs_short_dir = self.ram_dir / "ifs_short"
+        self.ram_bin_ifs_short = self.ram_dir / "ifs_short_term.bin"
+        self.ram_meta_ifs_short = self.ram_dir / "ifs_short_term_metadata.json"
+        self.latest_ifs_short_runtime: Optional[str] = None
+        # Moyen et long terme en RAM tmpfs
+        self.ram_ifs_med_dir = self.ram_dir / "ifs_medium"
+        self.ram_aifs_dir = self.ram_dir / "aifs"
+        self.ram_bin_extended = self.ram_dir / "global_extended_forecast.bin"
+        self.ram_meta_extended = self.ram_dir / "global_extended_forecast_metadata.json"
+        self.latest_extended_runtime: Optional[str] = None
+
+        self.events: Dict[str, threading.Event] = {}
+        self.condition = threading.Condition()
+        self.stop_event = threading.Event()
+        self.resume_ifs_medium_event = threading.Event()
+        self.tasks: List[PipelineTask] = []
+        self.downloader_active = True
+        self.downloader_error: Optional[Exception] = None
+        self.fatal_error: Optional[Exception] = None
+
+        self._init_events()
+        self._init_tasks()
+        self._check_resume_ifs_medium()
+        self._setup_signals()
+
+    def _get_fast_stream_tmp_dir(self, prefix: str) -> Path:
+        """Alloue le dossier de streaming GRIB éphémère sur /dev/shm (vrai tmpfs RAM, 0 écriture SSD) si >= 1.5 Go libres."""
+        import shutil
+        from src.utils.ram_storage import get_ram_path
+        shm_root = Path("/dev/shm")
+        try:
+            if shm_root.exists() and shm_root.is_dir() and os.access(shm_root, os.W_OK):
+                free_bytes = shutil.disk_usage(shm_root).free
+                if free_bytes >= int(1.5 * (1024 ** 3)):
+                    p = shm_root / f"{prefix}_{int(time.time())}"
+                    p.mkdir(parents=True, exist_ok=True)
+                    return p
+        except Exception:
+            pass
+        return get_ram_path(f"{prefix}_{int(time.time())}")
+
+    def _check_resume_ifs_medium(self):
+        """Autorise la reprise du Moyen Terme IFS dès que les binaires Court Terme (AROME + IFS Short) sont assemblés et purgés."""
+        if self.stop_event.is_set():
+            self.resume_ifs_medium_event.set()
+            return
+        arome_ok = self.no_arome or self.events["AROME_BIN_READY"].is_set()
+        ifs_short_ok = self.no_ifs or self.events["IFS_SHORT_BIN_READY"].is_set()
+        if arome_ok and ifs_short_ok:
+            self.resume_ifs_medium_event.set()
+
+    def _setup_signals(self):
+        def _handle_exit(sig, frame):
+            sig_name = "SIGTERM" if sig == signal.SIGTERM else "SIGINT"
+            print(f"\n🛑 [TheMeteo Orchestrator] Signal {sig_name} reçu, arrêt d'urgence immédiat (< 2s)...", file=sys.__stdout__, flush=True)
+            self._trigger_emergency_stop(f"Signal système {sig_name} reçu")
+        try:
+            signal.signal(signal.SIGINT, _handle_exit)
+            signal.signal(signal.SIGTERM, _handle_exit)
+        except Exception:
+            pass
+
+    def _trigger_emergency_stop(self, reason: str):
+        with self.condition:
+            self.stop_event.set()
+            self.resume_ifs_medium_event.set()
+            self.condition.notify_all()
+        print(f"\n🚨 [ARRÊT D'URGENCE GLOBAL] Interruption immédiate de tous les flux : {reason}", file=sys.__stdout__, flush=True)
+
+    def _init_events(self):
+        event_names = [
+            "AROME_DOWNLOADED",
+            "IFS_DOWNLOADED",
+            "AIFS_DOWNLOADED",
+            "ALL_DOWNLOADS_DONE",
+            "AROME_PARSED",
+            "AROME_BIN_READY",
+            "IFS_SHORT_PARSED",
+            "IFS_SHORT_BIN_READY",
+            "IFS_MED_PARSED",
+            "AIFS_PARSED",
+            "EXTENDED_BIN_READY",
+            "AROME_UPLOAD_DONE",
+            "IFS_SHORT_UPLOAD_DONE",
+            "EXTENDED_UPLOAD_DONE",
+            "UPLOAD_DONE",
+            "CLEANUP_DONE"
+        ]
+        for ev in event_names:
+            self.events[ev] = threading.Event()
+
+    def _set_event(self, event_name: str):
+        with self.condition:
+            if event_name in self.events:
+                self.events[event_name].set()
+            self._check_resume_ifs_medium()
+            self.condition.notify_all()
+
+    def _init_tasks(self):
+        # 1. Pipeline AROME Court Terme (Haute Résolution France 2.5 km)
+        if not self.no_arome:
+            self.tasks.append(PipelineTask(
+                name="Parsing AROME Court Terme",
+                action=self._action_parse_arome,
+                required_events=["AROME_DOWNLOADED"],
+                completion_event="AROME_PARSED",
+                priority=1
+            ))
+            arome_bin_req = ["AROME_PARSED"]
+            if not self.no_ifs:
+                arome_bin_req.append("IFS_SHORT_PARSED")
+
+            self.tasks.append(PipelineTask(
+                name="Génération Binaire AROME (arome_short_term.bin)",
+                action=self._action_bin_arome,
+                required_events=arome_bin_req,
+                completion_event="AROME_BIN_READY",
+                priority=2
+            ))
+            if not self.no_upload:
+                self.tasks.append(PipelineTask(
+                    name="Téléversement Cloudflare R2 (AROME Court Terme)",
+                    action=self._action_upload_arome,
+                    required_events=["AROME_BIN_READY"],
+                    completion_event="AROME_UPLOAD_DONE",
+                    priority=3
+                ))
+            else:
+                self.events["AROME_UPLOAD_DONE"].set()
+        else:
+            self.events["AROME_DOWNLOADED"].set()
+            self.events["AROME_PARSED"].set()
+            self.events["AROME_BIN_READY"].set()
+            self.events["AROME_UPLOAD_DONE"].set()
+
+        # 2. Pipeline IFS Short Term (Binaires & Uploads réactifs dès H+60)
+        if not self.no_ifs:
+            self.tasks.append(PipelineTask(
+                name="Génération Binaire IFS Short (ifs_short_term.bin)",
+                action=self._action_bin_ifs_short,
+                required_events=["IFS_SHORT_PARSED"],
+                completion_event="IFS_SHORT_BIN_READY",
+                priority=4
+            ))
+            if not self.no_upload:
+                self.tasks.append(PipelineTask(
+                    name="Téléversement Cloudflare R2 (IFS Court Terme)",
+                    action=self._action_upload_ifs_short,
+                    required_events=["IFS_SHORT_BIN_READY"],
+                    completion_event="IFS_SHORT_UPLOAD_DONE",
+                    priority=5
+                ))
+            else:
+                self.events["IFS_SHORT_UPLOAD_DONE"].set()
+        else:
+            self.events["IFS_DOWNLOADED"].set()
+            self.events["IFS_SHORT_PARSED"].set()
+            self.events["IFS_SHORT_BIN_READY"].set()
+            self.events["IFS_SHORT_UPLOAD_DONE"].set()
+            self.events["IFS_MED_PARSED"].set()
+
+        # 3. Pipeline AIFS Long Terme (Streaming direct au fil de l'eau, 0 fichier .npy)
+        if self.no_aifs:
+            self.events["AIFS_DOWNLOADED"].set()
+            self.events["AIFS_PARSED"].set()
+
+        # 4. Pipeline Binaire Étendu (Convergence IFS Moyen + AIFS Long)
+        if not self.no_ifs or not self.no_aifs:
+            req_ext = []
+            if not self.no_ifs:
+                req_ext.append("IFS_MED_PARSED")
+            if not self.no_aifs:
+                req_ext.append("AIFS_PARSED")
+
+            self.tasks.append(PipelineTask(
+                name="Génération Binaire Étendu (global_extended_forecast.bin)",
+                action=self._action_bin_extended,
+                required_events=req_ext,
+                completion_event="EXTENDED_BIN_READY",
+                priority=7
+            ))
+            if not self.no_upload:
+                self.tasks.append(PipelineTask(
+                    name="Téléversement Cloudflare R2 (Prévision Étendue Mondiale)",
+                    action=self._action_upload_extended,
+                    required_events=["EXTENDED_BIN_READY"],
+                    completion_event="EXTENDED_UPLOAD_DONE",
+                    priority=8
+                ))
+            else:
+                self.events["EXTENDED_UPLOAD_DONE"].set()
+        else:
+            self.events["EXTENDED_BIN_READY"].set()
+            self.events["EXTENDED_UPLOAD_DONE"].set()
+
+        # 5. Nettoyage des anciens runs (s'exécute quand tous les uploads actifs sont terminés)
+        req_clean = []
+        if not self.no_arome:
+            req_clean.append("AROME_UPLOAD_DONE" if not self.no_upload else "AROME_BIN_READY")
+        if not self.no_ifs:
+            req_clean.append("IFS_SHORT_UPLOAD_DONE" if not self.no_upload else "IFS_SHORT_BIN_READY")
+        if not self.no_ifs or not self.no_aifs:
+            req_clean.append("EXTENDED_UPLOAD_DONE" if not self.no_upload else "EXTENDED_BIN_READY")
+
+        self.tasks.append(PipelineTask(
+            name="Nettoyage des anciens runs (> 60h)",
+            action=self._action_cleanup,
+            required_events=req_clean,
+            completion_event="CLEANUP_DONE",
+            priority=99
+        ))
+
+    # --- ACTIONS ATOMIQUES DU PIPELINE ---
+    def _action_parse_arome(self):
+        from src.AROME.parse_arome import parse_arome_full
+        from src.utils.ram_storage import cleanup_ram_path
+        # 100% en RAM processus : save_to_disk=False (aucun arome_final.npy écrit sur tmpfs/disque !)
+        final_data, meta = parse_arome_full(arome_dir=self.ram_arome_dir, save_to_disk=False)
+        self.arome_in_memory_data = final_data
+        self.arome_in_memory_meta = meta
+        if meta and "runtime" in meta:
+            self.latest_arome_runtime = meta["runtime"]
+        # Purge immédiate des GRIBs bruts AROME en RAM pour libérer ~800 Mo
+        cleanup_ram_path(self.ram_arome_dir / "raw")
+        print("🧹 [RAM tmpfs] Fichiers GRIB bruts AROME purgés de la RAM avec succès (matrice 100% en RAM processus).", flush=True)
+
+    def _action_bin_arome(self):
+        from src.AROME.create_final_arome import create_final_arome_bin
+        from src.utils.ram_storage import cleanup_ram_path
+        import gc
+        # 100% en RAM : passe directement la matrice en mémoire vive (0 npy temporaire écrit ni relu !)
+        data = getattr(self, "arome_in_memory_data", None)
+        meta = getattr(self, "arome_in_memory_meta", None)
+        self.arome_in_memory_data = None  # Déréférence immédiatement dans l'orchestrateur pour permettre le garbage collection
+        create_final_arome_bin(
+            arome_dir=self.ram_arome_dir,
+            ifs_short_npy=self.ram_ifs_short_dir,
+            output_bin=self.ram_bin_arome,
+            output_meta=self.ram_meta_arome,
+            in_memory_data=data,
+            in_memory_meta=meta
+        )
+        # Libération immédiate de la mémoire vive du processus
+        del data, meta
+        self.arome_in_memory_meta = None
+        gc.collect()
+        cleanup_ram_path(self.ram_arome_dir)
+        print("🧹 [RAM tmpfs] Matrice AROME libérée de la mémoire (binaire prêt, 0 tmpfile utilisé).", flush=True)
+        # Si le binaire IFS Short a déjà été généré, on peut purger ram_ifs_short_dir maintenant
+        if not self.no_ifs and self.events["IFS_SHORT_BIN_READY"].is_set():
+            cleanup_ram_path(self.ram_ifs_short_dir)
+            print("🧹 [RAM tmpfs] Matrice brute IFS Court Terme (7.8 Go) purgée de la RAM (AROME + IFS binaires prêts).", flush=True)
+
+    def _cleanup_arome_ram(self):
+        """Libère immédiatement 100% de la RAM allouée pour AROME."""
+        import gc
+        from src.utils.ram_storage import cleanup_ram_path
+        self.arome_in_memory_data = None
+        self.arome_in_memory_meta = None
+        gc.collect()
+        if not self.keep_bin:
+            cleanup_ram_path(self.ram_bin_arome)
+            cleanup_ram_path(self.ram_meta_arome)
+        cleanup_ram_path(self.ram_arome_dir)
+        print("🧹 [RAM tmpfs] Nettoyage 100% RAM terminé (fichiers temporaires AROME libérés).", flush=True)
+
+    def _action_upload_arome(self):
+        from src.upload_scripts.upload_to_r2 import run_r2_upload
+        from src.watcher.upstream_checker import get_latest_local_state, save_local_state
+        from src.AROME.create_final_arome import find_all_arome_runs
+        from datetime import datetime, timezone
+
+        if not self.ram_bin_arome.exists():
+            raise FileNotFoundError(f"Fichier binaire AROME introuvable en RAM : {self.ram_bin_arome}")
+
+        custom_product = [{
+            "name": "arome_short_term",
+            "tag": "AROME Court Terme (France 2.5 km)",
+            "bin": self.ram_bin_arome,
+            "json": self.ram_meta_arome,
+            "bin_key": "arome_short_term.bin",
+            "json_key": "arome_short_term_metadata.json"
+        }]
+
+        success = run_r2_upload(
+            only_products=["arome_short_term"],
+            custom_products=custom_product,
+            dry_run=self.dry_run_upload
+        )
+        if success:
+            # Enregistrement immédiat dans l'état local pour éviter tout re-run superflu d'AROME
+            try:
+                state_file = self.output_dir / ".pipeline_state.json"
+                st = get_latest_local_state(state_file)
+                latest_run = self.latest_arome_runtime
+                if not latest_run and self.ram_arome_dir.exists():
+                    runs = find_all_arome_runs(self.ram_arome_dir)
+                    if runs:
+                        latest_run = runs[-1][0]
+                if latest_run:
+                    st["arome_latest_run"] = latest_run
+                st["last_success_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                st["last_status"] = "SUCCESS"
+                save_local_state(st, state_file)
+                print(f"✅ [State] État local mis à jour : arome_latest_run = {latest_run}", flush=True)
+            except Exception as e:
+                print(f"⚠️ [State] Impossible de mettre à jour l'état local : {e}", flush=True)
+
+            # Libération immédiate de la mémoire RAM
+            self._cleanup_arome_ram()
+
+    def _cleanup_ifs_short_ram(self):
+        """Libère immédiatement 100% de la RAM allouée pour le court terme IFS."""
+        from src.utils.ram_storage import cleanup_ram_path
+        if not self.keep_bin:
+            cleanup_ram_path(self.ram_bin_ifs_short)
+            cleanup_ram_path(self.ram_meta_ifs_short)
+        cleanup_ram_path(self.ram_ifs_short_dir)
+        print("🧹 [RAM tmpfs] Nettoyage 100% RAM terminé (fichiers temporaires court terme IFS libérés).", flush=True)
+
+    def _action_parse_ifs_short(self):
+        from src.IFS.parse_ifs_short_term import parse_ifs_short_term_full
+        _, meta = parse_ifs_short_term_full(
+            grib_path=self.output_dir / "ifs_medium_term.grib",
+            ifs_dir=self.ram_ifs_short_dir
+        )
+        if meta and "runtime" in meta:
+            self.latest_ifs_short_runtime = meta["runtime"]
+
+    def _action_bin_ifs_short(self):
+        from src.IFS.create_final_ifs_short import create_final_ifs_short_bin
+        from src.utils.ram_storage import cleanup_ram_path
+        create_final_ifs_short_bin(
+            ifs_dir=self.ram_ifs_short_dir,
+            output_bin=self.ram_bin_ifs_short,
+            output_meta=self.ram_meta_ifs_short
+        )
+        # On ne purge ram_ifs_short_dir que si AROME a déjà généré son binaire (ou si AROME est désactivé)
+        if self.no_arome or self.events["AROME_BIN_READY"].is_set():
+            cleanup_ram_path(self.ram_ifs_short_dir)
+            print("🧹 [RAM tmpfs] Matrice brute IFS Court Terme (7.8 Go) purgée immédiatement de la RAM (binaire prêt).", flush=True)
+        else:
+            print("⏳ [RAM tmpfs] Matrice brute IFS Court Terme conservée temporairement en RAM pour complétion AROME (+52h..+60h).", flush=True)
+
+    def _action_upload_ifs_short(self):
+        from src.upload_scripts.upload_to_r2 import run_r2_upload
+        from src.watcher.upstream_checker import get_latest_local_state, save_local_state
+        from datetime import datetime, timezone
+        success = run_r2_upload(
+            only_products=["ifs_short_term"],
+            dry_run=self.dry_run_upload,
+            custom_products=[{
+                "name": "ifs_short_term",
+                "tag": "IFS Court Terme (Monde 25 km)",
+                "bin": self.ram_bin_ifs_short,
+                "json": self.ram_meta_ifs_short,
+                "bin_key": "ifs_short_term.bin",
+                "json_key": "ifs_short_term_metadata.json"
+            }]
+        )
+        if success:
+            try:
+                state_file = self.output_dir / ".pipeline_state.json"
+                st = get_latest_local_state(state_file)
+                if self.latest_ifs_short_runtime:
+                    st["ifs_short_latest_run"] = self.latest_ifs_short_runtime
+                st["last_success_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                st["last_status"] = "SUCCESS"
+                save_local_state(st, state_file)
+                print(f"✅ [State] État local mis à jour : ifs_short_latest_run = {self.latest_ifs_short_runtime}", flush=True)
+            except Exception as e:
+                print(f"⚠️ [State] Impossible de mettre à jour l'état local : {e}", flush=True)
+
+            self._cleanup_ifs_short_ram()
+
+    def _on_ifs_short_done(self, path: Path, meta: Dict[str, Any]):
+        if meta and "runtime" in meta:
+            self.latest_ifs_short_runtime = meta["runtime"]
+        self._set_event("IFS_SHORT_PARSED")
+
+    def _on_ifs_med_done(self, path: Path, meta: Dict[str, Any]):
+        if meta and "runtime" in meta:
+            self.latest_extended_runtime = meta["runtime"]
+        self._set_event("IFS_MED_PARSED")
+
+    def _compress_and_cleanup_ifs_medium(self):
+        """Purge les résidus temporaires (GRIBs orphelins, index) et conserve directement le npy compact Float16 en RAM tmpfs sans surcoût I/O tar.gz."""
+        from src.utils.ram_storage import cleanup_and_compress_ifs_medium
+        try:
+            print("\n🧹 [RAM tmpfs] Préservation directe du npy Moyen Terme Float16 (0 compression tar.gz, 0 I/O superflu) & purge des résidus...", flush=True)
+            cleanup_and_compress_ifs_medium(
+                ram_ifs_med_dir=self.ram_ifs_med_dir,
+                output_dir=self.output_dir,
+                ram_ifs_short_dir=None,
+                compress_tar=False
+            )
+            print("✅ [RAM tmpfs] Nettoyage IFS Moyen Terme terminé (matrice compacte préservée en RAM).", flush=True)
+        except Exception as e:
+            print(f"⚠️ [RAM tmpfs] Erreur lors du nettoyage IFS Moyen Terme : {e}", flush=True)
+
+    def _cleanup_extended_ram(self):
+        """Libère immédiatement 100% de la RAM allouée pour le moyen et long terme."""
+        from src.utils.ram_storage import cleanup_ram_path
+        if not self.keep_bin:
+            cleanup_ram_path(self.ram_bin_extended)
+            cleanup_ram_path(self.ram_meta_extended)
+        cleanup_ram_path(self.ram_ifs_med_dir)
+        cleanup_ram_path(self.ram_aifs_dir)
+        print("🧹 [RAM tmpfs] Nettoyage 100% RAM terminé (fichiers temporaires moyen/long terme libérés).", flush=True)
+
+    def _action_parse_ifs_med(self):
+        from src.IFS.parse_ifs_medium_term import parse_ifs_medium_term_full
+        _, meta = parse_ifs_medium_term_full(
+            grib_path=self.output_dir / "ifs_medium_term.grib",
+            ifs_dir=self.ram_ifs_med_dir
+        )
+        if meta and "runtime" in meta:
+            self.latest_extended_runtime = meta["runtime"]
+
+    def _on_aifs_done(self, path: Path, meta: Dict[str, Any]):
+        if meta and "runtime" in meta and not self.latest_extended_runtime:
+            self.latest_extended_runtime = meta["runtime"]
+        self._set_event("AIFS_PARSED")
+
+    def _action_parse_aifs(self):
+        from src.AIFS.parse_aifs import parse_aifs_full
+        from src.utils.ram_storage import get_ram_path
+        tmp_aifs = get_ram_path("aifs_ensemble.grib")
+        disk_aifs = self.output_dir / "aifs_ensemble.grib"
+        grib_path = tmp_aifs if tmp_aifs.exists() else disk_aifs
+        parse_aifs_full(
+            grib_path=grib_path,
+            aifs_dir=self.ram_aifs_dir,
+            output_bin_path=self.ram_bin_extended,
+            delete_grib_after=True
+        )
+
+    def _action_bin_extended(self):
+        from src.IFS.create_final_extended import create_final_extended_bin
+        from src.utils.ram_storage import cleanup_ram_path
+        create_final_extended_bin(
+            ifs_medium_dir=self.ram_ifs_med_dir,
+            aifs_dir=self.ram_aifs_dir,
+            output_bin=self.ram_bin_extended,
+            output_meta=self.ram_meta_extended
+        )
+        cleanup_ram_path(self.ram_ifs_med_dir)
+        cleanup_ram_path(self.ram_aifs_dir)
+        print("🧹 [RAM tmpfs] Matrices intermédiaires (IFS Moyen 6.8 Go + AIFS 8.4 Go = 15.2 Go) purgées immédiatement de la RAM (binaire étendu prêt).", flush=True)
+
+    def _action_upload_extended(self):
+        from src.upload_scripts.upload_to_r2 import run_r2_upload
+        from src.watcher.upstream_checker import get_latest_local_state, save_local_state
+        from datetime import datetime, timezone
+
+        if not self.ram_bin_extended.exists():
+            raise FileNotFoundError(f"Fichier binaire étendu introuvable en RAM : {self.ram_bin_extended}")
+        if not self.ram_meta_extended.exists():
+            raise FileNotFoundError(f"Fichier métadonnées étendu introuvable en RAM : {self.ram_meta_extended}")
+
+        custom_product = [{
+            "name": "global_extended_forecast",
+            "tag": "Prévision Étendue Mondiale (Moyen + Long Terme)",
+            "bin": self.ram_bin_extended,
+            "json": self.ram_meta_extended,
+            "bin_key": "global_extended_forecast.bin",
+            "json_key": "global_extended_forecast_metadata.json"
+        }]
+
+        upload_ok = run_r2_upload(custom_products=custom_product, dry_run=self.dry_run_upload)
+        if not upload_ok and not self.dry_run_upload:
+            raise RuntimeError("Échec du téléversement de la prévision étendue vers Cloudflare R2.")
+
+        # ON NE MET À JOUR L'ÉTAT LOCAL QU'UNE FOIS L'UPLOAD 100% TERMINÉ ET VALIDÉ !
+        state_file = self.output_dir / ".pipeline_state.json"
+        st = get_latest_local_state(state_file)
+        latest_run = self.latest_extended_runtime
+        if not latest_run and self.ram_ifs_med_dir.exists():
+            runs = sorted([d.name for d in self.ram_ifs_med_dir.iterdir() if d.is_dir()])
+            if runs:
+                latest_run = runs[-1]
+
+        if latest_run:
+            st["ifs_latest_run"] = latest_run
+            st["aifs_latest_run"] = latest_run
+
+        st["last_success_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        st["last_status"] = "SUCCESS"
+        save_local_state(st, state_file)
+        print(f"✅ [R2 & État Local] Upload validé à 100% ! Dernier run enregistré dans .pipeline_state.json : {latest_run}", flush=True)
+
+        # Libération immédiate de la mémoire RAM
+        self._cleanup_extended_ram()
+
+    def _action_cleanup(self):
+        from src.utils.cleanup_runs import purge_all_model_runs
+        self._cleanup_extended_ram()
+        self._cleanup_ifs_short_ram()
+        self._cleanup_arome_ram()
+        purge_all_model_runs(data_dir=self.output_dir)
+
+    # --- THREAD 1 : PRODUCTEUR (TÉLÉCHARGEMENT SÉQUENTIEL PRIORITAIRE) ---
+    def _download_producer_worker(self):
+        logger = logging.getLogger("orchestrator.downloader")
+        print(f"\n📥 [THREAD 1 : TÉLÉCHARGEMENTS] Flux démarré (logs détaillés -> {self.log_file})...", file=sys.__stdout__, flush=True)
+
+        try:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Téléchargement AROME en premier (S3 OVH / Open Data - très rapide ~15s)
+            if not self.no_arome and not self.stop_event.is_set():
+                t0_arome = time.time()
+                print("\n" + "=" * 70, file=sys.__stdout__, flush=True)
+                print("⚡ [1/3] Téléchargement AROME S3 OVH vers RAM (Priorité #1, Zéro écriture SSD)...", file=sys.__stdout__, flush=True)
+                print("=" * 70, file=sys.__stdout__, flush=True)
+                from src.download_scripts.download_arome import run_arome_download
+
+                run_arome_download(
+                    output_dir=str(self.ram_arome_dir / "raw"),
+                    time_arg=self.run_time,
+                    max_hours=51,
+                    concurrency=self.threads,
+                    logger=logger
+                )
+                if self.stop_event.is_set():
+                    return
+                print(f"✓ [AROME] Téléchargement terminé en {time.time() - t0_arome:.1f}s -> Signal AROME_DOWNLOADED émis !", file=sys.__stdout__, flush=True)
+                self._set_event("AROME_DOWNLOADED")
+
+            # 2. Téléchargement & Parsing Streaming IFS au fil de l'eau (Priorité #2)
+            if not self.no_ifs and not self.stop_event.is_set():
+                t0_ifs = time.time()
+                print("\n" + "=" * 70, file=sys.__stdout__, flush=True)
+                print("⚡ [2/3] Téléchargement & Parsing Streaming IFS au fil de l'eau (Priorité #2, Zéro écriture SSD)...", file=sys.__stdout__, flush=True)
+                print("=" * 70, file=sys.__stdout__, flush=True)
+        
+                from src.download_scripts.download_ifs import download_ifs_worker, detect_latest_complete_ifs_run
+                from src.IFS.parse_ifs_utils import IFSStreamCoordinator, parse_ifs_stream
+                
+                eff_time = self.run_time
+                if eff_time is None:
+                    eff_time, _ = detect_latest_complete_ifs_run(source=self.source, logger=logger)
+
+                ifs_tmp_dir = self._get_fast_stream_tmp_dir("themeteo_ifs_stream")
+                coordinator = IFSStreamCoordinator(tmp_dir=ifs_tmp_dir)
+
+                try:
+                    # Démarrage du thread de parsing streaming IFS
+                    # Il observe 'AROME_PARSED' et attend la libération CPU si AROME est en cours (retard au démarrage)
+                    arome_parsed_event = self.events.get("AROME_PARSED") if not self.no_arome else None
+
+                    def _run_stream_parser():
+                        try:
+                            parse_ifs_stream(
+                                coordinator=coordinator,
+                                ifs_short_dir=self.ram_ifs_short_dir,
+                                ifs_med_dir=self.ram_ifs_med_dir,
+                                start_event=arome_parsed_event,
+                                resume_medium_event=self.resume_ifs_medium_event,
+                                stop_event=self.stop_event,
+                                on_short_term_done=self._on_ifs_short_done,
+                                on_medium_term_done=self._on_ifs_med_done,
+                                logger=logger
+                            )
+                        except Exception as ex:
+                            self.fatal_error = ex
+                            self._trigger_emergency_stop(f"Erreur durant le parsing streaming IFS : {ex}")
+
+                    parser_thread = threading.Thread(target=_run_stream_parser, name="IFSStreamParserThread", daemon=True)
+                    parser_thread.start()
+
+                    download_ifs_worker(
+                        output_dir=str(self.output_dir),
+                        run_time=eff_time,
+                        source=self.source,
+                        threads=self.threads,
+                        debug=self.debug,
+                        coordinator=coordinator
+                    )
+                    if self.stop_event.is_set():
+                        return
+                    print(f"✓ [IFS] Téléchargement de toutes les échéances terminé en {time.time() - t0_ifs:.1f}s !", file=sys.__stdout__, flush=True)
+                    self._set_event("IFS_DOWNLOADED")
+
+                    # Attente stricte de la fin complète du parsing streaming IFS (libération 100% CPU/RAM) avant AIFS
+                    parser_thread.join(timeout=300)
+                    if self.stop_event.is_set():
+                        return
+                finally:
+                    coordinator.cleanup()
+
+            # 3. Téléchargement & Parsing Streaming AIFS Long Terme au fil de l'eau (Priorité #3, 0 .npy)
+            if not self.no_aifs and not self.stop_event.is_set():
+                t0_aifs = time.time()
+                print("\n" + "=" * 70, file=sys.__stdout__, flush=True)
+                print("⚡ [3/3] Téléchargement & Parsing Streaming AIFS au fil de l'eau (Priorité #3, Zéro .npy, Offsets Directs)...", file=sys.__stdout__, flush=True)
+                print("=" * 70, file=sys.__stdout__, flush=True)
+
+                from src.download_scripts.download_ifs import download_aifs_worker, detect_latest_complete_ifs_run
+                from src.IFS.parse_ifs_utils import IFSStreamCoordinator
+                from src.AIFS.parse_aifs import parse_aifs_stream
+                from src.utils.ram_storage import get_ram_base_dir
+
+                eff_time = self.run_time
+                if eff_time is None:
+                    eff_time, _ = detect_latest_complete_ifs_run(source=self.source, logger=logger)
+
+                aifs_target_dir = str(get_ram_base_dir())
+                aifs_tmp_dir = self._get_fast_stream_tmp_dir("themeteo_aifs_stream")
+                aifs_coordinator = IFSStreamCoordinator(tmp_dir=aifs_tmp_dir)
+
+                # Nettoyage concurrent des résidus IFS Moyen Terme pendant le démarrage d'AIFS
+                compress_thread = threading.Thread(
+                    target=self._compress_and_cleanup_ifs_medium,
+                    name="CleanupIFSMedThread",
+                    daemon=True
+                )
+                compress_thread.start()
+
+                try:
+                    def _run_aifs_stream_parser():
+                        try:
+                            parse_aifs_stream(
+                                coordinator=aifs_coordinator,
+                                output_bin_path=self.ram_bin_extended,
+                                aifs_dir=self.ram_aifs_dir,
+                                stop_event=self.stop_event,
+                                on_aifs_done=self._on_aifs_done,
+                                logger=logger
+                            )
+                        except Exception as ex:
+                            self.fatal_error = ex
+                            self._trigger_emergency_stop(f"Erreur durant le parsing streaming AIFS : {ex}")
+
+                    aifs_parser_thread = threading.Thread(
+                        target=_run_aifs_stream_parser,
+                        name="AIFSStreamParserThread",
+                        daemon=True
+                    )
+                    aifs_parser_thread.start()
+
+                    download_aifs_worker(
+                        output_dir=aifs_target_dir,
+                        run_time=eff_time,
+                        source=self.source,
+                        threads=self.threads,
+                        debug=self.debug,
+                        coordinator=aifs_coordinator
+                    )
+                    if self.stop_event.is_set():
+                        return
+
+                    print(f"✓ [AIFS] Téléchargement de toutes les échéances terminé en {time.time() - t0_aifs:.1f}s !", file=sys.__stdout__, flush=True)
+                    self._set_event("AIFS_DOWNLOADED")
+
+                    aifs_parser_thread.join(timeout=300)
+                    compress_thread.join(timeout=60)
+                    if self.stop_event.is_set():
+                        return
+                finally:
+                    aifs_coordinator.cleanup()
+            else:
+                if not self.no_ifs:
+                    self._compress_and_cleanup_ifs_medium()
+
+            if not self.stop_event.is_set():
+                print("\n🎉 [THREAD 1 : TÉLÉCHARGEMENTS] Tous les téléchargements sont terminés à 100% !", file=sys.__stdout__, flush=True)
+                self._set_event("ALL_DOWNLOADS_DONE")
+
+        except Exception as ex:
+            self.downloader_error = ex
+            self.fatal_error = ex
+            self._trigger_emergency_stop(f"Erreur dans le flux de téléchargement : {ex}")
+        finally:
+            self.downloader_active = False
+            with self.condition:
+                self.condition.notify_all()
+
+    # --- THREAD 2 : CONSOMMATEUR (PARSING & SÉRIALISATION RÉACTIVE) ---
+    def _processing_consumer_worker(self):
+        print("\n⚙️ [THREAD 2 : TRAITEMENT & PARSING] Démarrage de l'ordonnanceur dynamique...")
+
+        while not self.stop_event.is_set():
+            task_to_run: Optional[PipelineTask] = None
+
+            with self.condition:
+                if self.stop_event.is_set():
+                    break
+
+                # 1. Vérifier si toutes les tâches sont finies
+                pending_or_running = [t for t in self.tasks if t.state in [TaskState.PENDING, TaskState.RUNNING]]
+                if not pending_or_running:
+                    print("\n🎉 [THREAD 2 : TRAITEMENT] Toutes les tâches de calcul et d'export sont terminées !")
+                    break
+
+                # 2. Identifier les tâches prêtes (dont toutes les dépendances sont validées)
+                ready_tasks = []
+                for t in self.tasks:
+                    if t.state == TaskState.PENDING:
+                        deps_ok = all(self.events[req].is_set() for req in t.required_events)
+                        if deps_ok:
+                            ready_tasks.append(t)
+
+                if ready_tasks:
+                    # Trier par priorité (priorité 1 en premier)
+                    ready_tasks.sort(key=lambda x: x.priority)
+                    task_to_run = ready_tasks[0]
+                    task_to_run.state = TaskState.RUNNING
+                else:
+                    # Si aucune tâche n'est prête et que le téléchargeur a crashé
+                    if not self.downloader_active and self.downloader_error:
+                        print("\n⛔ Interruption du traitement : échec survenu dans le flux de téléchargement.")
+                        break
+
+                    # Mise en pause réactive (0% CPU) en attendant un événement
+                    self.condition.wait(timeout=1.0)
+                    continue
+
+            # 3. Exécution de la tâche hors du verrou
+            if task_to_run and not self.stop_event.is_set():
+                print(f"\n▶️ [THREAD 2 : EXÉCUTION DYNAMIQUE] Démarrage de '{task_to_run.name}'...", flush=True)
+                task_to_run.start_time = time.time()
+                try:
+                    task_to_run.action()
+                    task_to_run.end_time = time.time()
+                    task_to_run.state = TaskState.COMPLETED
+                    print(f"✓ [{task_to_run.name}] Terminé avec succès en {task_to_run.duration}s !", flush=True)
+                    self._set_event(task_to_run.completion_event)
+                except Exception as ex:
+                    task_to_run.end_time = time.time()
+                    task_to_run.state = TaskState.FAILED
+                    task_to_run.error = ex
+                    self.fatal_error = ex
+                    self._trigger_emergency_stop(f"Erreur d'exécution sur '{task_to_run.name}' : {ex}")
+                    break
+
+    def run(self):
+        t_global_start = time.time()
+
+        # Gestion de l'affinité CPU et de la politique d'ordonnancement Linux
+        if not self.dedicated_server:
+            # Mode standard : Priorités Ultra-Basses (SCHED_IDLE + CPU 0 exclu pour préserver l'usage bureautique)
+            try:
+                if hasattr(os, "SCHED_IDLE") and hasattr(os, "sched_setscheduler"):
+                    os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+            except Exception:
+                pass
+
+            try:
+                if hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
+                    current_affinity = os.sched_getaffinity(0)
+                    allowed_cpus = {cpu for cpu in current_affinity if cpu != 0}
+                    if allowed_cpus:
+                        os.sched_setaffinity(0, allowed_cpus)
+            except Exception:
+                pass
+            cpu_policy_msg = "Traitement CPU partagé (CPU 0 exclu, SCHED_IDLE)"
+        else:
+            cpu_policy_msg = "100% CPU autorisés (Serveur dédié : Cœur 0 inclus, priorité normale)"
+
+        print("=" * 88)
+        print("🚀 ORCHESTRATEUR INTELLIGENT THEMETEO — DÉCOUPLAGE DOWNLOAD & PROCESS")
+        print(f"📁 Dossier cible       : {self.output_dir.resolve()}")
+        print(f"📄 Logs Téléchargement : {self.log_file.resolve()}")
+        print(f"🧵 Concurrence         : {self.threads} threads réseau | {cpu_policy_msg}")
+        print("=" * 88)
+
+        # Nettoyage préventif des anciens fichiers temporaires orphelins en RAM
+        from src.utils.ram_storage import purge_all_orphaned_tmp_files
+        purge_all_orphaned_tmp_files()
+
+        # Redirection propre des flux stdout/stderr des téléchargements vers downloader.log
+        stream_stdout = ThreadLocalStream(sys.__stdout__, self.log_file)
+        stream_stderr = ThreadLocalStream(sys.__stderr__, self.log_file)
+        sys.stdout = stream_stdout
+        sys.stderr = stream_stderr
+
+        # Configuration des loggers de téléchargement pour écrire dans downloader.log sans polluer le terminal
+        log_handler = logging.FileHandler(str(self.log_file), mode='a', encoding='utf-8')
+        log_formatter = logging.Formatter("[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s")
+        log_handler.setFormatter(log_formatter)
+        for logger_name in ["arome_downloader", "ifs_downloader", "ecmwf_downloader", "ecmwf", "ecmwf.opendata", "urllib3", "requests"]:
+            l = logging.getLogger(logger_name)
+            l.handlers.clear()
+            l.addHandler(log_handler)
+            l.setLevel(logging.DEBUG if self.debug else logging.INFO)
+            l.propagate = False
+
+        try:
+            # Lancement des deux threads concurrents en mode daemon (pour coupure immédiate en cas de crash)
+            t_download = threading.Thread(target=self._download_producer_worker, name="DownloaderThread", daemon=True)
+            t_process = threading.Thread(target=self._processing_consumer_worker, name="ProcessorThread", daemon=True)
+
+            t_download.start()
+            t_process.start()
+
+            # Attente réactive des deux flux avec coupure instantanée si stop_event est activé
+            while t_download.is_alive() or t_process.is_alive():
+                if self.stop_event.is_set():
+                    time.sleep(0.3)
+                    break
+                time.sleep(0.1)
+        finally:
+            sys.stdout = sys.__stdout__
+            sys.stderr = sys.__stderr__
+            stream_stdout.close()
+            stream_stderr.close()
+            from src.utils.ram_storage import purge_all_orphaned_tmp_files
+            purge_all_orphaned_tmp_files()
+
+        total_elapsed = time.time() - t_global_start
+
+        # Bilan d'exécution détaillé
+        print("\n" + "=" * 88)
+        print(f"📊 BILAN D'EXÉCUTION DU PIPELINE DÉCOUPLÉ (Temps Total : {total_elapsed:.1f}s)")
+        print("=" * 88)
+        for t in self.tasks:
+            st_icon = "✓" if t.state == TaskState.COMPLETED else "❌"
+            print(f"  {st_icon} {t.name:<60} : {t.state.value:<10} ({t.duration:.1f}s)")
+        print("=" * 88)
+
+        failed = [t for t in self.tasks if t.state == TaskState.FAILED]
+        if failed or self.downloader_error or self.fatal_error:
+            print(f"\n❌ Le pipeline s'est interrompu suite à une erreur : {self.fatal_error or self.downloader_error}")
+            sys.stdout.flush()
+            import multiprocessing
+            for child in multiprocessing.active_children():
+                try:
+                    child.terminate()
+                    child.join(timeout=0.5)
+                except Exception:
+                    pass
+            os._exit(1)
+        elif self.stop_event.is_set():
+            print("\n🛑 [TheMeteo Orchestrator] Pipeline arrêté proprement sur signal système (zéro perte de données).")
+            sys.stdout.flush()
+            import multiprocessing
+            for child in multiprocessing.active_children():
+                try:
+                    child.terminate()
+                    child.join(timeout=0.5)
+                except Exception:
+                    pass
+            os._exit(0)
+        else:
+            print("🎉 PIPELINE COMPLET THEMETEO TERMINÉ AVEC SUCCÈS !")
+            sys.exit(0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Orchestrateur intelligent de téléchargement et parsing TheMeteo")
+    parser.add_argument("--output-dir", type=str, default="data", help="Répertoire de données (défaut: data)")
+    parser.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18], help="Heure du run UTC (0, 6, 12, 18)")
+    parser.add_argument("--source", type=str, default="ecmwf", choices=["azure", "aws", "google", "ecmwf"], help="Miroir ECMWF (défaut: ecmwf - Data Center Bologne)")
+    parser.add_argument("--threads", type=int, default=10, help="Threads de téléchargement par modèle (défaut: 10)")
+    parser.add_argument("--no-arome", action="store_true", help="Désactiver AROME")
+    parser.add_argument("--no-ifs", action="store_true", help="Désactiver IFS")
+    parser.add_argument("--no-aifs", action="store_true", help="Désactiver AIFS")
+    parser.add_argument("--no-upload", action="store_true", help="Désactiver l'upload Cloudflare R2")
+    parser.add_argument("--dry-run-upload", action="store_true", help="Simuler l'upload R2 sans transférer")
+    parser.add_argument("--max-age-hours", type=float, default=60.0, help="Âge maximal pour le nettoyage des runs")
+    parser.add_argument("--debug", action="store_true", help="Activer les logs détaillés de debug")
+    parser.add_argument("--keep-bin", action="store_true", help="Conserver les fichiers binaires et JSON en RAM après la fin du pipeline")
+    parser.add_argument(
+        "--dedicated-server",
+        "--dedicated_server",
+        "--dedicated",
+        action="store_true",
+        dest="dedicated_server",
+        help="Mode serveur dédié : utilise 100%% des cœurs CPU (y compris le cœur 0) et priorité normale"
+    )
+    args = parser.parse_args()
+
+    orchestrator = DynamicPipelineOrchestrator(
+        output_dir=args.output_dir,
+        run_time=args.time,
+        source=args.source,
+        threads=args.threads,
+        no_arome=args.no_arome,
+        no_ifs=args.no_ifs,
+        no_aifs=args.no_aifs,
+        no_upload=args.no_upload,
+        dry_run_upload=args.dry_run_upload,
+        max_age_hours=args.max_age_hours,
+        debug=args.debug,
+        dedicated_server=args.dedicated_server,
+        keep_bin=args.keep_bin
+    )
+    orchestrator.run()
+
+
+if __name__ == "__main__":
+    main()

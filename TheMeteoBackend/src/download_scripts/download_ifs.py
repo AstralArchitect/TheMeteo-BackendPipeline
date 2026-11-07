@@ -1,0 +1,1421 @@
+#!/usr/bin/env python3
+"""
+ECMWF Open Data Concurrent Downloader for IFS and AIFS-ENS.
+Downloads IFS (medium term) and AIFS-ENS (long term) in parallel threads.
+"""
+from typing import Tuple, Optional, Dict, Any, List
+import os
+import sys
+import json
+import time
+import shutil
+import argparse
+import traceback
+import logging
+from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+import threading
+
+# Suppression des barres de progression interactives (multiurl / tqdm)
+# qui polluent stdout/journald avec des caractères de contrôle (\r) affichés comme [blob data]
+try:
+    import multiurl.base
+    multiurl.base.progress_bar = multiurl.base.NoBar
+    _orig_dl_init = multiurl.base.DownloaderBase.__init__
+    def _silent_dl_init(self, *args, **kwargs):
+        kwargs["progress_bar"] = multiurl.base.NoBar
+        return _orig_dl_init(self, *args, **kwargs)
+    multiurl.base.DownloaderBase.__init__ = _silent_dl_init
+except Exception:
+    pass
+
+try:
+    import tqdm
+    _orig_tqdm_init = tqdm.tqdm.__init__
+    def _silent_tqdm_init(self, *args, **kwargs):
+        kwargs["disable"] = True
+        return _orig_tqdm_init(self, *args, **kwargs)
+    tqdm.tqdm.__init__ = _silent_tqdm_init
+except Exception:
+    pass
+
+from ecmwf.opendata import Client
+
+
+# État global de calibration partagé entre IFS et AIFS au sein d'un même cycle d'exécution
+_GLOBAL_CALIBRATED_STATE: Dict[str, Any] = {
+    "calibrated": False,
+    "optimal_threads": 8,
+    "peak_bw_mbps": 0.0,
+    "preferred_source": None,
+    "timestamp": 0.0,
+}
+
+
+class AdaptiveBandwidthController:
+    """
+    Contrôleur dynamique de bande passante et de concurrence pour les téléchargements ECMWF (IFS / AIFS).
+    Découvre automatiquement la capacité réelle de la ligne et ajuste le nombre de threads en continu :
+      1. Phase A (1 flux dédié sur la 1re échéance) : mesure le débit unitaire de référence R_1 (Mo/s)
+         tout en livrant le 1er pas au parser en un temps minimal.
+      2. Phase B (Salve de 4 flux parallèles) : mesure le débit agrégé R_4 (Mo/s) et le gain de
+         parallélisme G = R_4 / R_1 pour déterminer si la ligne locale a de la réserve ou sature.
+      3. Phase C (Régulation continue type TCP BBR / AIMD) :
+         - Sonde la pente de débit (RAMP_UP : +1/+2 threads) tant que le débit agrégé progresse (> +5%)
+         - Verrouille le palier optimal (CRUISE) dès que le plafond physique de la ligne est atteint
+         - Ré-étalonne automatiquement lors du passage des petits fichiers déterministes (< 20 Mo)
+           aux gros fichiers d'ensemble 50 membres (>= 20 Mo à H+036)
+         - Réduit immédiatement la voilure en cas de congestion ou d'erreur HTTP/timeout.
+    """
+
+    def __init__(
+        self,
+        model_label: str = "IFS",
+        initial_source: str = "ecmwf",
+        min_threads: int = 2,
+        max_threads: int = 20,
+        reuse_calibration: bool = False,
+        logger: Optional[logging.Logger] = None
+    ):
+        self.model_label = model_label
+        self.preferred_source = initial_source
+        self.min_threads = max(1, min_threads)
+        self.max_threads = max(self.min_threads, max_threads)
+        self.logger = logger or logging.getLogger("ifs_downloader")
+        self._lock = threading.Lock()
+
+        now = time.time()
+        if (
+            reuse_calibration
+            and _GLOBAL_CALIBRATED_STATE.get("calibrated")
+            and (now - _GLOBAL_CALIBRATED_STATE.get("timestamp", 0.0)) < 1800.0
+        ):
+            self.phase = "PHASE_A_HEADSTART"
+            self.current_threads = 1
+            self._precalibrated_threads = int(_GLOBAL_CALIBRATED_STATE.get("optimal_threads", 8))
+            self.ema_bw_mbps = float(_GLOBAL_CALIBRATED_STATE.get("peak_bw_mbps", 0.0))
+            if _GLOBAL_CALIBRATED_STATE.get("preferred_source"):
+                self.preferred_source = _GLOBAL_CALIBRATED_STATE["preferred_source"]
+        else:
+            self.phase = "PHASE_A_SINGLE"
+            self.current_threads = 1
+            self._precalibrated_threads = 8
+            self.ema_bw_mbps = 0.0
+
+        self.mode = "RAMP_UP"
+        self.r1_mbps: Optional[float] = None
+        self.r4_mbps: Optional[float] = None
+        self.phase_b_start_ts: float = 0.0
+        self.phase_b_samples: List[Tuple[float, float]] = []
+
+        self.current_regime: Optional[str] = None
+        self.epoch_start_ts: float = now
+        self.epoch_samples: List[Tuple[float, float, int]] = []
+        self.epoch_errors: int = 0
+        self.prev_epoch_bw: Optional[float] = None
+        self.prev_epoch_threads: int = self.current_threads
+        self.best_regime_bw: float = 0.0
+        self.best_regime_threads: int = 4
+        self.peak_bw_mbps: float = self.ema_bw_mbps
+        self.cruise_epochs: int = 0
+        self.ceiling_announced: bool = False
+        self.mirror_failures: Dict[str, int] = {}
+
+    def _emit_terminal(self, msg: str):
+        self.logger.info(msg)
+        try:
+            print(f"  {msg}", file=sys.__stdout__, flush=True)
+        except Exception:
+            pass
+
+    def get_max_ram_buffer(self, tmp_dir: str) -> int:
+        """Calcule dynamiquement la taille du tampon RAM (/dev/shm) autorisé sans risque de saturation."""
+        try:
+            usage = shutil.disk_usage(tmp_dir)
+            free_gb = usage.free / (1024 ** 3)
+            # Garde 6 Go de marge de sécurité dans /dev/shm pour les memmaps et tableaux de parsing
+            usable_gb = max(0.0, free_gb - 6.0)
+            # ~65 Mo par étape ENS : on n'utilise au maximum que 25% de l'espace libre utile, borné entre 6 et 20
+            max_steps = int((usable_gb * 0.25 * 1024) / 65.0)
+            return max(6, min(20, max(self.current_threads + 2, max_steps)))
+        except Exception:
+            return max(6, min(14, self.current_threads + 2))
+
+    def record_error(self, failed_source: Optional[str] = None):
+        """Notifie immédiatement une erreur réseau ou un timeout sur un flux."""
+        with self._lock:
+            self.epoch_errors += 1
+            if failed_source:
+                self.mirror_failures[failed_source] = self.mirror_failures.get(failed_source, 0) + 1
+            if self.phase == "PHASE_C_CONTINUOUS" and self.current_threads > self.min_threads + 1:
+                old_t = self.current_threads
+                self.current_threads = max(self.min_threads, int(self.current_threads * 0.75))
+                self.mode = "CRUISE"
+                self.cruise_epochs = 0
+                if self.current_threads != old_t:
+                    self.logger.warning(
+                        f"⚠️ [Auto-Scale {self.model_label}] Erreur/timeout sur '{failed_source}' -> "
+                        f"Réduction préventive des threads : {old_t} -> {self.current_threads}"
+                    )
+
+    def record_mirror_success(self, used_source: str):
+        """Bascule la source primaire si le miroir par défaut échoue de façon répétée."""
+        with self._lock:
+            if used_source != self.preferred_source:
+                primary_fails = self.mirror_failures.get(self.preferred_source, 0)
+                if primary_fails >= 2:
+                    old_src = self.preferred_source
+                    self.preferred_source = used_source
+                    _GLOBAL_CALIBRATED_STATE["preferred_source"] = used_source
+                    self._emit_terminal(
+                        f"🔄 [Auto-Scale {self.model_label}] Bascule intelligente du miroir primaire : "
+                        f"'{old_src}' -> '{used_source}' (plus réactif)"
+                    )
+
+    def on_step_completed(self, step: int, size_bytes: int, duration: float, active_concurrency: int):
+        """Enregistre la fin du téléchargement d'une échéance et réévalue la concurrence optimale."""
+        with self._lock:
+            now = time.time()
+            mb = size_bytes / (1024.0 * 1024.0)
+
+            # Cas d'un fichier déjà présent en cache local : pas un échantillon réseau
+            if duration < 0.05 or size_bytes < 50_000:
+                if self.current_threads < 8:
+                    self.current_threads = 8
+                return
+
+            stream_mbps = mb / max(0.05, duration)
+
+            # 0. Démarrage rapide pré-calibré (ex: AIFS succédant immédiatement à IFS)
+            if self.phase == "PHASE_A_HEADSTART":
+                self.r1_mbps = stream_mbps
+                self.current_threads = max(self.min_threads, min(self.max_threads, self._precalibrated_threads))
+                self.phase = "PHASE_C_CONTINUOUS"
+                self.mode = "RAMP_UP"
+                self.epoch_start_ts = now
+                self.epoch_samples.clear()
+                self._emit_terminal(
+                    f"🌐 [Calibration Réseau {self.model_label}] 1er pas H+{step:03d}h livré ({stream_mbps:.1f} Mo/s) -> "
+                    f"Activation directe à {self.current_threads} threads (profil hérité ~{self.ema_bw_mbps:.1f} Mo/s)"
+                )
+                return
+
+            # 1. PHASE A : 1 flux unique de référence sur H+000
+            if self.phase == "PHASE_A_SINGLE":
+                self.r1_mbps = stream_mbps
+                self.ema_bw_mbps = stream_mbps
+                self.peak_bw_mbps = max(self.peak_bw_mbps, stream_mbps)
+                self.phase = "PHASE_B_BURST"
+                self.current_threads = min(self.max_threads, 4)
+                self.phase_b_start_ts = now
+                self.phase_b_samples.clear()
+                self._emit_terminal(
+                    f"📶 [Calibration Réseau {self.model_label} - Phase 1/2] Débit 1 flux (H+{step:03d}h) : "
+                    f"{stream_mbps:.1f} Mo/s ({mb:.1f} Mo en {duration:.2f}s) -> Test salve 4 flux..."
+                )
+                return
+
+            # 2. PHASE B : Salve de 4 flux parallèles pour mesurer le facteur d'échelle G = R_4 / R_1
+            if self.phase == "PHASE_B_BURST":
+                self.phase_b_samples.append((mb, duration))
+                if len(self.phase_b_samples) >= 4:
+                    total_b_mb = sum(x[0] for x in self.phase_b_samples)
+                    total_b_dur = sum(x[1] for x in self.phase_b_samples)
+                    wall_dt = max(0.05, now - self.phase_b_start_ts)
+
+                    r4_wall = total_b_mb / wall_dt
+                    r4_harm = 4.0 * (total_b_mb / max(0.05, total_b_dur))
+                    self.r4_mbps = 0.5 * r4_wall + 0.5 * r4_harm
+                    r1_ref = max(0.5, self.r1_mbps or (self.r4_mbps / 2.0))
+                    gain = self.r4_mbps / r1_ref
+
+                    if gain >= 2.6:
+                        # Excellente mise à l'échelle : la ligne a une forte réserve de bande passante
+                        calibrated = int(round(4.0 * gain * 0.85))
+                        calibrated = max(8, min(self.max_threads, calibrated))
+                        self.mode = "RAMP_UP"
+                    elif gain >= 1.8:
+                        calibrated = int(round(4.0 * gain * 0.75))
+                        calibrated = max(6, min(12, calibrated))
+                        self.mode = "RAMP_UP"
+                    elif gain >= 1.25:
+                        calibrated = 4
+                        self.mode = "CRUISE"
+                    else:
+                        # La ligne sature dès 1 à 3 flux
+                        calibrated = 3
+                        self.mode = "CRUISE"
+
+                    self.current_threads = max(self.min_threads, min(self.max_threads, calibrated))
+                    self.ema_bw_mbps = self.r4_mbps
+                    self.peak_bw_mbps = max(self.peak_bw_mbps, self.r4_mbps)
+                    self.best_regime_bw = self.r4_mbps
+                    self.best_regime_threads = self.current_threads
+                    self.prev_epoch_bw = self.r4_mbps
+                    self.prev_epoch_threads = 4
+
+                    self.phase = "PHASE_C_CONTINUOUS"
+                    self.epoch_start_ts = now
+                    self.epoch_samples.clear()
+
+                    _GLOBAL_CALIBRATED_STATE["calibrated"] = True
+                    _GLOBAL_CALIBRATED_STATE["optimal_threads"] = self.current_threads
+                    _GLOBAL_CALIBRATED_STATE["peak_bw_mbps"] = self.peak_bw_mbps
+                    _GLOBAL_CALIBRATED_STATE["timestamp"] = now
+
+                    self._emit_terminal(
+                        f"🚀 [Calibration Réseau {self.model_label} - Phase 2/2] Débit 4 flux : {self.r4_mbps:.1f} Mo/s "
+                        f"(Gain x{gain:.2f} vs 1 flux) -> Concurrence calibrée à {self.current_threads} threads ({self.mode})"
+                    )
+                return
+
+            # 3. PHASE C : Régulation dynamique continue tout au long du téléchargement
+            step_regime = "ENS_LARGE" if mb >= 20.0 else "DET_SMALL"
+            if self.current_regime is not None and step_regime != self.current_regime:
+                # Changement de régime (ex: transition H+033 déterministe -> H+036 ensemble 50 membres ~60 Mo)
+                self.current_regime = step_regime
+                self.epoch_samples.clear()
+                self.epoch_start_ts = now
+                self.prev_epoch_bw = None
+                self.best_regime_bw = 0.0
+                self.mode = "RAMP_UP"
+                self.cruise_epochs = 0
+                self.ceiling_announced = False
+            else:
+                self.current_regime = step_regime
+
+            eff_conc = max(1, active_concurrency)
+            self.epoch_samples.append((mb, duration, eff_conc))
+
+            target_samples = max(3, min(8, self.current_threads // 2))
+            elapsed_epoch = now - self.epoch_start_ts
+            # Évaluation rapide dès 2 fichiers si l'époque dure > 4s (réactivité immédiate en cas de chute brutale de débit)
+            if len(self.epoch_samples) < target_samples and not (len(self.epoch_samples) >= 2 and elapsed_epoch >= 4.0):
+                return
+
+            # Calcul du débit agrégé réel sur l'époque écoulée (immunisé contre les effets de bord de salve)
+            sum_mb = sum(s[0] for s in self.epoch_samples)
+            sum_dur = sum(s[1] for s in self.epoch_samples)
+            avg_conc = sum(s[2] for s in self.epoch_samples) / len(self.epoch_samples)
+            per_stream_rate = sum_mb / max(0.05, sum_dur)
+            harm_agg_bw = avg_conc * per_stream_rate
+
+            wall_dt = max(0.1, elapsed_epoch)
+            wall_agg_bw = sum_mb / wall_dt
+            curr_bw = 0.65 * harm_agg_bw + 0.35 * min(harm_agg_bw * 1.25, wall_agg_bw)
+
+            self.ema_bw_mbps = curr_bw if self.ema_bw_mbps <= 0.0 else (0.6 * curr_bw + 0.4 * self.ema_bw_mbps)
+            self.peak_bw_mbps = max(self.peak_bw_mbps, curr_bw)
+
+            old_threads = self.current_threads
+            new_threads = old_threads
+
+            if self.epoch_errors > 0:
+                self.epoch_errors = 0
+                self.mode = "CRUISE"
+                self.cruise_epochs = 0
+            elif self.prev_epoch_bw is None:
+                # 1re époque du nouveau régime (ex: premiers fichiers de 60 Mo à H+036+)
+                self.prev_epoch_bw = curr_bw
+                self.prev_epoch_threads = old_threads
+                self.best_regime_bw = curr_bw
+                self.best_regime_threads = old_threads
+                if self.mode == "RAMP_UP" and old_threads < self.max_threads:
+                    new_threads = min(self.max_threads, old_threads + 2)
+                    self.logger.info(
+                        f"⚡ [Auto-Scale {self.model_label}] Régime {self.current_regime} ({curr_bw:.1f} Mo/s) : "
+                        f"Sonde d'accélération {old_threads} -> {new_threads} threads"
+                    )
+            else:
+                bw_ratio = curr_bw / max(0.1, self.prev_epoch_bw)
+                ceiling_ratio = curr_bw / max(0.1, self.best_regime_bw) if self.best_regime_bw > 0 else 1.0
+
+                if curr_bw > self.best_regime_bw * 1.03:
+                    self.best_regime_bw = curr_bw
+                    self.best_regime_threads = old_threads
+
+                # Détection prioritaire d'une chute de bande passante (brutale vs époque précédente OU glissante vs plafond)
+                if (bw_ratio < 0.82 or ceiling_ratio < 0.78) and old_threads > self.min_threads:
+                    ref_bw = max(self.prev_epoch_bw, self.best_regime_bw)
+                    ref_threads = self.best_regime_threads if self.best_regime_bw >= self.prev_epoch_bw else old_threads
+                    # Réduction proportionnelle à la chute de débit (évite de rester bloqué avec trop de threads)
+                    prop_threads = int(round(ref_threads * (curr_bw / max(0.1, ref_bw)))) + 1
+                    new_threads = max(self.min_threads, min(old_threads - 1, prop_threads))
+                    self.mode = "CRUISE"
+                    self.cruise_epochs = 0
+                    self.ceiling_announced = False
+                    # Réaligne la référence du régime sur le nouveau débit pour détecter d'éventuelles chutes supplémentaires
+                    self.best_regime_bw = curr_bw
+                    self.best_regime_threads = new_threads
+                    if new_threads != old_threads:
+                        self._emit_terminal(
+                            f"📉 [Auto-Scale {self.model_label}] Chute de bande passante détectée "
+                            f"({ref_bw:.1f} -> {curr_bw:.1f} Mo/s) : Réduction {old_threads} -> {new_threads} threads"
+                        )
+                elif self.mode == "RAMP_UP":
+                    if bw_ratio >= 1.05:
+                        # Le débit global continue de grimper significativement (> +5%)
+                        step_inc = 2 if bw_ratio >= 1.15 else 1
+                        new_threads = min(self.max_threads, old_threads + step_inc)
+                        self.ceiling_announced = False
+                        if new_threads != old_threads:
+                            self._emit_terminal(
+                                f"⚡ [Auto-Scale {self.model_label}] Débit en hausse ({self.prev_epoch_bw:.1f} -> "
+                                f"{curr_bw:.1f} Mo/s, +{(bw_ratio - 1.0) * 100:.0f}%) : Threads {old_threads} -> {new_threads}"
+                            )
+                    else:
+                        # Plafond de la bande passante atteint : ajouter des threads n'augmente plus le débit
+                        if old_threads > self.prev_epoch_threads and bw_ratio < 1.02:
+                            new_threads = max(self.min_threads, self.prev_epoch_threads)
+                        self.mode = "CRUISE"
+                        self.cruise_epochs = 0
+                        if not self.ceiling_announced:
+                            self.ceiling_announced = True
+                            self._emit_terminal(
+                                f"🎯 [Auto-Scale {self.model_label}] Plafond bande passante atteint (~{curr_bw:.1f} Mo/s) : "
+                                f"Stabilisation optimale à {new_threads} threads"
+                            )
+                        else:
+                            self.logger.debug(
+                                f"🎯 [Auto-Scale {self.model_label}] Maintien du plafond (~{curr_bw:.1f} Mo/s) à {new_threads} threads"
+                            )
+                else:
+                    # Mode CRUISE : surveillance continue et sonde périodique douce (+1 thread) pour capter une reprise de débit
+                    self.cruise_epochs += 1
+                    if bw_ratio >= 1.15 and old_threads < self.max_threads:
+                        # Reprise franche de la bande passante détectée (> +15%) : ré-accélération immédiate !
+                        new_threads = min(self.max_threads, old_threads + 2)
+                        self.mode = "RAMP_UP"
+                        self.cruise_epochs = 0
+                        self.ceiling_announced = False
+                        self._emit_terminal(
+                            f"⚡ [Auto-Scale {self.model_label}] Reprise réseau détectée ({self.prev_epoch_bw:.1f} -> "
+                            f"{curr_bw:.1f} Mo/s) : Relance {old_threads} -> {new_threads} threads"
+                        )
+                    elif self.cruise_epochs >= 2 and old_threads < self.max_threads:
+                        new_threads = min(self.max_threads, old_threads + 1)
+                        self.mode = "RAMP_UP"
+                        self.cruise_epochs = 0
+
+                self.prev_epoch_bw = curr_bw
+                self.prev_epoch_threads = old_threads
+
+            self.current_threads = max(self.min_threads, min(self.max_threads, new_threads))
+            self.epoch_samples.clear()
+            self.epoch_start_ts = now
+
+            _GLOBAL_CALIBRATED_STATE["calibrated"] = True
+            _GLOBAL_CALIBRATED_STATE["optimal_threads"] = self.current_threads
+            _GLOBAL_CALIBRATED_STATE["peak_bw_mbps"] = max(
+                _GLOBAL_CALIBRATED_STATE.get("peak_bw_mbps", 0.0),
+                self.peak_bw_mbps
+            )
+            _GLOBAL_CALIBRATED_STATE["timestamp"] = now
+
+def setup_logger(debug=False):
+    """Configuration du logger qui écrit sur la sortie d'erreur (stderr)."""
+    level = logging.DEBUG if debug else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        stream=sys.stderr
+    )
+
+def _normalize_grib_step(filepath: str, target_step: int, target_time: int):
+    """Réécrit les en-têtes 'step' et 'dataTime' du fichier GRIB téléchargé via fallback pour garantir l'alignement strict du run."""
+    import eccodes
+    tmp_out = filepath + ".norm"
+    try:
+        with open(filepath, 'rb') as f_in, open(tmp_out, 'wb') as f_out:
+            while True:
+                gid = eccodes.codes_grib_new_from_file(f_in)
+                if gid is None:
+                    break
+                eccodes.codes_set(gid, 'step', target_step)
+                eccodes.codes_set(gid, 'dataTime', target_time * 100)
+                eccodes.codes_write(gid, f_out)
+                eccodes.codes_release(gid)
+        os.replace(tmp_out, filepath)
+    except Exception:
+        if os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except Exception:
+                pass
+
+
+def _download_single_step(
+    model: str,
+    step: int,
+    run_time: int,
+    params: List[str],
+    source: str,
+    tmp_path: str,
+    max_retries: int = 4,
+    pl_levels: Optional[List[int]] = None,
+    pl_params: Optional[List[str]] = None,
+    sfc_stream: str = "enfo",
+    sfc_type: str = "pf",
+    pl_stream: str = "oper",
+    pl_type: str = "fc",
+    sfc_det_params: Optional[List[str]] = None,
+    controller: Optional[AdaptiveBandwidthController] = None
+) -> Tuple[int, int, float]:
+    """Télécharge une échéance unique avec cache local, bascule multi-miroirs automatique (ECMWF -> Azure -> AWS) et fallback 00z/12z."""
+    # 1. Vérification du cache local existant (reprise sur incident)
+    if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 50_000:
+        return step, os.path.getsize(tmp_path), 0.01
+
+    last_err = None
+    tmp_path_pl = tmp_path + ".pl"
+    tmp_path_det = tmp_path + ".det"
+    tmp_target = tmp_path + ".tmp"
+    base_run = 0 if run_time == 6 else (12 if run_time == 18 else None)
+    eff_source = controller.preferred_source if controller is not None else source
+    mirrors = [eff_source] + [s for s in ["ecmwf", "azure", "aws", "google"] if s != eff_source]
+
+    for attempt in range(1, max_retries + 1):
+        curr_source = mirrors[(attempt - 1) % len(mirrors)]
+        try:
+            t0 = time.time()
+            client = Client(
+                source=curr_source,
+                model=model,
+                resol="0p25",
+                maximum_retries=3,
+                retry_after=3,
+                use_server_retry_after=False
+            )
+            try:
+                # 1. Paramètres de surface principaux
+                client.retrieve(
+                    time=run_time,
+                    step=step,
+                    stream=sfc_stream,
+                    type=sfc_type,
+                    param=params,
+                    target=tmp_target
+                )
+                # 2. Paramètres de surface déterministes complémentaires (ex: mucape en zone de chevauchement)
+                if sfc_det_params:
+                    client.retrieve(
+                        time=run_time,
+                        step=step,
+                        stream="oper",
+                        type="fc",
+                        param=sfc_det_params,
+                        target=tmp_path_det
+                    )
+                # 3. Paramètres d'altitude sur niveaux de pression (1 membre déterministe pour court terme)
+                if pl_levels and pl_params:
+                    client.retrieve(
+                        time=run_time,
+                        step=step,
+                        stream=pl_stream,
+                        type=pl_type,
+                        levtype="pl",
+                        levelist=pl_levels,
+                        param=pl_params,
+                        target=tmp_path_pl
+                    )
+            except Exception as e_primary:
+                # Si l'échéance dépasse l'horizon du run 06z/18z (ex: H+150h), récupération automatique sur le run 00z/12z (+6h)
+                if base_run is not None:
+                    step_offset = (run_time - base_run) % 24
+                    client.retrieve(
+                        time=base_run,
+                        step=step + step_offset,
+                        stream=sfc_stream,
+                        type=sfc_type,
+                        param=params,
+                        target=tmp_target
+                    )
+                    _normalize_grib_step(tmp_target, step, run_time)
+                    if sfc_det_params:
+                        client.retrieve(
+                            time=base_run,
+                            step=step + step_offset,
+                            stream="oper",
+                            type="fc",
+                            param=sfc_det_params,
+                            target=tmp_path_det
+                        )
+                        _normalize_grib_step(tmp_path_det, step, run_time)
+                    if pl_levels and pl_params:
+                        client.retrieve(
+                            time=base_run,
+                            step=step + step_offset,
+                            stream=pl_stream,
+                            type=pl_type,
+                            levtype="pl",
+                            levelist=pl_levels,
+                            param=pl_params,
+                            target=tmp_path_pl
+                        )
+                        _normalize_grib_step(tmp_path_pl, step, run_time)
+                else:
+                    raise e_primary
+
+            # Concaténation binaire des messages GRIB déterministes complémentaires et d'altitude
+            for extra_p in (tmp_path_det, tmp_path_pl):
+                if os.path.exists(extra_p):
+                    with open(tmp_target, 'ab') as out_f, open(extra_p, 'rb') as in_f:
+                        out_f.write(in_f.read())
+                    try:
+                        os.remove(extra_p)
+                    except Exception:
+                        pass
+
+            os.replace(tmp_target, tmp_path)
+            duration = time.time() - t0
+            size_bytes = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+            if controller is not None:
+                controller.record_mirror_success(curr_source)
+            return step, size_bytes, duration
+        except Exception as e:
+            if controller is not None:
+                controller.record_error(curr_source)
+            for cleanup_p in (tmp_target, tmp_path_det, tmp_path_pl):
+                if os.path.exists(cleanup_p):
+                    try:
+                        os.remove(cleanup_p)
+                    except Exception:
+                        pass
+            last_err = e
+            logging.getLogger("ifs_downloader").warning(
+                f"[IFS H+{step:03d}h] Tentative {attempt}/{max_retries} échouée sur '{curr_source}': {e}. Bascule..."
+            )
+            time.sleep(1.0 * attempt)
+    raise RuntimeError(f"Échec après {max_retries} tentatives pour l'échéance IFS H+{step:03d}h : {last_err}")
+
+
+
+def download_ifs_worker(
+    output_dir: str,
+    run_time: int,
+    source: str = "ecmwf",
+    threads: int = 10,
+    debug: bool = False,
+    coordinator: Optional[Any] = None
+) -> Dict[str, Any]:
+    """Worker function for downloading ECMWF IFS data with multi-threaded step concurrency."""
+    logger = logging.getLogger("ifs_downloader")
+    start_t = time.time()
+    
+    base_parameters_ifs = [
+        "2t",      # temperature_2m
+        "2d",      # dewpoint_2m
+        "10u",     # windspeed_10m (U)
+        "10v",     # windspeed_10m (V)
+        "msl",     # pressure_msl
+        "tp",      # total_precipitation
+        "sf",      # snowfall
+        "tcc",     # total_cloud_cover
+    ]
+
+    # Niveaux de pression et paramètres d'altitude pour le diagnostic d'instabilité court terme (t925/t850/t700/t500, w700/w500)
+    pl_levels_ifs = [925, 850, 700, 500]
+    pl_params_ifs = ["t", "w"]
+
+    output_file_ifs = os.path.join(output_dir, "ifs_medium_term.grib") if coordinator is None else None
+    # Buffer temporaire en RAM (/dev/shm prioritaire pour les petits fragments GRIB éphémères)
+    if coordinator is not None:
+        tmp_dir = str(coordinator.tmp_dir)
+    else:
+        from src.utils.ram_storage import get_ram_path
+        tmp_dir = str(get_ram_path(f"_tmp_ifs_steps_{int(time.time())}"))
+    os.makedirs(tmp_dir, exist_ok=True)
+
+    # 0h à 144h par pas de 3h, puis 150h à 204h par pas de 6h (Couverture étendue jusqu'à J+8)
+    steps_ifs = list(range(0, 144 + 1, 3)) + list(range(150, 204 + 1, 6))
+    n_steps = len(steps_ifs)
+    
+    mode_label = "STREAMING RAM (Auto-Scale)" if coordinator is not None else "STANDALONE (Auto-Scale)"
+    controller = AdaptiveBandwidthController(
+        model_label="IFS",
+        initial_source=source,
+        min_threads=2,
+        max_threads=max(16, threads * 2),
+        reuse_calibration=False,
+        logger=logger
+    )
+    logger.info(
+        f"[IFS] Téléchargement ({mode_label}, auto-scale 2..{controller.max_threads} threads, "
+        f"source initiale: '{source}', {n_steps} échéances, run: {run_time:02d}z)..."
+    )
+
+    step_files = {}
+    completed = 0
+    total_bytes = 0
+    curr_offset = 0
+    step_offsets = []
+    next_step_idx = 0
+
+    eff_max_short_hours = max(0, 60 - run_time)
+    min_med_step = max(0, 36 - run_time)
+
+    def _get_step_cfg(s: int):
+        gust_param = "10fg3" if (93 <= s <= 144) else "10fg"
+        p = base_parameters_ifs + [gust_param]
+        if s < min_med_step:
+            # 1. Court Terme exclusif : Déterministe oper/fc (avec mucape + altitude, 0 membre d'ensemble)
+            return p + ["mucape"], pl_levels_ifs, pl_params_ifs, "oper", "fc", "oper", "fc", None
+        elif s <= eff_max_short_hours:
+            # 2. Chevauchement Court + Moyen : Surface enfo/pf (sans mucape !) + mucape/altitude sur oper/fc déterministe
+            return p, pl_levels_ifs, pl_params_ifs, "enfo", "pf", "oper", "fc", ["mucape"]
+        else:
+            # 3. Moyen Terme exclusif : Surface enfo/pf (sans mucape, ZÉRO altitude)
+            return p, None, None, "enfo", "pf", None, None, None
+
+    with ThreadPoolExecutor(max_workers=controller.max_threads, thread_name_prefix="DownloaderWorker") as executor:
+        # 1. Mode STREAMING DIRECT AVEC AUTO-SCALING RÉSEAU ET BACKPRESSURE RAM DYNAMIQUE
+        if coordinator is not None:
+            pending_futures = {}
+            step_idx_cursor = 0
+            try:
+                while step_idx_cursor < n_steps or pending_futures:
+                    target_threads = controller.current_threads
+                    max_ram_buffer = controller.get_max_ram_buffer(tmp_dir)
+                    while (
+                        step_idx_cursor < n_steps
+                        and len(pending_futures) < target_threads
+                        and coordinator.buffered_count() < max_ram_buffer
+                    ):
+                        s = steps_ifs[step_idx_cursor]
+                        step_idx_cursor += 1
+                        s_params, s_pl_lvls, s_pl_pars, sfc_st, sfc_tp, pl_st, pl_tp, det_pars = _get_step_cfg(s)
+                        fut = executor.submit(
+                            _download_single_step,
+                            "ifs",
+                            s,
+                            run_time,
+                            s_params,
+                            controller.preferred_source,
+                            os.path.join(tmp_dir, f"step_{s:03d}.grib"),
+                            3,
+                            s_pl_lvls,
+                            s_pl_pars,
+                            sfc_st,
+                            sfc_tp,
+                            pl_st or "oper",
+                            pl_tp or "fc",
+                            det_pars,
+                            controller
+                        )
+                        pending_futures[fut] = (s, max(1, len(pending_futures) + 1))
+                        target_threads = controller.current_threads
+
+                    if not pending_futures:
+                        coordinator.wait_for_buffer_space(max_ram_buffer, timeout=0.3)
+                        continue
+
+                    done, _ = wait(pending_futures.keys(), timeout=0.3, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        _, sub_conc = pending_futures.pop(future)
+                        active_conc = max(sub_conc, len(pending_futures) + 1)
+                        s_hour, s_bytes, s_dur = future.result()
+                        controller.on_step_completed(s_hour, s_bytes, s_dur, active_concurrency=active_conc)
+                        sf_path = os.path.join(tmp_dir, f"step_{s_hour:03d}.grib")
+                        completed += 1
+                        total_bytes += s_bytes
+                        mb = s_bytes / (1024 * 1024)
+                        logger.info(
+                            f"[IFS] [{completed:02d}/{n_steps}] H+{s_hour:03d}h "
+                            f"({mb:.1f} MB en {s_dur:.1f}s | ~{controller.ema_bw_mbps:.1f} Mo/s | {controller.current_threads} thr) -> Prêt en RAM"
+                        )
+                        coordinator.on_step_downloaded(s_hour, sf_path)
+
+                coordinator.on_download_finished()
+            except Exception as e:
+                coordinator.on_download_finished(error=e)
+                raise
+            elapsed = time.time() - start_t
+            file_mb = total_bytes / (1024 * 1024)
+            avg_speed = file_mb / max(0.1, elapsed)
+            logger.info(
+                f"[IFS] Téléchargement streaming terminé en {elapsed:.1f}s "
+                f"({file_mb:.1f} MB en RAM, moyenne: {avg_speed:.1f} Mo/s, pic: {controller.peak_bw_mbps:.1f} Mo/s). Zéro fichier SSD."
+            )
+            return {
+                "model": "ifs",
+                "source": controller.preferred_source,
+                "file": None,
+                "steps_count": len(steps_ifs),
+                "file_bytes": total_bytes,
+                "file_mb": round(file_mb, 2),
+                "elapsed_seconds": round(elapsed, 2),
+                "avg_mb_per_sec": round(avg_speed, 2),
+                "peak_mb_per_sec": round(controller.peak_bw_mbps, 2),
+                "final_threads": controller.current_threads
+            }
+
+        # 2. Mode LEGACY / STANDALONE : concaténation dans le fichier monolithique avec auto-scaling dynamique
+        pending_futures = {}
+        step_idx_cursor = 0
+        with open(output_file_ifs, 'wb') as outfile:
+            while step_idx_cursor < n_steps or pending_futures:
+                target_threads = controller.current_threads
+                max_ram_buffer = controller.get_max_ram_buffer(tmp_dir)
+                while (
+                    step_idx_cursor < n_steps
+                    and len(pending_futures) < target_threads
+                    and len(step_files) < max_ram_buffer
+                ):
+                    s = steps_ifs[step_idx_cursor]
+                    step_idx_cursor += 1
+                    s_params, s_pl_lvls, s_pl_pars, sfc_st, sfc_tp, pl_st, pl_tp, det_pars = _get_step_cfg(s)
+                    fut = executor.submit(
+                        _download_single_step,
+                        "ifs",
+                        s,
+                        run_time,
+                        s_params,
+                        controller.preferred_source,
+                        os.path.join(tmp_dir, f"step_{s:03d}.grib"),
+                        3,
+                        s_pl_lvls,
+                        s_pl_pars,
+                        sfc_st,
+                        sfc_tp,
+                        pl_st or "oper",
+                        pl_tp or "fc",
+                        det_pars,
+                        controller
+                    )
+                    pending_futures[fut] = (s, max(1, len(pending_futures) + 1))
+                    target_threads = controller.current_threads
+
+                if not pending_futures:
+                    time.sleep(0.1)
+                    continue
+
+                done, _ = wait(pending_futures.keys(), timeout=0.3, return_when=FIRST_COMPLETED)
+                for future in done:
+                    _, sub_conc = pending_futures.pop(future)
+                    active_conc = max(sub_conc, len(pending_futures) + 1)
+                    s_hour, s_bytes, s_dur = future.result()
+                    controller.on_step_completed(s_hour, s_bytes, s_dur, active_concurrency=active_conc)
+                    step_files[s_hour] = os.path.join(tmp_dir, f"step_{s_hour:03d}.grib")
+                    completed += 1
+                    total_bytes += s_bytes
+                    mb = s_bytes / (1024 * 1024)
+                    logger.info(
+                        f"[IFS] [{completed:02d}/{n_steps}] H+{s_hour:03d}h "
+                        f"({mb:.1f} MB en {s_dur:.1f}s | ~{controller.ema_bw_mbps:.1f} Mo/s | {controller.current_threads} thr)"
+                    )
+
+                    # Injection ordonnée en streaming au fil de l'eau et purge immédiate de la RAM
+                    while next_step_idx < n_steps and steps_ifs[next_step_idx] in step_files:
+                        target_s = steps_ifs[next_step_idx]
+                        sf_path = step_files.pop(target_s)
+                        sf_size = os.path.getsize(sf_path) if os.path.exists(sf_path) else 0
+                        step_offsets.append([target_s, curr_offset, curr_offset + sf_size])
+                        curr_offset += sf_size
+                        with open(sf_path, 'rb') as infile:
+                            while True:
+                                chunk = infile.read(16 * 1024 * 1024)
+                                if not chunk:
+                                    break
+                                outfile.write(chunk)
+                        try:
+                            os.remove(sf_path)
+                        except Exception:
+                            pass
+                        next_step_idx += 1
+
+    try:
+        if os.path.exists(tmp_dir):
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception:
+        pass
+
+    # Génération instantanée de l'index sidecar (.idx.json) pour accélérer le parsing
+    try:
+        from src.IFS.parse_ifs_utils import get_grib_base_time
+    except ImportError:
+        try:
+            from IFS.parse_ifs_utils import get_grib_base_time
+        except ImportError:
+            get_grib_base_time = None
+
+    base_time_str = "N/A"
+    if get_grib_base_time is not None:
+        try:
+            base_time_str, _ = get_grib_base_time(output_file_ifs)
+        except Exception:
+            pass
+
+    idx_file = output_file_ifs + ".idx.json"
+    try:
+        idx_payload = {
+            'file_size': curr_offset,
+            'base_time': base_time_str,
+            'step_offsets': step_offsets
+        }
+        with open(idx_file + ".tmp", 'w', encoding='utf-8') as f_idx:
+            json.dump(idx_payload, f_idx, indent=2)
+        os.replace(idx_file + ".tmp", idx_file)
+        logger.info(f"[IFS] Index des offsets généré : {idx_file} ({len(step_offsets)} pas indexés)")
+    except Exception as e:
+        logger.warning(f"[IFS] Impossible d'écrire l'index d'offsets : {e}")
+
+    elapsed = time.time() - start_t
+    file_size = os.path.getsize(output_file_ifs) if os.path.exists(output_file_ifs) else 0
+    file_mb = file_size / (1024 * 1024)
+    avg_speed = file_mb / max(0.1, elapsed)
+    logger.info(f"[IFS] Téléchargement terminé en {elapsed:.1f}s ({file_mb:.1f} MB).")
+    
+    return {
+        "model": "ifs",
+        "source": source,
+        "file": output_file_ifs,
+        "steps_count": len(steps_ifs),
+        "file_bytes": file_size,
+        "file_mb": round(file_mb, 2),
+        "elapsed_seconds": round(elapsed, 2),
+        "avg_mb_per_sec": round(avg_speed, 2)
+    }
+
+def _download_single_step_aifs(
+    step: int,
+    run_time: int,
+    sfc_params: List[str],
+    source: str,
+    tmp_path: str,
+    max_retries: int = 4,
+    controller: Optional[AdaptiveBandwidthController] = None
+) -> Tuple[int, int, float]:
+    """Télécharge une échéance unique AIFS-ENS avec cache local, bascule multi-miroirs automatique (ECMWF -> Azure -> AWS) et fallback."""
+    # 1. Vérification du cache local existant (reprise sur incident)
+    if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 50_000:
+        return step, os.path.getsize(tmp_path), 0.01
+
+    last_err = None
+    tmp_path_pl = tmp_path + ".pl"
+    tmp_target = tmp_path + ".tmp"
+    base_run = 0 if run_time == 6 else (12 if run_time == 18 else None)
+    eff_source = controller.preferred_source if controller is not None else source
+    mirrors = [eff_source] + [s for s in ["ecmwf", "azure", "aws", "google"] if s != eff_source]
+
+    for attempt in range(1, max_retries + 1):
+        curr_source = mirrors[(attempt - 1) % len(mirrors)]
+        try:
+            t0 = time.time()
+            client = Client(
+                source=curr_source,
+                model="aifs-ens",
+                resol="0p25",
+                maximum_retries=3,
+                retry_after=3,
+                use_server_retry_after=False
+            )
+            try:
+                # Paramètres de surface uniquement (100% sol : 2t, 2d, 10u, 10v, msl, tp, tcc)
+                client.retrieve(
+                    time=run_time,
+                    step=step,
+                    type="pf",
+                    param=sfc_params,
+                    target=tmp_target
+                )
+            except Exception as e_primary:
+                # Si AIFS n'est pas produit pour 06z/18z, récupération automatique sur le run 00z/12z (+6h)
+                if base_run is not None:
+                    step_offset = (run_time - base_run) % 24
+                    client.retrieve(
+                        time=base_run,
+                        step=step + step_offset,
+                        type="pf",
+                        param=sfc_params,
+                        target=tmp_target
+                    )
+                    _normalize_grib_step(tmp_target, step, run_time)
+                else:
+                    raise e_primary
+
+            os.replace(tmp_target, tmp_path)
+            duration = time.time() - t0
+            size_bytes = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+            if controller is not None:
+                controller.record_mirror_success(curr_source)
+            return step, size_bytes, duration
+        except Exception as e:
+            if controller is not None:
+                controller.record_error(curr_source)
+            if os.path.exists(tmp_target):
+                try:
+                    os.remove(tmp_target)
+                except Exception:
+                    pass
+            if os.path.exists(tmp_path_pl):
+                try:
+                    os.remove(tmp_path_pl)
+                except Exception:
+                    pass
+            last_err = e
+            logging.getLogger("aifs_downloader").warning(
+                f"[AIFS H+{step:03d}h] Tentative {attempt}/{max_retries} échouée sur '{curr_source}': {e}. Bascule..."
+            )
+            time.sleep(1.0 * attempt)
+    raise RuntimeError(f"Échec après {max_retries} tentatives pour l'échéance AIFS H+{step:03d}h : {last_err}")
+
+
+def download_aifs_worker(
+    output_dir: str,
+    run_time: int,
+    source: str = "ecmwf",
+    threads: int = 10,
+    debug: bool = False,
+    coordinator: Optional[Any] = None
+) -> Dict[str, Any]:
+    """Worker function for downloading AIFS-ENS data (long term) with step-level concurrency."""
+    logger = logging.getLogger("aifs_downloader")
+    start_t = time.time()
+    
+    parameters_aifs = [
+        "2t",   # 2m temperature
+        "2d",   # 2m dewpoint
+        "10u",  # 10m u-wind
+        "10v",  # 10m v-wind
+        "msl",  # mean sea level pressure
+        "tp",   # total precipitation
+        "tcc",  # total cloud cover (%)
+    ]
+
+    output_file_aifs = os.path.join(output_dir, "aifs_ensemble.grib")
+    from src.utils.ram_storage import get_ram_path, is_ram_path
+    if coordinator is not None and hasattr(coordinator, "tmp_dir"):
+        tmp_dir = str(coordinator.tmp_dir)
+    else:
+        tmp_dir = str(get_ram_path(f"_tmp_aifs_steps_{int(time.time())}"))
+    os.makedirs(tmp_dir, exist_ok=True)
+
+    # Calage dynamique exact pour couvrir J+8 à J+14 avec décalage solaire : démarre à -12h de J+8 00:00 UTC (180h relatif à 00z de J0)
+    min_aifs_step = max(0, 180 - run_time)
+    steps_aifs = list(range(min_aifs_step, 360 + 1, 6))
+    n_steps = len(steps_aifs)
+    is_ram = is_ram_path(output_dir) or (coordinator is not None)
+    dest_desc = f"RAM tmpfs Streaming Direct ({tmp_dir})" if coordinator is not None else (
+        f"RAM tmpfs (Zéro écriture SSD) -> {output_file_aifs}" if is_ram else output_file_aifs
+    )
+    controller = AdaptiveBandwidthController(
+        model_label="AIFS",
+        initial_source=source,
+        min_threads=2,
+        max_threads=max(16, threads * 2),
+        reuse_calibration=True,
+        logger=logger
+    )
+    logger.info(
+        f"[AIFS-ENS] Téléchargement (auto-scale 2..{controller.max_threads} threads, "
+        f"source: '{controller.preferred_source}', {n_steps} échéances [H+{min_aifs_step:03d}h..H+360h], "
+        f"run: {run_time:02d}z, cible: {dest_desc})..."
+    )
+    
+    step_files = {}
+    completed = 0
+    total_bytes = 0
+    curr_offset = 0
+    step_offsets = []
+    next_step_idx = 0
+
+    with ThreadPoolExecutor(max_workers=controller.max_threads, thread_name_prefix="DownloaderWorker") as executor:
+        # 1. Mode STREAMING DIRECT AVEC AUTO-SCALING RÉSEAU ET BACKPRESSURE RAM DYNAMIQUE
+        if coordinator is not None:
+            pending_futures = {}
+            step_idx_cursor = 0
+            try:
+                while step_idx_cursor < n_steps or pending_futures:
+                    target_threads = controller.current_threads
+                    max_ram_buffer = controller.get_max_ram_buffer(tmp_dir)
+                    while (
+                        step_idx_cursor < n_steps
+                        and len(pending_futures) < target_threads
+                        and coordinator.buffered_count() < max_ram_buffer
+                    ):
+                        s = steps_aifs[step_idx_cursor]
+                        step_idx_cursor += 1
+                        fut = executor.submit(
+                            _download_single_step_aifs,
+                            s,
+                            run_time,
+                            parameters_aifs,
+                            controller.preferred_source,
+                            os.path.join(tmp_dir, f"step_{s:03d}.grib"),
+                            4,
+                            controller
+                        )
+                        pending_futures[fut] = (s, max(1, len(pending_futures) + 1))
+                        target_threads = controller.current_threads
+
+                    if not pending_futures:
+                        coordinator.wait_for_buffer_space(max_ram_buffer, timeout=0.3)
+                        continue
+
+                    done, _ = wait(pending_futures.keys(), timeout=0.3, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        _, sub_conc = pending_futures.pop(future)
+                        active_conc = max(sub_conc, len(pending_futures) + 1)
+                        s_hour, s_bytes, s_dur = future.result()
+                        controller.on_step_completed(s_hour, s_bytes, s_dur, active_concurrency=active_conc)
+                        sf_path = os.path.join(tmp_dir, f"step_{s_hour:03d}.grib")
+                        completed += 1
+                        total_bytes += s_bytes
+                        mb = s_bytes / (1024 * 1024)
+                        logger.info(
+                            f"[AIFS-ENS] [{completed:02d}/{n_steps}] H+{s_hour:03d}h "
+                            f"({mb:.1f} MB en {s_dur:.1f}s | ~{controller.ema_bw_mbps:.1f} Mo/s | {controller.current_threads} thr) -> Prêt en RAM"
+                        )
+                        coordinator.on_step_downloaded(s_hour, sf_path)
+
+                coordinator.on_download_finished()
+            except Exception as e:
+                coordinator.on_download_finished(error=e)
+                raise
+
+            elapsed = time.time() - start_t
+            file_mb = total_bytes / (1024 * 1024)
+            avg_speed = file_mb / max(0.1, elapsed)
+            logger.info(
+                f"[AIFS-ENS] Téléchargement streaming terminé en {elapsed:.1f}s "
+                f"({file_mb:.1f} MB en RAM, moyenne: {avg_speed:.1f} Mo/s, pic: {controller.peak_bw_mbps:.1f} Mo/s). Zéro fichier monolithique."
+            )
+            return {
+                "model": "aifs",
+                "source": controller.preferred_source,
+                "file": None,
+                "steps_count": len(steps_aifs),
+                "file_bytes": total_bytes,
+                "file_mb": round(file_mb, 2),
+                "elapsed_seconds": round(elapsed, 2),
+                "avg_mb_per_sec": round(avg_speed, 2),
+                "peak_mb_per_sec": round(controller.peak_bw_mbps, 2),
+                "final_threads": controller.current_threads
+            }
+
+        # 2. Mode LEGACY / STANDALONE : concaténation dans le fichier monolithique avec auto-scaling dynamique
+        pending_futures = {}
+        step_idx_cursor = 0
+        with open(output_file_aifs, 'wb') as outfile:
+            while step_idx_cursor < n_steps or pending_futures:
+                target_threads = controller.current_threads
+                max_ram_buffer = controller.get_max_ram_buffer(tmp_dir)
+                while (
+                    step_idx_cursor < n_steps
+                    and len(pending_futures) < target_threads
+                    and len(step_files) < max_ram_buffer
+                ):
+                    s = steps_aifs[step_idx_cursor]
+                    step_idx_cursor += 1
+                    fut = executor.submit(
+                        _download_single_step_aifs,
+                        s,
+                        run_time,
+                        parameters_aifs,
+                        controller.preferred_source,
+                        os.path.join(tmp_dir, f"step_{s:03d}.grib"),
+                        4,
+                        controller
+                    )
+                    pending_futures[fut] = (s, max(1, len(pending_futures) + 1))
+                    target_threads = controller.current_threads
+
+                if not pending_futures:
+                    time.sleep(0.1)
+                    continue
+
+                done, _ = wait(pending_futures.keys(), timeout=0.3, return_when=FIRST_COMPLETED)
+                for future in done:
+                    _, sub_conc = pending_futures.pop(future)
+                    active_conc = max(sub_conc, len(pending_futures) + 1)
+                    s_hour, s_bytes, s_dur = future.result()
+                    controller.on_step_completed(s_hour, s_bytes, s_dur, active_concurrency=active_conc)
+                    step_files[s_hour] = os.path.join(tmp_dir, f"step_{s_hour:03d}.grib")
+                    completed += 1
+                    total_bytes += s_bytes
+                    mb = s_bytes / (1024 * 1024)
+                    logger.info(
+                        f"[AIFS-ENS] [{completed:02d}/{n_steps}] H+{s_hour:03d}h "
+                        f"({mb:.1f} MB en {s_dur:.1f}s | ~{controller.ema_bw_mbps:.1f} Mo/s | {controller.current_threads} thr)"
+                    )
+
+                    # Injection ordonnée en streaming au fil de l'eau et purge immédiate de la RAM
+                    while next_step_idx < n_steps and steps_aifs[next_step_idx] in step_files:
+                        target_s = steps_aifs[next_step_idx]
+                        sf_path = step_files.pop(target_s)
+                        sf_size = os.path.getsize(sf_path) if os.path.exists(sf_path) else 0
+                        step_offsets.append([target_s, curr_offset, curr_offset + sf_size])
+                        curr_offset += sf_size
+                        with open(sf_path, 'rb') as infile:
+                            while True:
+                                chunk = infile.read(16 * 1024 * 1024)
+                                if not chunk:
+                                    break
+                                outfile.write(chunk)
+                        try:
+                            os.remove(sf_path)
+                        except Exception:
+                            pass
+                        next_step_idx += 1
+
+    try:
+        if os.path.exists(tmp_dir):
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception:
+        pass
+
+    # Génération instantanée de l'index sidecar (.idx.json) pour accélérer le parsing
+    try:
+        from src.IFS.parse_ifs_utils import get_grib_base_time
+    except ImportError:
+        try:
+            from IFS.parse_ifs_utils import get_grib_base_time
+        except ImportError:
+            get_grib_base_time = None
+
+    base_time_str = "N/A"
+    if get_grib_base_time is not None:
+        try:
+            base_time_str, _ = get_grib_base_time(output_file_aifs)
+        except Exception:
+            pass
+
+    idx_file = output_file_aifs + ".idx.json"
+    try:
+        idx_payload = {
+            'file_size': curr_offset,
+            'base_time': base_time_str,
+            'step_offsets': step_offsets
+        }
+        with open(idx_file, 'w', encoding='utf-8') as f_idx:
+            json.dump(idx_payload, f_idx)
+    except Exception:
+        pass
+
+    elapsed = time.time() - start_t
+    file_size = os.path.getsize(output_file_aifs) if os.path.exists(output_file_aifs) else 0
+    file_mb = file_size / (1024 * 1024)
+    avg_speed = file_mb / max(0.1, elapsed)
+    logger.info(f"[AIFS-ENS] Téléchargement terminé en {elapsed:.1f}s ({file_mb:.1f} MB).")
+    
+    return {
+        "model": "aifs",
+        "source": source,
+        "file": output_file_aifs,
+        "steps_count": len(steps_aifs),
+        "file_bytes": file_size,
+        "file_mb": round(file_mb, 2),
+        "elapsed_seconds": round(elapsed, 2),
+        "avg_mb_per_sec": round(avg_speed, 2)
+    }
+
+
+def detect_latest_complete_ifs_run(
+    source: str = "azure",
+    logger=None,
+    timeout_per_probe: float = 7.0,
+    max_total_sec: float = 20.0
+) -> Tuple[int, str]:
+    """
+    Sonde dynamiquement les miroirs ECMWF (priorité aux miroirs Cloud rapides Azure/AWS/Google)
+    pour identifier avec certitude le run le plus récent 100% COMPLET et disponible sur les serveurs.
+    Protégé par des timeouts réseau stricts (par tentative et global) pour garantir qu'aucun appel
+    ne puisse jamais bloquer le démon ou entrer en conflit avec la mise en veille matérielle.
+    """
+    import socket
+    from datetime import datetime, timezone, timedelta
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+
+    start_ts = time.time()
+    now_utc = datetime.now(timezone.utc)
+    
+    # 1. Candidats récents par ordre antéchronologique (dernières 24h)
+    candidate_runs = []
+    for d_offset in [0, 1]:
+        d = now_utc - timedelta(days=d_offset)
+        for h in [18, 12, 6, 0]:
+            candidate_dt = datetime(d.year, d.month, d.day, h, 0, 0, tzinfo=timezone.utc)
+            if candidate_dt <= now_utc:
+                candidate_runs.append((h, d.strftime("%Y-%m-%d")))
+
+    # On ne teste que les 3 runs les plus récents (suffisant pour trouver le dernier complet)
+    candidate_runs = candidate_runs[:3]
+
+    # Priorité absolue aux miroirs Cloud (Azure Blob, AWS S3, Google Cloud) :
+    # ils gèrent parfaitement les Range-Requests HTTP (< 50 Ko téléchargés en < 0.5s).
+    # Le serveur central de Bologne ('ecmwf') ne gère pas Range sur ce flux et tenterait
+    # de télécharger le fichier brut complet de plusieurs Go, provoquant un blocage réseau.
+    cloud_mirrors = ["azure", "aws", "google"]
+    if source in cloud_mirrors:
+        sources_to_try = [source] + [s for s in cloud_mirrors if s != source]
+    else:
+        sources_to_try = cloud_mirrors + [source]
+
+    # Définition d'un timeout socket par défaut pour se prémunir des demi-connexions zombies
+    old_socket_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(timeout_per_probe + 2.0)
+
+    try:
+        for run_h, run_d in candidate_runs:
+            if time.time() - start_ts >= max_total_sec:
+                break
+
+            test_step = 72 if run_h in [6, 18] else 204
+            from src.utils.ram_storage import get_ram_path
+            test_file = str(get_ram_path(f"_probe_ifs_{os.getpid()}_{run_d}_{run_h:02d}_{test_step}.grib"))
+
+            for s_src in sources_to_try:
+                if time.time() - start_ts >= max_total_sec:
+                    break
+
+                def _fetch_sample():
+                    client = Client(
+                        source=s_src,
+                        model="ifs",
+                        resol="0p25",
+                        maximum_retries=1,
+                        retry_after=1,
+                        use_server_retry_after=False
+                    )
+                    client.retrieve(
+                        date=run_d,
+                        time=run_h,
+                        step=test_step,
+                        type="pf",
+                        param=["2t"],
+                        target=test_file
+                    )
+                    return os.path.exists(test_file) and os.path.getsize(test_file) > 1000
+
+                executor = ThreadPoolExecutor(max_workers=1)
+                try:
+                    future = executor.submit(_fetch_sample)
+                    success = future.result(timeout=timeout_per_probe)
+
+                    if success:
+                        try:
+                            if os.path.exists(test_file):
+                                os.remove(test_file)
+                        except Exception:
+                            pass
+                        if logger:
+                            logger.info(f"Dernier run ECMWF IFS 100% COMPLET validé sur '{s_src}' : {run_h:02d}z ({run_d})")
+                        return run_h, run_d
+                except (FutureTimeoutError, TimeoutError):
+                    if logger:
+                        logger.debug(f"Sonde IFS {run_h:02d}z sur '{s_src}' : délai dépassé ({timeout_per_probe}s)")
+                except Exception as ex_probe:
+                    if logger:
+                        logger.debug(f"Sonde IFS {run_h:02d}z sur '{s_src}' : indisponible ({ex_probe})")
+                finally:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    if os.path.exists(test_file):
+                        try:
+                            os.remove(test_file)
+                        except Exception:
+                            pass
+    finally:
+        socket.setdefaulttimeout(old_socket_timeout)
+
+    # Fallback horloge si toutes les sondes réseau ont échoué ou si timeout global
+    utc_hm = (now_utc.hour, now_utc.minute)
+    if utc_hm >= (19, 38):
+        run_h = 12
+        run_d = now_utc.strftime("%Y-%m-%d")
+    elif utc_hm >= (12, 32):
+        run_h = 6
+        run_d = now_utc.strftime("%Y-%m-%d")
+    elif utc_hm >= (7, 38):
+        run_h = 0
+        run_d = now_utc.strftime("%Y-%m-%d")
+    elif utc_hm >= (0, 32):
+        run_h = 18
+        run_d = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
+    else:
+        run_h = 12
+        run_d = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    if logger:
+        logger.info(f"Horloge UTC : {now_utc.strftime('%Y-%m-%d %H:%M')}Z | Run ECMWF par défaut : {run_h:02d}z ({run_d})")
+
+    return run_h, run_d
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Download ECMWF Open Data (IFS & AIFS-ENS) concurrently for TheMeteo.")
+    parser.add_argument("--output-dir", type=str, default="data", help="Directory to save GRIB files (default: data).")
+    parser.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18], help="Model run time in UTC (0, 6, 12, 18). Si omis, sélectionne automatiquement le dernier run complet (00z ou 12z).")
+    parser.add_argument("--source", type=str, default="ecmwf", choices=["azure", "aws", "google", "ecmwf"],
+                        help="Source / Miroir cloud (défaut : 'ecmwf' - Data Center Bologne).")
+    parser.add_argument("--threads", type=int, default=10, help="Nombre de threads parallèles par modèle (défaut : 10).")
+    parser.add_argument("--no-ifs", action="store_true", help="Disable IFS download.")
+    parser.add_argument("--no-aifs", action="store_true", help="Disable AIFS-ENS download.")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging.")
+    args = parser.parse_args()
+
+    setup_logger(args.debug)
+    logger = logging.getLogger("ecmwf_downloader")
+    
+    total_start = time.time()
+
+    try:
+        os.makedirs(args.output_dir, exist_ok=True)
+
+        eff_run_time = args.time
+        if eff_run_time is None:
+            eff_run_time, run_date_str = detect_latest_complete_ifs_run(source=args.source, logger=logger)
+        
+        tasks = []
+        if not args.no_ifs:
+            tasks.append(("ifs", download_ifs_worker))
+        if not args.no_aifs:
+            tasks.append(("aifs", download_aifs_worker))
+
+        if not tasks:
+            logger.warning("Both IFS and AIFS downloads disabled by arguments. Nothing to do.")
+            sys.exit(0)
+
+        logger.info(f"Launching concurrent download ({args.threads} threads/modèle, source: '{args.source}') for {len(tasks)} model(s): {[t[0] for t in tasks]} (run: {eff_run_time:02d}z)...")
+
+        results = {}
+        errors = {}
+
+        # Parallel execution of IFS and AIFS downloads
+        with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+            future_to_model = {
+                executor.submit(func, args.output_dir, eff_run_time, args.source, args.threads, args.debug): model_name
+                for model_name, func in tasks
+            }
+
+            for future in as_completed(future_to_model):
+                model_name = future_to_model[future]
+                try:
+                    res = future.result()
+                    results[model_name] = res
+                except Exception as ex:
+                    logger.error(f"Failed download for {model_name}: {ex}")
+                    errors[model_name] = {
+                        "error_type": type(ex).__name__,
+                        "message": str(ex),
+                        "traceback": traceback.format_exc()
+                    }
+
+        total_elapsed = time.time() - total_start
+        total_bytes = sum(r.get("file_bytes", 0) for r in results.values())
+        total_mb = total_bytes / (1024 * 1024)
+
+        if errors and not results:
+            logger.error("All requested ECMWF downloads failed.")
+            sys.exit(1)
+
+        logger.info(f"=== ECMWF DOWNLOAD FINISHED : {total_elapsed:.1f}s ({total_mb:.1f} MB) ===")
+        sys.exit(0 if not errors else 1)
+
+    except Exception as e:
+        logger.error(f"Critical error during ECMWF download: {e}\n{traceback.format_exc()}")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

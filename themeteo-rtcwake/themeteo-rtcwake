@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""
+CLI Tool: themeteo-rtcwake
+Affiche l'état en temps réel du gestionnaire de veille et de réveil matériel TheMeteo.
+"""
+
+import sys
+import json
+import time
+from pathlib import Path
+from datetime import datetime
+
+DIR = Path(__file__).resolve().parent
+STATUS_PATH = DIR / "status.json"
+CONFIG_PATH = DIR / "rtcwake.conf"
+
+
+def format_duration(sec: float) -> str:
+    sec = max(0, int(sec))
+    m = sec // 60
+    s = sec % 60
+    if m >= 60:
+        h = m // 60
+        rem_m = m % 60
+        return f"{h}h {rem_m:02d}m"
+    elif m > 0:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def show_status():
+    print("=" * 72)
+    print("🌙 THEMETEO — ÉTAT DU GESTIONNAIRE DE VEILLE & RÉVEIL RTC")
+    print("=" * 72)
+
+    if not STATUS_PATH.exists():
+        print("⚠️  Le service themeteo-rtcwake n'a pas encore généré de rapport d'état.")
+        print(f"   Vérifiez que le service est actif : systemctl --user status themeteo-rtcwake.service")
+        print("=" * 72)
+        return
+
+    try:
+        with open(STATUS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as ex:
+        print(f"❌ Impossible de lire {STATUS_PATH} : {ex}")
+        return
+
+    user_idle = data.get("user_idle_seconds", 0)
+    idle_threshold = data.get("idle_threshold_seconds", 900)
+    user_active = data.get("user_is_active", True)
+    human_present = data.get("human_presence_detected", False)
+    env_mode = data.get("env_mode", "desktop")
+    env_label = data.get("env_label", "Desktop")
+    sleep_hw_mode = data.get("sleep_hw_mode", "mem")
+    sleep_hw_label = data.get("sleep_hw_label", "S3 (Suspend-to-RAM / deep)")
+    s3_supported = data.get("s3_supported", True)
+    svc_active = data.get("themeteo_service_active", True)
+    svc_status = data.get("themeteo_service_status", "actif")
+    pipe_active = data.get("pipeline_is_active", False)
+    pipe_status = data.get("pipeline_status", "inconnu")
+    next_label = data.get("next_run_label", "inconnu")
+    is_snooze = data.get("is_snooze", False)
+    wake_target = data.get("wake_target_local", "inconnu")
+    sec_until_wake = data.get("seconds_until_wake", 0)
+    can_sleep = data.get("can_sleep_now", False)
+    reason = data.get("block_reason", "")
+    last_up = data.get("last_updated_iso", "")
+
+    # 1. Profil Matériel & Activité Utilisateur
+    print("👤 PROFIL SYSTÈME & ACTIVITÉ UTILISATEUR :")
+    env_icon = "🖥️ " if env_mode == "desktop" else "🖧 "
+    session_str = "Humain présent (seuil standard)" if human_present else "Mode Autonome / Absence humaine (veille rapide)"
+    s3_badge = "✅ S3 Supporté" if s3_supported else "⚡ S3 Non supporté -> Fallback S0ix (rtcwake -m freeze)"
+    print(f"  • Environnement : {env_icon}{env_label}")
+    print(f"  • Mode Session  : {session_str}")
+    print(f"  • Veille Matér. : 💤 {sleep_hw_label} [{s3_badge}]")
+    if user_active:
+        rem = int(idle_threshold - user_idle)
+        print(f"  • État Activité : 🟢 ACTIF (Inactivité: {format_duration(user_idle)} / seuil: {format_duration(idle_threshold)}, encore {format_duration(rem)})")
+    else:
+        print(f"  • État Activité : 💤 INACTIF (Inactivité: {format_duration(user_idle)} >= seuil {format_duration(idle_threshold)})")
+    print("-" * 72)
+
+    # 2. État Backend & Pipeline TheMeteo
+    print("🌤️ ÉTAT DU BACKEND THEMETEO :")
+    svc_badge = "✅ ACTIF" if svc_active else f"⚠️ INACTIF ({svc_status})"
+    print(f"  • Service     : {svc_badge} (themeteo.service)")
+    if pipe_active:
+        print(f"  • Calculs     : ⚙️ EN COURS ({pipe_status}) — [Veille bloquée]")
+    else:
+        print(f"  • Calculs     : 💤 EN ATTENTE (Données à jour)")
+    print("-" * 72)
+
+    # 3. Échéance de Réveil RTC
+    print("⏰ PLANIFICATION DU PROCHAIN RÉVEIL :")
+    snooze_badge = " [SNOOZE ACTIF 💤]" if is_snooze else ""
+    print(f"  • Prochain créneau : {next_label}{snooze_badge}")
+    print(f"  • Réveil programmé : {wake_target} (dans ~{format_duration(sec_until_wake)})")
+    print("-" * 72)
+
+    # 4. Décision
+    print("🎯 DÉCISION DE VEILLE IMMÉDIATE :")
+    if can_sleep:
+        print("  • Autorisation : ✅ OUI — Le PC peut s'endormir maintenant !")
+    else:
+        print("  • Autorisation : ⛔ NON — Mise en veille différée")
+        print(f"  • Motif        : {reason}")
+
+    print("=" * 72)
+    print(f"Dernière vérification du démon : {last_up}\n")
+
+
+if __name__ == "__main__":
+    show_status()

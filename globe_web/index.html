@@ -1,0 +1,2571 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TheMeteo — Globe 3D Ultra-HD 8K • Cycle Jour/Nuit, Vent, Nuages & Pluie Volumétrique</title>
+    <style>
+        :root {
+            --bg-color: #03060e;
+            --panel-bg: rgba(8, 13, 26, 0.78);
+            --panel-border: rgba(255, 255, 255, 0.13);
+            --panel-glow: rgba(0, 225, 255, 0.16);
+            --accent-cyan: #00f0ff;
+            --accent-blue: #3b82f6;
+            --accent-green: #00ff88;
+            --accent-amber: #ffb800;
+            --accent-orange: #ff6a00;
+            --accent-pink: #ff007f;
+            --text-main: #f8fafc;
+            --text-dim: #94a3b8;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        body, html {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: radial-gradient(circle at center, #0a1329 0%, #03060e 75%);
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            color: var(--text-main);
+        }
+
+        #canvas-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+        }
+
+        /* Glassmorphism Base */
+        .glass {
+            background: var(--panel-bg);
+            backdrop-filter: blur(20px) saturate(160%);
+            -webkit-backdrop-filter: blur(20px) saturate(160%);
+            border: 1px solid var(--panel-border);
+            border-radius: 16px;
+            box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65), 0 0 25px var(--panel-glow);
+        }
+
+        /* Top Header */
+        header {
+            position: absolute;
+            top: 18px;
+            left: 18px;
+            z-index: 10;
+            padding: 12px 20px;
+            display: flex;
+            align-items: center;
+            gap: 14px;
+        }
+
+        .logo-badge {
+            width: 42px;
+            height: 42px;
+            border-radius: 12px;
+            background: linear-gradient(135deg, #00f0ff 0%, #0066ff 50%, #7c3aed 100%);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 22px;
+            box-shadow: 0 0 22px rgba(0, 240, 255, 0.55);
+            position: relative;
+        }
+
+        .title-block h1 {
+            font-size: 16px;
+            font-weight: 800;
+            letter-spacing: 0.4px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            background: linear-gradient(90deg, #ffffff 0%, #bae6fd 60%, #fbbf24 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .title-block p {
+            font-size: 11px;
+            color: var(--text-dim);
+            margin-top: 2px;
+        }
+
+        .run-badge {
+            background: rgba(0, 240, 255, 0.14);
+            border: 1px solid rgba(0, 240, 255, 0.45);
+            color: var(--accent-cyan);
+            -webkit-text-fill-color: var(--accent-cyan);
+            font-size: 10px;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 6px;
+            text-transform: uppercase;
+            letter-spacing: 0.6px;
+        }
+
+        /* Quick Action Bar (Top Right) */
+        #quick-actions {
+            position: absolute;
+            top: 18px;
+            right: 18px;
+            z-index: 10;
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .action-btn {
+            background: var(--panel-bg);
+            backdrop-filter: blur(14px);
+            border: 1px solid var(--panel-border);
+            color: var(--text-main);
+            padding: 9px 14px;
+            border-radius: 11px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            transition: all 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        .action-btn:hover {
+            background: rgba(255, 255, 255, 0.12);
+            border-color: rgba(255, 255, 255, 0.35);
+            transform: translateY(-1px);
+        }
+
+        .action-btn.active {
+            background: rgba(0, 240, 255, 0.15);
+            border-color: var(--accent-cyan);
+            color: var(--accent-cyan);
+            box-shadow: 0 0 14px rgba(0, 240, 255, 0.3);
+        }
+
+        .action-btn.gold.active {
+            background: rgba(255, 184, 0, 0.18);
+            border-color: var(--accent-amber);
+            color: var(--accent-amber);
+            box-shadow: 0 0 14px rgba(255, 184, 0, 0.35);
+        }
+
+        /* Left Controls Panel */
+        #controls-panel {
+            position: absolute;
+            top: 86px;
+            left: 18px;
+            width: 326px;
+            z-index: 10;
+            padding: 16px;
+            max-height: calc(100vh - 255px);
+            overflow-y: auto;
+            scrollbar-width: thin;
+            scrollbar-color: rgba(255,255,255,0.2) transparent;
+        }
+
+        .panel-section {
+            margin-bottom: 14px;
+        }
+        .panel-section:last-child {
+            margin-bottom: 0;
+        }
+
+        .section-header {
+            font-size: 11px;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 1.1px;
+            color: var(--accent-cyan);
+            margin-bottom: 9px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .layer-item {
+            background: rgba(255, 255, 255, 0.035);
+            border: 1px solid rgba(255, 255, 255, 0.07);
+            border-radius: 12px;
+            padding: 10px 12px;
+            margin-bottom: 8px;
+            transition: all 0.2s ease;
+        }
+
+        .layer-item:hover {
+            background: rgba(255, 255, 255, 0.065);
+            border-color: rgba(255, 255, 255, 0.16);
+        }
+
+        .layer-item.solar-box {
+            background: linear-gradient(135deg, rgba(255, 184, 0, 0.08), rgba(59, 130, 246, 0.08));
+            border-color: rgba(255, 184, 0, 0.25);
+        }
+
+        .layer-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .layer-label {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 12.5px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        .layer-icon {
+            font-size: 15px;
+        }
+
+        /* Toggle Switch */
+        .switch {
+            position: relative;
+            display: inline-block;
+            width: 36px;
+            height: 20px;
+        }
+
+        .switch input {
+            opacity: 0;
+            width: 0;
+            height: 0;
+        }
+
+        .slider {
+            position: absolute;
+            cursor: pointer;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background-color: rgba(255, 255, 255, 0.18);
+            transition: 0.25s;
+            border-radius: 20px;
+        }
+
+        .slider:before {
+            position: absolute;
+            content: "";
+            height: 14px;
+            width: 14px;
+            left: 3px;
+            bottom: 3px;
+            background-color: white;
+            transition: 0.25s;
+            border-radius: 50%;
+        }
+
+        input:checked + .slider {
+            background-color: var(--accent-cyan);
+            box-shadow: 0 0 10px rgba(0, 240, 255, 0.6);
+        }
+
+        input:checked + .slider.gold-slider {
+            background-color: var(--accent-amber);
+            box-shadow: 0 0 10px rgba(255, 184, 0, 0.6);
+        }
+
+        input:checked + .slider:before {
+            transform: translateX(16px);
+        }
+
+        /* Range Sliders */
+        .slider-subrow {
+            margin-top: 7px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 11px;
+            color: var(--text-dim);
+        }
+
+        .slider-subrow span:first-child {
+            width: 78px;
+        }
+
+        .slider-subrow input[type="range"] {
+            flex: 1;
+            height: 5px;
+            border-radius: 3px;
+            background: rgba(255, 255, 255, 0.18);
+            outline: none;
+            accent-color: var(--accent-cyan);
+            cursor: pointer;
+        }
+
+        .slider-subrow input[type="range"].gold-range {
+            accent-color: var(--accent-amber);
+        }
+
+        .slider-val {
+            width: 46px;
+            text-align: right;
+            font-weight: 700;
+            color: var(--accent-cyan);
+            font-variant-numeric: tabular-nums;
+        }
+
+        .slider-val.gold-val {
+            color: var(--accent-amber);
+        }
+
+        /* Presets */
+        .preset-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px;
+        }
+
+        .btn-preset {
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            color: var(--text-main);
+            padding: 7px 9px;
+            font-size: 11px;
+            font-weight: 600;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            text-align: center;
+        }
+
+        .btn-preset:hover {
+            background: rgba(0, 240, 255, 0.18);
+            border-color: rgba(0, 240, 255, 0.5);
+            color: #fff;
+        }
+
+        .btn-preset.active {
+            background: linear-gradient(135deg, rgba(0, 240, 255, 0.32), rgba(59, 130, 246, 0.32));
+            border-color: var(--accent-cyan);
+            color: #fff;
+            box-shadow: 0 0 12px rgba(0, 240, 255, 0.25);
+        }
+
+        /* Inspector Card (Bottom Left) */
+        #inspector-card {
+            position: absolute;
+            bottom: 18px;
+            left: 18px;
+            width: 326px;
+            z-index: 10;
+            padding: 14px 16px;
+            pointer-events: none;
+        }
+
+        .inspector-title {
+            font-size: 12.5px;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 9px;
+            color: #fff;
+        }
+
+        .coords-badge {
+            font-size: 10.5px;
+            font-weight: 600;
+            color: var(--accent-cyan);
+            background: rgba(0, 240, 255, 0.12);
+            padding: 2px 7px;
+            border-radius: 5px;
+            border: 1px solid rgba(0, 240, 255, 0.3);
+            font-variant-numeric: tabular-nums;
+        }
+
+        .metric-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            gap: 6px;
+        }
+
+        .metric-box {
+            background: rgba(255, 255, 255, 0.04);
+            border-radius: 8px;
+            padding: 6px 8px;
+            border: 1px solid rgba(255, 255, 255, 0.06);
+        }
+
+        .metric-title {
+            font-size: 9.5px;
+            color: var(--text-dim);
+            text-transform: uppercase;
+            letter-spacing: 0.4px;
+            display: flex;
+            align-items: center;
+            gap: 3px;
+        }
+
+        .metric-val {
+            font-size: 12.5px;
+            font-weight: 700;
+            margin-top: 2px;
+            color: #fff;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .metric-unit {
+            font-size: 9.5px;
+            font-weight: 400;
+            color: var(--text-dim);
+        }
+
+        /* Extreme Events Dock (Bottom Center) */
+        #extremes-dock {
+            position: absolute;
+            bottom: 18px;
+            left: 360px;
+            right: 295px;
+            z-index: 10;
+            padding: 10px 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+        }
+
+        .dock-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 11px;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.9px;
+            color: var(--accent-amber);
+        }
+
+        .dock-subtitle {
+            font-size: 10px;
+            font-weight: 500;
+            color: var(--text-dim);
+            text-transform: none;
+            letter-spacing: 0;
+        }
+
+        .events-strip {
+            display: flex;
+            gap: 8px;
+            overflow-x: auto;
+            padding-bottom: 2px;
+            scrollbar-width: none;
+        }
+        .events-strip::-webkit-scrollbar {
+            display: none;
+        }
+
+        .event-chip {
+            flex: 0 0 auto;
+            background: rgba(255, 255, 255, 0.045);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 10px;
+            padding: 6px 11px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            transition: all 0.2s ease;
+        }
+
+        .event-chip:hover, .event-chip.active {
+            background: rgba(0, 240, 255, 0.16);
+            border-color: var(--accent-cyan);
+            transform: translateY(-2px);
+            box-shadow: 0 4px 14px rgba(0, 240, 255, 0.25);
+        }
+
+        .event-chip.wind-chip:hover, .event-chip.wind-chip.active {
+            background: rgba(255, 106, 0, 0.18);
+            border-color: var(--accent-orange);
+            box-shadow: 0 4px 14px rgba(255, 106, 0, 0.3);
+        }
+
+        .event-icon {
+            font-size: 17px;
+        }
+
+        .event-info {
+            display: flex;
+            flex-direction: column;
+        }
+
+        .event-name {
+            font-size: 11.5px;
+            font-weight: 700;
+            color: #fff;
+            white-space: nowrap;
+        }
+
+        .event-meta {
+            font-size: 9.5px;
+            color: var(--text-dim);
+            white-space: nowrap;
+        }
+
+        /* Legend Card (Bottom Right) */
+        #legend-card {
+            position: absolute;
+            bottom: 18px;
+            right: 18px;
+            z-index: 10;
+            padding: 13px 16px;
+            width: 262px;
+        }
+
+        .legend-title {
+            font-size: 10.5px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 6px;
+            color: var(--text-dim);
+            display: flex;
+            justify-content: space-between;
+        }
+
+        .gradient-bar {
+            height: 7px;
+            border-radius: 4px;
+            margin-bottom: 4px;
+        }
+
+        .wind-grad {
+            background: linear-gradient(90deg, #00f0ff, #00ff88, #ffea00, #ff6a00, #ff007f);
+        }
+
+        .rain-grad {
+            background: linear-gradient(90deg, #00d2ff, #14f06e, #ffeb00, #ff6e00, #ff1464, #d228ff);
+        }
+
+        .legend-labels {
+            display: flex;
+            justify-content: space-between;
+            font-size: 9px;
+            color: var(--text-dim);
+            margin-bottom: 9px;
+        }
+        .legend-labels:last-child {
+            margin-bottom: 0;
+        }
+
+        /* Loading Screen */
+        #loader {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 100;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 15px;
+            background: rgba(5, 9, 20, 0.92);
+            backdrop-filter: blur(25px);
+            padding: 32px 48px;
+            border-radius: 20px;
+            border: 1px solid rgba(0, 240, 255, 0.4);
+            box-shadow: 0 0 60px rgba(0, 240, 255, 0.25);
+            transition: opacity 0.5s ease;
+        }
+
+        .spinner {
+            width: 46px;
+            height: 46px;
+            border: 3px solid rgba(0, 240, 255, 0.2);
+            border-top-color: var(--accent-cyan);
+            border-right-color: var(--accent-amber);
+            border-radius: 50%;
+            animation: spin 0.9s linear infinite;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        #loader p {
+            font-size: 13px;
+            font-weight: 600;
+            color: #e2e8f0;
+        }
+
+        /* Target Reticle */
+        #target-reticle {
+            position: absolute;
+            width: 16px;
+            height: 16px;
+            border: 2px solid var(--accent-cyan);
+            border-radius: 50%;
+            pointer-events: none;
+            z-index: 5;
+            transform: translate(-50%, -50%);
+            display: none;
+            box-shadow: 0 0 12px var(--accent-cyan);
+        }
+        #target-reticle:after {
+            content: '';
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            width: 4px; height: 4px;
+            background: #fff;
+            border-radius: 50%;
+        }
+
+        @media (max-width: 1100px) {
+            #extremes-dock {
+                display: none;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div id="canvas-container"></div>
+    <div id="target-reticle"></div>
+
+    <!-- Loading Screen -->
+    <div id="loader">
+        <div class="spinner"></div>
+        <p>Chargement des Cartes NASA 8K (Blue & Black Marble) & Shaders 3D...</p>
+    </div>
+
+    <!-- Header / Brand -->
+    <header class="glass">
+        <div class="logo-badge">🌍</div>
+        <div class="title-block">
+            <h1>TheMeteo Globe 8K <span class="run-badge" id="run-badge">ECMWF IFS 06Z</span></h1>
+            <p>NASA Blue & Black Marble 8K • Cycle Jour/Nuit, Vent & Pluie 3D</p>
+        </div>
+    </header>
+
+    <!-- Quick Actions Top Right -->
+    <div id="quick-actions">
+        <button class="action-btn" id="btn-rotate">⏯ Rotation Globe</button>
+        <button class="action-btn gold" id="btn-timelapse">☀️ Time-Lapse Solaire</button>
+        <button class="action-btn active" id="btn-beacons">📡 Balises Tempêtes</button>
+        <button class="action-btn" id="btn-reset">🎯 Vue Globale</button>
+    </div>
+
+    <!-- Controls Panel Left -->
+    <div id="controls-panel" class="glass">
+        <!-- Day / Night Solar Cycle Section -->
+        <div class="panel-section">
+            <div class="section-header">
+                <span>☀️ Cycle Jour / Nuit & Soleil (NASA 8K)</span>
+            </div>
+            <div class="layer-item solar-box">
+                <div class="layer-row">
+                    <label class="layer-label" for="toggle-daynight">
+                        <span class="layer-icon">🌓</span>
+                        <span>Terminateur & Villes de Nuit 8K</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" id="toggle-daynight" checked>
+                        <span class="slider gold-slider"></span>
+                    </label>
+                </div>
+                <div class="slider-subrow">
+                    <span>Heure UTC</span>
+                    <input type="range" class="gold-range" id="solar-hour" min="0" max="24" step="0.1" value="18.5">
+                    <span class="slider-val gold-val" id="solar-hour-val">18:30</span>
+                </div>
+                <div class="slider-subrow">
+                    <span>Lumières Nuit</span>
+                    <input type="range" class="gold-range" id="night-glow" min="0.2" max="2.5" step="0.1" value="1.4">
+                    <span class="slider-val gold-val" id="night-glow-val">1.4x</span>
+                </div>
+                <div class="slider-subrow">
+                    <span>Reflet Océan</span>
+                    <input type="range" class="gold-range" id="ocean-glint" min="0.0" max="2.0" step="0.1" value="1.1">
+                    <span class="slider-val gold-val" id="ocean-glint-val">1.1x</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Weather & Volumetric Layers -->
+        <div class="panel-section">
+            <div class="section-header"><span>🎛️</span> Couches Météo Volumétriques</div>
+
+            <!-- Wind Layer -->
+            <div class="layer-item">
+                <div class="layer-row">
+                    <label class="layer-label" for="toggle-wind">
+                        <span class="layer-icon">💨</span>
+                        <span>Vent (Anticyclones ➔ Dépressions)</span>
+                        <span>Particules & Longues Traînées</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" id="toggle-wind" checked>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="slider-subrow">
+                    <span>Taille</span>
+                    <input type="range" id="wind-size" min="1.5" max="8.0" step="0.5" value="3.0">
+                    <span class="slider-val" id="wind-size-val">3.0px</span>
+                    <span>Micro-Point</span>
+                    <input type="range" id="wind-size" min="1.0" max="5.0" step="0.2" value="2.0">
+                    <span class="slider-val" id="wind-size-val">2.0px</span>
+                </div>
+                <div class="slider-subrow">
+                    <span>Traînée</span>
+                    <input type="range" id="wind-trail" min="0.25" max="0.85" step="0.05" value="0.60">
+                    <span class="slider-val" id="wind-trail-val">Longue</span>
+                </div>
+                <div class="slider-subrow">
+                    <span>Vitesse</span>
+                    <input type="range" id="wind-speed" min="0.2" max="3.0" step="0.1" value="1.2">
+                    <span class="slider-val" id="wind-speed-val">1.2x</span>
+                    <input type="range" id="wind-speed" min="0.2" max="3.0" step="0.1" value="1.0">
+                    <span class="slider-val" id="wind-speed-val">1.0x</span>
+                </div>
+                <div class="slider-subrow">
+                    <span>Densité</span>
+                    <input type="range" id="wind-count" min="2000" max="9000" step="500" value="5500">
+                    <span class="slider-val" id="wind-count-val">5.5k</span>
+                    <input type="range" id="wind-count" min="2000" max="10000" step="500" value="6500">
+                    <span class="slider-val" id="wind-count-val">6.5k</span>
+                </div>
+            </div>
+
+            <!-- Volumetric Clouds Layer -->
+            <div class="layer-item">
+                <div class="layer-row">
+                    <label class="layer-label" for="toggle-clouds">
+                        <span class="layer-icon">☁️</span>
+                        <span>Nuages 3D HD (Crépuscule & Ombres)</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" id="toggle-clouds" checked>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="slider-subrow">
+                    <span>Opacité</span>
+                    <input type="range" id="cloud-opacity" min="0.1" max="1.0" step="0.05" value="0.90">
+                    <span class="slider-val" id="cloud-opacity-val">90%</span>
+                </div>
+                <div class="slider-subrow">
+                    <span>Volume 3D</span>
+                    <input type="range" id="cloud-relief" min="0.4" max="3.5" step="0.1" value="1.8">
+                    <span class="slider-val" id="cloud-relief-val">1.8x</span>
+                </div>
+            </div>
+
+            <!-- Volumetric Rain Layer -->
+            <div class="layer-item">
+                <div class="layer-row">
+                    <label class="layer-label" for="toggle-rain">
+                        <span class="layer-icon">🌧️</span>
+                        <span>Pluie 3D (Averses Tombantes & Radar)</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" id="toggle-rain" checked>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="slider-subrow">
+                    <span>Écho Radar</span>
+                    <input type="range" id="rain-opacity" min="0.1" max="1.0" step="0.05" value="0.88">
+                    <span class="slider-val" id="rain-opacity-val">88%</span>
+                </div>
+                <div class="slider-subrow">
+                    <span>Rideaux 3D</span>
+                    <input type="range" id="shafts-density" min="0.2" max="2.5" step="0.1" value="1.3">
+                    <span class="slider-val" id="shafts-density-val">1.3x</span>
+                </div>
+            </div>
+
+            <!-- Earth Relief & Atmosphere -->
+            <div class="layer-item">
+                <div class="layer-row">
+                    <label class="layer-label" for="toggle-relief">
+                        <span class="layer-icon">🏔️</span>
+                        <span>Relief Montagneux 4K & Atmosphère</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" id="toggle-relief" checked>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="slider-subrow">
+                    <span>Relief Sol</span>
+                    <input type="range" id="terrain-relief" min="0.0" max="3.0" step="0.1" value="1.4">
+                    <span class="slider-val" id="terrain-relief-val">1.4x</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Presets -->
+        <div class="panel-section">
+            <div class="section-header"><span>⭐</span> Ambiances & Préréglages</div>
+            <div class="preset-grid">
+                <button class="btn-preset active" data-preset="all">🌍 Complet Jour/Nuit</button>
+                <button class="btn-preset" data-preset="night-cyber">🌃 Nuit & Tempêtes</button>
+                <button class="btn-preset" data-preset="full-day">☀️ Plein Jour 8K</button>
+                <button class="btn-preset" data-preset="earth-pure">🛰️ NASA 8K Pure</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Inspector Card (Bottom Left) -->
+    <div id="inspector-card" class="glass">
+        <div class="inspector-title">
+            <span>📍 Sonde Météo Locale</span>
+            <span class="coords-badge" id="insp-coords">Survolez la Terre</span>
+        </div>
+        <div class="metric-grid">
+            <div class="metric-box">
+                <div class="metric-title">💨 Vent</div>
+                <div class="metric-val" id="insp-wind">-- <span class="metric-unit">km/h</span></div>
+            </div>
+            <div class="metric-box">
+                <div class="metric-title">🧭 Cap</div>
+                <div class="metric-val" id="insp-wind-dir">--</div>
+            </div>
+            <div class="metric-box">
+                <div class="metric-title">🌡️ Temp. 2m</div>
+                <div class="metric-val" id="insp-temp">-- <span class="metric-unit">°C</span></div>
+            </div>
+            <div class="metric-box">
+                <div class="metric-title">☁️ Nuages</div>
+                <div class="metric-val" id="insp-clouds">-- <span class="metric-unit">%</span></div>
+            </div>
+            <div class="metric-box">
+                <div class="metric-title">🌧️ Pluie</div>
+                <div class="metric-val" id="insp-rain">-- <span class="metric-unit">mm/h</span></div>
+            </div>
+            <div class="metric-box">
+                <div class="metric-title">⏲️ Pression</div>
+                <div class="metric-val" id="insp-press">-- <span class="metric-unit">hPa</span></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Live Extreme Weather Events Dock (Bottom Center) -->
+    <div id="extremes-dock" class="glass">
+        <div class="dock-header">
+            <span>🌪️ Phénomènes Extrêmes en Direct sur Terre</span>
+            <span class="dock-subtitle">Cliquez pour voler vers une tempête ou un déluge</span>
+        </div>
+        <div class="events-strip" id="events-strip">
+            <!-- Populated dynamically from weather_meta.json -->
+        </div>
+    </div>
+
+    <!-- Legends (Bottom Right) -->
+    <div id="legend-card" class="glass">
+        <div class="legend-title">
+            <span>💨 Vitesse du Vent (10m)</span>
+            <span>km/h</span>
+        </div>
+        <div class="gradient-bar wind-grad"></div>
+        <div class="legend-labels">
+            <span>0</span>
+            <span>25</span>
+            <span>50</span>
+            <span>80</span>
+            <span>110+ km/h</span>
+        </div>
+
+        <div class="legend-title">
+            <span>🌧️ Intensité Pluie & Rideaux 3D</span>
+            <span>mm/h</span>
+        </div>
+        <div class="gradient-bar rain-grad"></div>
+        <div class="legend-labels">
+            <span>0.2 (Bruine)</span>
+            <span>3.0 (Modérée)</span>
+            <span>12 (Forte)</span>
+            <span>35+ (Déluge)</span>
+        </div>
+    </div>
+
+    <!-- Three.js Libraries -->
+    <script src="static/js/three.min.js"></script>
+    <script src="static/js/OrbitControls.js"></script>
+    <script>
+        // =====================================================================
+        // 1. GLOBAL STATE & CONFIGURATION
+        // =====================================================================
+        const GLOBE_RADIUS = 100;
+        let scene, camera, renderer, controls;
+        let earthGroup;
+        let earthMesh, earthShaderMat;
+        let cloudMesh, cloudShaderMat, cloudCirrusMesh, cloudCirrusMat;
+        let rainRadarMesh, rainRadarMat, rainShaftsMesh, rainShaftsMat;
+        let atmosphereMesh, atmosphereMat;
+        let beaconsGroup;
+        let windPointsSystem, windLinesSystem;
+        let windParticles = [];
+        let windField = null;
+        let weatherMeta = null;
+        let rainShaftsData = null;
+
+        let autoRotate = false;
+        let solarTimeLapse = false;
+        let showBeacons = true;
+        let currentSolarHourUTC = 14.0; // Default solar UTC hour
+        let sunDirLocal = new THREE.Vector3(1, 0.15, 0).normalize();
+
+        // Smooth camera fly-to animation state
+        let flyTarget = null;
+
+        const container = document.getElementById('canvas-container');
+        const reticle = document.getElementById('target-reticle');
+
+        // =====================================================================
+        // 2. SPHERICAL COORDINATE UTILITIES
+        // =====================================================================
+        function latLonToVector3(lat, lon, radius) {
+            const phi = (90 - lat) * (Math.PI / 180);
+            const theta = (lon + 180) * (Math.PI / 180);
+            const x = -radius * Math.sin(phi) * Math.cos(theta);
+            const y = radius * Math.cos(phi);
+            const z = radius * Math.sin(phi) * Math.sin(theta);
+            return new THREE.Vector3(x, y, z);
+        }
+
+        function vector3ToLatLon(v) {
+            const norm = v.clone().normalize();
+            const phi = Math.acos(Math.max(-1, Math.min(1, norm.y)));
+            const lat = 90 - (phi * 180 / Math.PI);
+            const theta = Math.atan2(norm.z, -norm.x);
+            let lon = (theta * 180 / Math.PI) - 180;
+            while (lon < -180) lon += 360;
+            while (lon > 180) lon -= 360;
+            return { lat, lon };
+        }
+
+        function getCardinalDirection(angleDeg) {
+            const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSO', 'SO', 'OSO', 'O', 'ONO', 'NO', 'NNO'];
+            const val = Math.floor((angleDeg / 22.5) + 0.5);
+            return dirs[val % 16];
+        }
+
+        // Compute subsolar point (lat, lon) in Earth local frame from UTC hour (0..24)
+        // At 12:00 UTC, the Sun is zenith over Greenwich (lon = 0°).
+        // At hour H UTC, subsolar longitude is (12 - H) * 15°.
+        function updateSunDirectionFromUTC(hourUTC) {
+            let subsolarLon = (12.0 - hourUTC) * 15.0;
+            while (subsolarLon < -180) subsolarLon += 360;
+            while (subsolarLon > 180) subsolarLon -= 360;
+            // Early November solar declination (~ -14.5 degrees)
+            const subsolarLat = -14.5;
+            sunDirLocal.copy(latLonToVector3(subsolarLat, subsolarLon, 1.0)).normalize();
+
+            if (earthShaderMat) earthShaderMat.uniforms.uSunDir.value.copy(sunDirLocal);
+            if (cloudShaderMat) cloudShaderMat.uniforms.uSunDir.value.copy(sunDirLocal);
+            if (cloudCirrusMat) cloudCirrusMat.uniforms.uSunDir.value.copy(sunDirLocal);
+            if (atmosphereMat) atmosphereMat.uniforms.uSunDir.value.copy(sunDirLocal);
+            if (rainShaftsMat) rainShaftsMat.uniforms.uSunDir.value.copy(sunDirLocal);
+        }
+
+        function formatHourUTC(h) {
+            const wrap = ((h % 24) + 24) % 24;
+            const hrs = Math.floor(wrap);
+            const mins = Math.floor((wrap - hrs) * 60);
+            return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
+        }
+
+        // =====================================================================
+        // 3. CUSTOM GLSL SHADERS (8K Day/Night + Twilight + Volumetric Clouds + Falling Rain)
+        // =====================================================================
+
+        // --- A. 8K PLANETARY SURFACE SHADER (Day + Night City Lights + Specular Water + Cloud Shadows + Normal Relief) ---
+        const EARTH_VERTEX_SHADER = `
+            varying vec2 vUv;
+            varying vec3 vNormalLocal;
+            varying vec3 vPosLocal;
+            varying vec3 vViewDirLocal;
+
+            void main() {
+                vUv = uv;
+                vNormalLocal = normalize(normal);
+                vPosLocal = position;
+                vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                vViewDirLocal = normalize((vec4(-mvPosition.xyz, 0.0) * modelViewMatrix).xyz);
+                gl_Position = projectionMatrix * mvPosition;
+            }
+        `;
+
+        const EARTH_FRAGMENT_SHADER = `
+            uniform sampler2D tDay;
+            uniform sampler2D tNight;
+            uniform sampler2D tNormal;
+            uniform sampler2D tWater;
+            uniform sampler2D tClouds;
+
+            uniform vec3 uSunDir;
+            uniform float uReliefScale;
+            uniform float uNightIntensity;
+            uniform float uOceanGlint;
+            uniform float uDayNightMix;
+            uniform float uCloudShadow;
+
+            varying vec2 vUv;
+            varying vec3 vNormalLocal;
+            varying vec3 vPosLocal;
+            varying vec3 vViewDirLocal;
+
+            // Construct local tangent-bitangent frame on sphere
+            mat3 getTBN(vec3 N) {
+                vec3 up = abs(N.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                vec3 T = normalize(cross(up, N));
+                vec3 B = cross(N, T);
+                return mat3(T, B, N);
+            }
+
+            void main() {
+                vec3 N_sphere = normalize(vNormalLocal);
+                mat3 TBN = getTBN(N_sphere);
+
+                // Perturb normal from 4K terrain normal map
+                vec3 mapN = texture2D(tNormal, vUv).xyz * 2.0 - 1.0;
+                mapN.xy *= uReliefScale * 1.4;
+                vec3 N = normalize(TBN * normalize(mapN));
+
+                vec3 S = normalize(uSunDir);
+                float cosThetaSphere = dot(N_sphere, S);
+                float cosThetaTerrain = dot(N, S);
+
+                // Day factor (1 = full day, 0 = full night)
+                float dayFactor = mix(1.0, smoothstep(-0.14, 0.18, cosThetaSphere), uDayNightMix);
+                float diffuse = mix(max(0.25, cosThetaTerrain * 0.65 + 0.45), max(0.0, cosThetaTerrain), uDayNightMix);
+
+                // Dynamic Sun-Projected Cloud Shadow on Earth surface
+                vec2 sunTangent = vec2(dot(TBN[0], S), dot(TBN[1], S));
+                vec2 shadowUv = vUv - sunTangent * 0.0028;
+                float cloudCov = texture2D(tClouds, shadowUv).a;
+                float shadowMult = 1.0 - (cloudCov * 0.52 * uCloudShadow * dayFactor);
+
+                // Sample 8K NASA Blue Marble Day texture
+                vec3 dayTex = texture2D(tDay, vUv).rgb;
+                float waterMask = texture2D(tWater, vUv).r;
+
+                // Enrich ocean depth & vibrant land contrast
+                vec3 dayLit = dayTex * (0.14 + 0.96 * diffuse) * shadowMult;
+
+                // Specular Ocean Sun Glint
+                vec3 viewDirLocal = normalize(vViewDirLocal);
+                vec3 halfVec = normalize(S + viewDirLocal);
+                float specAngle = max(0.0, dot(N, halfVec));
+                float specGlint = pow(specAngle, 48.0) * waterMask * uOceanGlint * dayFactor * (1.0 - cloudCov * 0.85);
+                vec3 glintColor = vec3(1.0, 0.92, 0.78) * specGlint * 0.85;
+
+                // Atmospheric Sunset / Sunrise Twilight Belt along the terminator
+                float twilightBand = smoothstep(-0.22, 0.02, cosThetaSphere) * (1.0 - smoothstep(0.02, 0.28, cosThetaSphere)) * uDayNightMix;
+                vec3 twilightGlow = vec3(1.0, 0.42, 0.14) * twilightBand * (0.38 + 0.25 * max(0.0, cosThetaTerrain));
+
+                // Sample 8K NASA Black Marble Night City Lights
+                vec3 nightTex = texture2D(tNight, vUv).rgb;
+                float nightMask = (1.0 - smoothstep(-0.12, 0.08, cosThetaSphere)) * uDayNightMix;
+
+                // Enhance warm gold/amber city lights + subtle dark blue moonlit terrain on the night hemisphere
+                vec3 nightAmbient = dayTex * vec3(0.04, 0.07, 0.14) * (0.65 + 0.35 * max(0.0, N.y));
+                vec3 cityGlow = pow(nightTex, vec3(1.25)) * vec3(1.35, 1.05, 0.68) * uNightIntensity * 2.1;
+                // Clouds strongly occlude and block city lights when viewed from space
+                float cloudHere = texture2D(tClouds, vUv).a;
+                float cloudOcclusion = clamp(smoothstep(0.06, 0.45, cloudHere) * (0.97 * uCloudShadow), 0.0, 0.98);
+                cityGlow *= (1.0 - cloudOcclusion);
+
+                vec3 nightColor = (nightAmbient + cityGlow) * nightMask;
+
+                vec3 finalColor = dayLit * dayFactor + glintColor + twilightGlow + nightColor;
+                gl_FragColor = vec4(finalColor, 1.0);
+            }
+        `;
+
+        // --- B. VOLUMETRIC 3D CLOUD SHADER (3D Normal Relief + Sunset Coloring + Opaque Night Canopy) ---
+        const CLOUD_VERTEX_SHADER = `
+            varying vec2 vUv;
+            varying vec3 vNormalLocal;
+            varying vec3 vViewNormal;
+            varying vec3 vViewDir;
+
+            void main() {
+                vUv = uv;
+                vNormalLocal = normalize(normal);
+                vViewNormal = normalize(normalMatrix * normal);
+                vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+                vViewDir = normalize(-mvPos.xyz);
+                gl_Position = projectionMatrix * mvPos;
+            }
+        `;
+
+        const CLOUD_FRAGMENT_SHADER = `
+            uniform sampler2D tClouds;
+            uniform sampler2D tCloudNormal;
+            uniform sampler2D tNight;
+            uniform vec3 uSunDir;
+            uniform float uOpacity;
+            uniform float uReliefScale;
+            uniform float uDayNightMix;
+            uniform float uNightIntensity;
+
+            varying vec2 vUv;
+            varying vec3 vNormalLocal;
+            varying vec3 vViewNormal;
+            varying vec3 vViewDir;
+
+            mat3 getTBN(vec3 N) {
+                vec3 up = abs(N.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                vec3 T = normalize(cross(up, N));
+                vec3 B = cross(N, T);
+                return mat3(T, B, N);
+            }
+
+            void main() {
+                vec4 cloudSample = texture2D(tClouds, vUv);
+                vec3 N_sphere = normalize(vNormalLocal);
+                vec3 S = normalize(uSunDir);
+                float cosSphere = dot(N_sphere, S);
+
+                // Day vs Night factor
+                float dayFactor = mix(1.0, smoothstep(-0.18, 0.20, cosSphere), uDayNightMix);
+
+                // Boost cloud opacity at night so clouds form a dense opaque cover blocking city lights below
+                float nightAlphaBoost = mix(1.32, 1.0, dayFactor);
+                float shapedAlpha = mix(pow(cloudSample.a, 0.65), cloudSample.a, dayFactor);
+                float alpha = clamp(shapedAlpha * uOpacity * nightAlphaBoost, 0.0, 0.99);
+                if (alpha < 0.015) discard;
+
+                mat3 TBN = getTBN(N_sphere);
+
+                vec3 cNorm = texture2D(tCloudNormal, vUv).xyz * 2.0 - 1.0;
+                cNorm.xy *= uReliefScale * 1.5;
+                vec3 N = normalize(TBN * normalize(cNorm));
+
+                float cosCloud = dot(N, S);
+
+                // 3D Volumetric puffy cloud lighting on day side
+                float bumpLight = clamp(cosCloud * 0.55 + 0.55, 0.22, 1.18);
+                vec3 dayCloudColor = vec3(0.98, 0.99, 1.0) * bumpLight;
+
+                // Sunset / Sunrise Golden-Crimson Cloud Tinting along the Terminator!
+                float sunsetFactor = smoothstep(-0.22, 0.0, cosSphere) * (1.0 - smoothstep(0.0, 0.28, cosSphere)) * uDayNightMix;
+                vec3 sunsetTint = mix(vec3(1.0, 0.35, 0.25), vec3(1.0, 0.72, 0.32), clamp(cosCloud + 0.5, 0.0, 1.0));
+                dayCloudColor = mix(dayCloudColor, sunsetTint * 1.1, sunsetFactor * 0.78);
+
+                // Night side clouds: dark, opaque nocturnal masses blocking city lights (only a subtle edge halo on very thin clouds)
+                float thinEdgeTransmission = (1.0 - smoothstep(0.12, 0.42, cloudSample.a)) * cloudSample.a;
+                vec3 nightCityHalo = texture2D(tNight, vUv).rgb * vec3(1.05, 0.72, 0.35) * uNightIntensity * thinEdgeTransmission * 0.25;
+                vec3 nightCloudColor = vec3(0.035, 0.06, 0.12) * (0.65 + 0.35 * bumpLight) + nightCityHalo;
+
+                // Grazing angle silver-lining Fresnel boost
+                float fresnel = pow(1.0 - max(0.0, dot(vViewNormal, vViewDir)), 3.0);
+                vec3 rimGlow = vec3(0.45, 0.82, 1.0) * fresnel * 0.35 * dayFactor;
+
+                vec3 finalCloud = mix(nightCloudColor, dayCloudColor, dayFactor) + rimGlow;
+                gl_FragColor = vec4(finalCloud, alpha);
+            }
+        `;
+
+        // --- C. ANIMATED 3D FALLING RAIN CURTAINS SHADER ---
+        const RAIN_SHAFTS_VERTEX_SHADER = `
+            attribute float aHeight;
+            attribute float aPhase;
+            varying vec3 vColor;
+            varying float vHeight;
+            varying float vPhase;
+            varying vec3 vPosLocal;
+
+            void main() {
+                vColor = color;
+                vHeight = aHeight;
+                vPhase = aPhase;
+                vPosLocal = position;
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+        `;
+
+        const RAIN_SHAFTS_FRAGMENT_SHADER = `
+            uniform float uTime;
+            uniform float uDensity;
+            uniform vec3 uSunDir;
+            varying vec3 vColor;
+            varying float vHeight;
+            varying float vPhase;
+            varying vec3 vPosLocal;
+
+            void main() {
+                // Animated falling rain streaks from cloud base (vHeight=0) to ground (vHeight=1)
+                float fallCoord = vHeight * 3.5 - uTime * 3.2 + vPhase * 6.2831;
+                float streak = 0.45 + 0.55 * sin(fallCoord * 6.2831);
+                float verticalFade = smoothstep(0.0, 0.15, vHeight) * (1.0 - 0.25 * vHeight);
+                float alpha = clamp(streak * verticalFade * 0.85 * uDensity, 0.0, 1.0);
+                gl_FragColor = vec4(vColor * (0.9 + 0.4 * streak), alpha);
+            }
+        `;
+
+        // --- D. ATMOSPHERIC LIMB SCATTERING SHADER (Day Cyan-Blue + Sunset Amber-Gold + Night Indigo) ---
+        const ATMO_VERTEX_SHADER = `
+            varying vec3 vNormalView;
+            varying vec3 vNormalLocal;
+            void main() {
+                vNormalView = normalize(normalMatrix * normal);
+                vNormalLocal = normalize(normal);
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+        `;
+
+        const ATMO_FRAGMENT_SHADER = `
+            uniform vec3 uSunDir;
+            uniform float uDayNightMix;
+            varying vec3 vNormalView;
+            varying vec3 vNormalLocal;
+
+            void main() {
+                float rim = pow(0.68 - dot(vNormalView, vec3(0.0, 0.0, 1.0)), 2.1);
+                float cosSun = dot(vNormalLocal, normalize(uSunDir));
+                float dayF = mix(1.0, smoothstep(-0.25, 0.25, cosSun), uDayNightMix);
+                float sunsetF = smoothstep(-0.28, 0.0, cosSun) * (1.0 - smoothstep(0.0, 0.32, cosSun)) * uDayNightMix;
+
+                vec3 dayAtmo = vec3(0.14, 0.68, 1.0);
+                vec3 sunsetAtmo = vec3(1.0, 0.48, 0.15);
+                vec3 nightAtmo = vec3(0.05, 0.20, 0.45);
+
+                vec3 col = mix(nightAtmo, dayAtmo, dayF);
+                col = mix(col, sunsetAtmo, sunsetF * 0.75);
+                gl_FragColor = vec4(col * rim * 0.92, rim * 0.88);
+            }
+        `;
+
+        // =====================================================================
+        // 4. HIGH-VISIBILITY PARTICLE SPRITE TEXTURE
+        // =====================================================================
+        function createParticleSprite() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64;
+            canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+
+            const grad = ctx.createRadialGradient(32, 32, 0, 32, 32, 31);
+            grad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+            grad.addColorStop(0.38, 'rgba(255, 255, 255, 0.96)');
+            grad.addColorStop(0.72, 'rgba(255, 255, 255, 0.72)');
+            grad.addColorStop(0.88, 'rgba(0, 0, 0, 0.65)');
+            grad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 64, 64);
+
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.generateMipmaps = false;
+            tex.minFilter = THREE.LinearFilter;
+            return tex;
+        }
+
+        // =====================================================================
+        // 5. THREE.JS SCENE SETUP
+        // =====================================================================
+        function initScene() {
+            scene = new THREE.Scene();
+
+            camera = new THREE.PerspectiveCamera(44, window.innerWidth / window.innerHeight, 1, 3500);
+            camera.position.set(-35, 55, 275);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 1.15;
+            container.appendChild(renderer.domElement);
+
+            controls = new THREE.OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.055;
+            controls.rotateSpeed = 0.65;
+            controls.minDistance = 112;
+            controls.maxDistance = 650;
+
+            // Cancel fly-to if user grabs the globe manually
+            controls.addEventListener('start', () => {
+                flyTarget = null;
+            });
+
+            // Master planetary group: Earth + Clouds + Rain + Wind + Beacons locked together!
+            earthGroup = new THREE.Group();
+            scene.add(earthGroup);
+
+            beaconsGroup = new THREE.Group();
+            earthGroup.add(beaconsGroup);
+
+            createDeepSpaceStarfield();
+
+            window.addEventListener('resize', onWindowResize);
+            window.addEventListener('pointermove', onPointerMove);
+        }
+
+        function createDeepSpaceStarfield() {
+            const starGeo = new THREE.BufferGeometry();
+            const starCount = 2600;
+            const starPos = new Float32Array(starCount * 3);
+            const starColors = new Float32Array(starCount * 3);
+            const c = new THREE.Color();
+
+            for (let i = 0; i < starCount * 3; i += 3) {
+                const r = 950 + Math.random() * 900;
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos(2 * Math.random() - 1);
+                starPos[i] = r * Math.sin(phi) * Math.cos(theta);
+                starPos[i + 1] = r * Math.sin(phi) * Math.sin(theta);
+                starPos[i + 2] = r * Math.cos(phi);
+
+                // Subtle stellar color variations (blue-white, warm-gold, pure-white)
+                const tint = Math.random();
+                if (tint < 0.3) c.setHex(0x93c5fd);
+                else if (tint < 0.5) c.setHex(0xfde68a);
+                else c.setHex(0xf8fafc);
+                starColors[i] = c.r;
+                starColors[i + 1] = c.g;
+                starColors[i + 2] = c.b;
+            }
+            starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+            starGeo.setAttribute('color', new THREE.BufferAttribute(starColors, 3));
+            const starMat = new THREE.PointsMaterial({ vertexColors: true, size: 1.6, transparent: true, opacity: 0.82 });
+            scene.add(new THREE.Points(starGeo, starMat));
+        }
+
+        // =====================================================================
+        // 6. LOAD 8K TEXTURES & BUILD SHADER MESHES
+        // =====================================================================
+        function loadGlobeLayers() {
+            return new Promise((resolve) => {
+                const loadingManager = new THREE.LoadingManager();
+                loadingManager.onLoad = () => resolve();
+                loadingManager.onError = (url) => {
+                    console.warn("Ressource non chargée :", url);
+                    resolve();
+                };
+
+                const loader = new THREE.TextureLoader(loadingManager);
+                const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+
+                function prepTex(tex) {
+                    tex.anisotropy = maxAnisotropy;
+                    tex.wrapS = THREE.RepeatWrapping;
+                    tex.wrapT = THREE.ClampToEdgeWrapping;
+                    return tex;
+                }
+
+                const dayTex = prepTex(loader.load('static/earth-day-8k.jpg'));
+                const nightTex = prepTex(loader.load('static/earth-night-8k.jpg'));
+                const normalTex = prepTex(loader.load('static/earth-normal.jpg'));
+                const waterTex = prepTex(loader.load('static/earth-water.png'));
+                const cloudTex = prepTex(loader.load('static/clouds.png'));
+                const cloudNormalTex = prepTex(loader.load('static/cloud_normal.png'));
+                const rainTex = prepTex(loader.load('static/rain.png'));
+
+                // 1. 8K Earth Mesh with Day/Night/Twilight/Specular/Shadow Shader
+                const earthGeo = new THREE.SphereGeometry(GLOBE_RADIUS, 128, 128);
+                earthShaderMat = new THREE.ShaderMaterial({
+                    vertexShader: EARTH_VERTEX_SHADER,
+                    fragmentShader: EARTH_FRAGMENT_SHADER,
+                    uniforms: {
+                        tDay: { value: dayTex },
+                        tNight: { value: nightTex },
+                        tNormal: { value: normalTex },
+                        tWater: { value: waterTex },
+                        tClouds: { value: cloudTex },
+                        uSunDir: { value: sunDirLocal.clone() },
+                        uReliefScale: { value: 1.4 },
+                        uNightIntensity: { value: 1.4 },
+                        uOceanGlint: { value: 1.1 },
+                        uDayNightMix: { value: 1.0 },
+                        uCloudShadow: { value: 0.9 }
+                    }
+                });
+                earthMesh = new THREE.Mesh(earthGeo, earthShaderMat);
+                earthGroup.add(earthMesh);
+
+                // 2. Volumetric 3D Main Cloud Deck (R = 101.35)
+                const cloudGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.0135, 112, 112);
+                cloudShaderMat = new THREE.ShaderMaterial({
+                    vertexShader: CLOUD_VERTEX_SHADER,
+                    fragmentShader: CLOUD_FRAGMENT_SHADER,
+                    transparent: true,
+                    depthWrite: false,
+                    uniforms: {
+                        tClouds: { value: cloudTex },
+                        tCloudNormal: { value: cloudNormalTex },
+                        tNight: { value: nightTex },
+                        uSunDir: { value: sunDirLocal.clone() },
+                        uOpacity: { value: 0.90 },
+                        uReliefScale: { value: 1.8 },
+                        uDayNightMix: { value: 1.0 },
+                        uNightIntensity: { value: 1.4 }
+                    }
+                });
+                cloudMesh = new THREE.Mesh(cloudGeo, cloudShaderMat);
+                earthGroup.add(cloudMesh);
+
+                // 3. High-Altitude Cirrus Cloud Shell (R = 101.9)
+                const cirrusGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.019, 96, 96);
+                cloudCirrusMat = cloudShaderMat.clone();
+                cloudCirrusMat.uniforms.uOpacity.value = 0.32;
+                cloudCirrusMat.uniforms.uReliefScale.value = 0.8;
+                cloudCirrusMesh = new THREE.Mesh(cirrusGeo, cloudCirrusMat);
+                earthGroup.add(cloudCirrusMesh);
+
+                // 4. HD Doppler Rain Radar Shell (R = 100.55)
+                const rainGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.0055, 96, 96);
+                rainRadarMat = new THREE.MeshBasicMaterial({
+                    map: rainTex,
+                    transparent: true,
+                    opacity: 0.88,
+                    depthWrite: false
+                });
+                rainRadarMesh = new THREE.Mesh(rainGeo, rainRadarMat);
+                earthGroup.add(rainRadarMesh);
+
+                // 5. Animated 3D Falling Rain Shafts (R = 100.05 to 101.3)
+                buildAnimatedRainShafts();
+
+                // 6. Dynamic Atmospheric Limb Halo
+                const atmoGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.028, 80, 80);
+                atmosphereMat = new THREE.ShaderMaterial({
+                    vertexShader: ATMO_VERTEX_SHADER,
+                    fragmentShader: ATMO_FRAGMENT_SHADER,
+                    blending: THREE.AdditiveBlending,
+                    side: THREE.BackSide,
+                    transparent: true,
+                    depthWrite: false,
+                    uniforms: {
+                        uSunDir: { value: sunDirLocal.clone() },
+                        uDayNightMix: { value: 1.0 }
+                    }
+                });
+                atmosphereMesh = new THREE.Mesh(atmoGeo, atmosphereMat);
+                earthGroup.add(atmosphereMesh);
+            });
+        }
+
+        function buildAnimatedRainShafts() {
+            if (!rainShaftsData || !rainShaftsData.length) return;
+
+            const shaftCount = rainShaftsData.length;
+            const positions = new Float32Array(shaftCount * 2 * 3);
+            const colors = new Float32Array(shaftCount * 2 * 3);
+            const heights = new Float32Array(shaftCount * 2);
+            const phases = new Float32Array(shaftCount * 2);
+
+            let vIdx = 0;
+            let hIdx = 0;
+            const cTmp = new THREE.Color();
+
+            for (let i = 0; i < shaftCount; i++) {
+                const [lat, lon, rate] = rainShaftsData[i];
+
+                // Scale column height slightly with rain intensity for dramatic 3D storm towers
+                const topRadius = GLOBE_RADIUS * (1.0125 + Math.min(0.008, rate * 0.0003));
+                const pTop = latLonToVector3(lat, lon, topRadius);
+                const pBottom = latLonToVector3(lat, lon, GLOBE_RADIUS * 1.001);
+
+                if (rate < 0.8) cTmp.setHex(0x00d2ff);
+                else if (rate < 2.5) cTmp.setHex(0x14f06e);
+                else if (rate < 7.0) cTmp.setHex(0xffeb00);
+                else if (rate < 16.0) cTmp.setHex(0xff6e00);
+                else cTmp.setHex(0xff1478);
+
+                const phase = Math.random();
+
+                // Top vertex (cloud base, height = 0.0)
+                positions[vIdx] = pTop.x;
+                positions[vIdx + 1] = pTop.y;
+                positions[vIdx + 2] = pTop.z;
+                colors[vIdx] = cTmp.r;
+                colors[vIdx + 1] = cTmp.g;
+                colors[vIdx + 2] = cTmp.b;
+                heights[hIdx] = 0.0;
+                phases[hIdx] = phase;
+                vIdx += 3;
+                hIdx++;
+
+                // Bottom vertex (ground impact, height = 1.0)
+                positions[vIdx] = pBottom.x;
+                positions[vIdx + 1] = pBottom.y;
+                positions[vIdx + 2] = pBottom.z;
+                colors[vIdx] = cTmp.r;
+                colors[vIdx + 1] = cTmp.g;
+                colors[vIdx + 2] = cTmp.b;
+                heights[hIdx] = 1.0;
+                phases[hIdx] = phase;
+                vIdx += 3;
+                hIdx++;
+            }
+
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            geo.setAttribute('aHeight', new THREE.BufferAttribute(heights, 1));
+            geo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+
+            rainShaftsMat = new THREE.ShaderMaterial({
+                vertexShader: RAIN_SHAFTS_VERTEX_SHADER,
+                fragmentShader: RAIN_SHAFTS_FRAGMENT_SHADER,
+                vertexColors: true,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                uniforms: {
+                    uTime: { value: 0.0 },
+                    uDensity: { value: 1.3 },
+                    uSunDir: { value: sunDirLocal.clone() }
+                }
+            });
+
+            rainShaftsMesh = new THREE.LineSegments(geo, rainShaftsMat);
+            earthGroup.add(rainShaftsMesh);
+        }
+
+        // =====================================================================
+        // 7. 3D HOLOGRAPHIC EXTREME WEATHER BEACONS & FLY-TO
+        // =====================================================================
+        const beaconRings = [];
+
+        function buildExtremeBeacons() {
+            if (!weatherMeta || !weatherMeta.extreme_events) return;
+
+            const strip = document.getElementById('events-strip');
+            strip.innerHTML = '';
+
+            weatherMeta.extreme_events.forEach((ev) => {
+                // 1. Create UI Chip in Bottom Dock
+                const chip = document.createElement('div');
+                chip.className = `event-chip ${ev.type === 'wind' ? 'wind-chip' : 'rain-chip'}`;
+                chip.innerHTML = `
+                    <span class="event-icon">${ev.icon}</span>
+                    <div class="event-info">
+                        <span class="event-name">${ev.title}</span>
+                        <span class="event-meta">${ev.subtitle} • ${Math.abs(ev.lat).toFixed(0)}°${ev.lat >= 0 ? 'N' : 'S'} ${Math.abs(ev.lon).toFixed(0)}°${ev.lon >= 0 ? 'E' : 'O'}</span>
+                    </div>
+                `;
+                chip.addEventListener('click', () => {
+                    document.querySelectorAll('.event-chip').forEach(c => c.classList.remove('active'));
+                    chip.classList.add('active');
+                    flyToLatLon(ev.lat, ev.lon);
+                });
+                strip.appendChild(chip);
+
+                // 2. Create 3D Beacon on Globe
+                const posSurf = latLonToVector3(ev.lat, ev.lon, GLOBE_RADIUS * 1.022);
+                const posTop = latLonToVector3(ev.lat, ev.lon, GLOBE_RADIUS * 1.075);
+                const colHex = ev.type === 'wind' ? 0xff6a00 : 0x00f0ff;
+
+                // Vertical laser pin
+                const pinGeo = new THREE.BufferGeometry().setFromPoints([posSurf, posTop]);
+                const pinMat = new THREE.LineBasicMaterial({ color: colHex, transparent: true, opacity: 0.85 });
+                beaconsGroup.add(new THREE.Line(pinGeo, pinMat));
+
+                // Pulsing surface ring oriented tangent to the sphere
+                const ringGeo = new THREE.RingGeometry(0.9, 1.45, 32);
+                const ringMat = new THREE.MeshBasicMaterial({
+                    color: colHex,
+                    side: THREE.DoubleSide,
+                    transparent: true,
+                    opacity: 0.9,
+                    blending: THREE.AdditiveBlending,
+                    depthWrite: false
+                });
+                const ringMesh = new THREE.Mesh(ringGeo, ringMat);
+                ringMesh.position.copy(posSurf);
+                ringMesh.lookAt(posTop.clone().multiplyScalar(2.0));
+                beaconsGroup.add(ringMesh);
+                beaconRings.push({ mesh: ringMesh, phase: Math.random() * Math.PI * 2 });
+            });
+        }
+
+        function flyToLatLon(lat, lon) {
+            // Compute world-space direction of (lat, lon) taking earthGroup.rotation.y into account
+            const localDir = latLonToVector3(lat, lon, 1.0).normalize();
+            const worldDir = localDir.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), earthGroup.rotation.y);
+            const targetDist = 178; // Zoomed-in orbital vantage
+            flyTarget = worldDir.multiplyScalar(targetDist);
+
+            // Update inspector card immediately with this event's coordinates
+            updateInspectorAtLatLon(lat, lon);
+        }
+
+        // =====================================================================
+        // 8. ANTICYCLONE -> DEPRESSION WIND STREAMLINES (Fine Particles + Long Trails)
+        // 8. GPU MICRO-POINTS & ULTRA-LONG SILKY TRAILS (72-Vertex Trajectories)
+        // =====================================================================
+        let anticycloneSources = null;
+        const STREAM_PTS = 72; // 71 smooth segments per long trail
+        let windSimTime = 0.0;
+        let currentTrailLength = 0.60;
+
+        // Detect Anticyclones (radial wind outflow > 0, winds blowing outward from a center)
+        // and Depressions (radial wind inflow < 0, winds converging into a sink) purely from (u, v)
+        function computeWindDivergence() {
+            if (!windField || windField.outflow) return;
+            const nLat = windField.n_lat;
+            const nLon = windField.n_lon;
+            const uArr = windField.u;
+            const vArr = windField.v;
+            const outflow = new Float32Array(nLat * nLon);
+        const MICRO_POINT_VERTEX_SHADER = `
+            uniform float uPointSize;
+            uniform float uPixelRatio;
+            attribute float aAlpha;
+            varying vec3 vColor;
+            varying float vAlpha;
+
+            // Precompute neighbor offsets in a 3-degree radius
+            const offsets = [];
+            for (let dr = -3; dr <= 3; dr++) {
+                for (let dc = -3; dc <= 3; dc++) {
+                    if (dr === 0 && dc === 0) continue;
+                    offsets.push({ dr, dc });
+                }
+            void main() {
+                vColor = color;
+                vAlpha = aAlpha;
+                vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+                gl_PointSize = uPointSize * uPixelRatio;
+                gl_Position = projectionMatrix * mvPos;
+            }
+        `;
+
+            const cells = [];
+            const cdf = [];
+            let totalWeight = 0;
+        const MICRO_POINT_FRAGMENT_SHADER = `
+            varying vec3 vColor;
+            varying float vAlpha;
+
+            for (let r = 6; r < nLat - 6; r++) {
+                const lat = 90 - r * windField.delta_lat;
+                const cosLat = Math.max(0.15, Math.cos(lat * Math.PI / 180));
+            void main() {
+                if (vAlpha < 0.01) discard;
+                vec2 uv = gl_PointCoord - vec2(0.5);
+                float d = length(uv) * 2.0;
+                if (d > 1.0) discard;
+                float core = exp(-d * d * 3.6);
+                vec3 col = mix(vColor, vec3(1.0, 1.0, 1.0), core * 0.82);
+                gl_FragColor = vec4(col, core * vAlpha);
+            }
+        `;
+
+                for (let c = 0; c < nLon; c++) {
+                    let sumOut = 0;
+                    for (let k = 0; k < offsets.length; k++) {
+                        const { dr, dc } = offsets[k];
+                        const nr = r + dr;
+                        const nc = (c + dc + nLon) % nLon;
+                        const nIdx = nr * nLon + nc;
+        const WIND_TRAIL_VERTEX_SHADER = `
+            attribute float aCoord;
+            attribute float aPhase;
+            attribute float aSpeed;
+            varying vec3 vColor;
+            varying float vCoord;
+            varying float vPhase;
+            varying float vSpeed;
+
+                        // Outward unit vector from (r, c) to neighbor (nr, nc):
+                        // Eastward component dx = dc * cosLat, Northward component dy = -dr
+                        const dx = dc * cosLat;
+                        const dy = -dr;
+                        const dist = Math.sqrt(dx * dx + dy * dy);
+                        const uNb = uArr[nIdx];
+                        const vNb = vArr[nIdx];
+                        sumOut += (uNb * (dx / dist) + vNb * (dy / dist)) / dist;
+                    }
+            void main() {
+                vColor = color;
+                vCoord = aCoord;
+                vPhase = aPhase;
+                vSpeed = aSpeed;
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+        `;
+
+                    const netOutflow = sumOut / offsets.length;
+                    const idx = r * nLon + c;
+                    outflow[idx] = netOutflow;
+        const WIND_TRAIL_FRAGMENT_SHADER = `
+            uniform float uTime;
+            uniform float uTrailLength;
+            varying vec3 vColor;
+            varying float vCoord;
+            varying float vPhase;
+            varying float vSpeed;
+
+                    // Anticyclonic source: net radial wind outflow > 0.18 m/s/deg
+                    if (netOutflow > 0.18) {
+                        const lon = -180 + c * windField.delta_lon;
+                        const weight = Math.pow(netOutflow - 0.15, 1.75) * cosLat;
+                        totalWeight += weight;
+                        cells.push({ lat, lon });
+                        cdf.push(totalWeight);
+                    }
+                }
+            }
+            void main() {
+                float cycleSpan = 1.0 + uTrailLength;
+                float headCoord = fract(uTime * vSpeed + vPhase) * cycleSpan;
+                float distBehind = headCoord - vCoord;
+
+            windField.outflow = outflow;
+            anticycloneSources = { cells, cdf, totalWeight };
+        }
+                if (distBehind < 0.0 || distBehind > uTrailLength) discard;
+
+        function sampleAnticyclonePosition() {
+            if (!anticycloneSources || anticycloneSources.cells.length === 0) {
+                const u = Math.random();
+                const v = Math.random();
+                return {
+                    lat: (Math.asin(2 * v - 1) * 180) / Math.PI,
+                    lon: u * 360 - 180
+                };
+            }
+                // 1.0 right at the micro-point head, tapering smoothly over the very long trail down to 0.0
+                float trailFrac = 1.0 - (distBehind / uTrailLength);
+                float trailCurve = pow(trailFrac, 1.85);
+
+            // Binary search on cumulative weight distribution of Anticyclone outflow zones
+            const target = Math.random() * anticycloneSources.totalWeight;
+            const cdf = anticycloneSources.cdf;
+            let lo = 0;
+            let hi = cdf.length - 1;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (cdf[mid] < target) lo = mid + 1;
+                else hi = mid;
+                // Smooth fade at trajectory birth (0) and end (1)
+                float edgeFade = smoothstep(0.0, 0.06, vCoord) * smoothstep(1.0, 0.92, vCoord);
+                float alpha = trailCurve * edgeFade * 0.94;
+                if (alpha < 0.006) discard;
+
+                // Incandescent white-hot tip right behind the micro-point
+                vec3 col = mix(vColor, vec3(1.0, 1.0, 1.0), pow(trailFrac, 5.5) * 0.70);
+                gl_FragColor = vec4(col, alpha);
+            }
+        `;
+
+            const cell = anticycloneSources.cells[lo];
+            // Add smooth sub-grid jitter around the anticyclone outflow point
+            let lat = cell.lat + (Math.random() - 0.5) * 2.2;
+            let lon = cell.lon + (Math.random() - 0.5) * 2.2;
+            lat = Math.max(-85, Math.min(85, lat));
+            while (lon > 180) lon -= 360;
+            while (lon < -180) lon += 360;
+            return { lat, lon };
+        }
+
+        function sampleWeather(lat, lon) {
+            if (!windField) return { u: 0, v: 0, speed: 0, outflow: 0, clouds: 0, rain: 0, temp: 15, press: 1013 };
+            if (!windField) return { u: 0, v: 0, speed: 0, clouds: 0, rain: 0, temp: 15, press: 1013 };
+            const r = (90 - lat) / windField.delta_lat;
+            let c = (lon + 180) / windField.delta_lon;
+            while (c < 0) c += windField.n_lon;
+            while (c >= windField.n_lon) c -= windField.n_lon;
+
+            const r0 = Math.max(0, Math.min(windField.n_lat - 1, Math.floor(r)));
+            const r1 = Math.min(windField.n_lat - 1, r0 + 1);
+            const c0 = Math.floor(c) % windField.n_lon;
+            const c1 = (c0 + 1) % windField.n_lon;
+
+            const dr = r - r0;
+            const dc = c - c0;
+
+            const idx00 = r0 * windField.n_lon + c0;
+            const idx01 = r0 * windField.n_lon + c1;
+            const idx10 = r1 * windField.n_lon + c0;
+            const idx11 = r1 * windField.n_lon + c1;
+
+            const bilerp = (arr) => {
+                if (!arr) return 0;
+                return (1 - dr) * (1 - dc) * arr[idx00] +
+                       (1 - dr) * dc * arr[idx01] +
+                       dr * (1 - dc) * arr[idx10] +
+                       dr * dc * arr[idx11];
+            };
+
+            const u = bilerp(windField.u);
+            const v = bilerp(windField.v);
+            const speed = Math.sqrt(u * u + v * v);
+            const outflow = windField.outflow ? bilerp(windField.outflow) : 0;
+            const clouds = bilerp(windField.clouds);
+            const rain = bilerp(windField.rain);
+            const temp = windField.temp ? bilerp(windField.temp) : 15.0;
+            const press = windField.press ? bilerp(windField.press) : 1013.0;
+
+            return { u, v, speed, outflow, clouds, rain, temp, press };
+            return { u, v, speed, clouds, rain, temp, press };
+        }
+
+        function getWindColor(speedMs) {
+            const speedKmh = speedMs * 3.6;
+            if (speedKmh < 16) return new THREE.Color(0x00f0ff);       // Cyber Cyan
+            if (speedKmh < 35) return new THREE.Color(0x00ff88);       // Neon Emerald
+            if (speedKmh < 58) return new THREE.Color(0xffea00);       // Solar Gold
+            if (speedKmh < 85) return new THREE.Color(0xff6a00);       // Electric Orange
+            return new THREE.Color(0xff007f);                          // Hyper Magenta
+        }
+
+        const TRAIL_POINTS = 16; // 15 smooth segments per particle trail
+        // Smooth continuous flow velocity combining ECMWF synoptic flow + organic spherical curl
+        function getSmoothFlow(lat, lon) {
+            const w = sampleWeather(lat, lon);
+            const radLat = lat * Math.PI / 180.0;
+            const radLon = lon * Math.PI / 180.0;
+            // Subtle organic curl wave so calm regions still form graceful long ribbons instead of stalling
+            const curlU = 1.6 * Math.sin(radLat * 3.0 + radLon * 2.0) * Math.cos(radLat);
+            const curlV = 1.6 * Math.cos(radLon * 3.0 - radLat * 2.0);
+            const u = w.u + curlU;
+            const v = w.v + curlV;
+            const speed = Math.sqrt(u * u + v * v);
+            return { u, v, speed: Math.max(w.speed, speed * 0.85) };
+        }
+
+        class CometWindParticle {
+            constructor() {
+                this.reset();
+            }
+        // Integrate a long, silky 72-point trajectory on the sphere using RK2 midpoint steps
+        function buildLongTrajectory() {
+            const uRand = Math.random();
+            const vRand = Math.random();
+            let lat = (Math.asin(2 * vRand - 1) * 180) / Math.PI;
+            let lon = uRand * 360 - 180;
+            lat = Math.max(-83, Math.min(83, lat));
+
+            reset() {
+                // Always spawn inside an Anticyclone (diverging wind zone)
+                const spawn = sampleAnticyclonePosition();
+                this.lat = spawn.lat;
+                this.lon = spawn.lon;
+                this.age = 0;
+                this.maxAge = 115 + Math.floor(Math.random() * 95);
+                this.speed = 0;
+                this.absorbAccum = 0;
+                this.draining = false;
+                this.drainSteps = 0;
+                this.trail = [];
+                const pt = latLonToVector3(this.lat, this.lon, GLOBE_RADIUS * 1.021);
+                for (let i = 0; i < TRAIL_POINTS; i++) {
+                    this.trail.push(pt.clone());
+                }
+            }
+            const coords = new Float32Array(STREAM_PTS * 3);
+            const vertColors = new Float32Array(STREAM_PTS * 3);
+            let sumSpeed = 0;
+
+            update(speedFactor) {
+                // If already captured by a depression sink, slide the remaining trail into the sink
+                if (this.draining) {
+                    this.drainSteps++;
+                    const sinkPt = this.trail[TRAIL_POINTS - 1].clone();
+                    this.trail.shift();
+                    this.trail.push(sinkPt);
+                    if (this.drainSteps >= TRAIL_POINTS - 1) {
+                        this.reset();
+                    }
+                    return;
+                }
+            for (let k = 0; k < STREAM_PTS; k++) {
+                const f1 = getSmoothFlow(lat, lon);
+                sumSpeed += f1.speed;
+
+                this.age++;
+                if (this.age > this.maxAge) {
+                    this.draining = true;
+                    return;
+                }
+                const pt = latLonToVector3(lat, lon, GLOBE_RADIUS * 1.021);
+                const k3 = k * 3;
+                coords[k3] = pt.x;
+                coords[k3 + 1] = pt.y;
+                coords[k3 + 2] = pt.z;
+
+                const w = sampleWeather(this.lat, this.lon);
+                this.speed = w.speed;
+                const c = getWindColor(f1.speed);
+                vertColors[k3] = c.r;
+                vertColors[k3 + 1] = c.g;
+                vertColors[k3 + 2] = c.b;
+
+                // Check if particle has entered a Depression (converging winds: outflow < -0.28)
+                if (this.age > 10 && w.outflow < -0.28) {
+                    this.absorbAccum += Math.min(0.28, (-w.outflow - 0.22) * 0.14);
+                    if (this.absorbAccum >= 1.0) {
+                        // Absorbed by the depression! Drain the tail into this depression center
+                        this.draining = true;
+                        return;
+                    }
+                } else {
+                    this.absorbAccum = Math.max(0, this.absorbAccum - 0.02);
+                }
+                // Normalized step size with gentle speed modulation so every trajectory spans a long arc (~2,500-4,500 km)
+                const normMag = Math.max(2.5, f1.speed);
+                const dirU = f1.u / normMag;
+                const dirV = f1.v / normMag;
+                const stepDeg = 0.42 + Math.min(0.45, f1.speed * 0.022);
+
+                const dt = 0.082 * speedFactor;
+                const cosLat = Math.max(0.08, Math.cos(this.lat * Math.PI / 180));
+                this.lat += (w.v * 0.0085 * dt);
+                this.lon += (w.u * 0.0085 * dt) / cosLat;
+                const cosLat1 = Math.max(0.15, Math.cos(lat * Math.PI / 180));
+                const midLat = Math.max(-85, Math.min(85, lat + dirV * stepDeg * 0.5));
+                const midLon = lon + (dirU * stepDeg * 0.5) / cosLat1;
+
+                if (this.lat > 88.0 || this.lat < -88.0) {
+                    this.draining = true;
+                    return;
+                }
+                while (this.lon > 180) this.lon -= 360;
+                while (this.lon < -180) this.lon += 360;
+                const f2 = getSmoothFlow(midLat, midLon);
+                const normMag2 = Math.max(2.5, f2.speed);
+                const cosLat2 = Math.max(0.15, Math.cos(midLat * Math.PI / 180));
+
+                const newPt = latLonToVector3(this.lat, this.lon, GLOBE_RADIUS * 1.021);
+                this.trail.shift();
+                this.trail.push(newPt);
+                lat += (f2.v / normMag2) * stepDeg;
+                lon += ((f2.u / normMag2) * stepDeg) / cosLat2;
+
+                if (lat > 85.5) lat = 85.5 - (lat - 85.5);
+                if (lat < -85.5) lat = -85.5 - (lat + 85.5);
+                while (lon > 180) lon -= 360;
+                while (lon < -180) lon += 360;
+            }
+
+            const avgSpeed = sumSpeed / STREAM_PTS;
+            const headColor = getWindColor(avgSpeed);
+            return {
+                coords,
+                vertColors,
+                headColor,
+                phase: Math.random(),
+                speed: 0.16 + Math.min(0.38, avgSpeed * 0.016)
+            };
+        }
+
+        function initWindParticles(count = 5500) {
+            computeWindDivergence();
+
+        function initWindParticles(count = 6500) {
+            if (windPointsSystem) {
+                earthGroup.remove(windPointsSystem);
+                earthGroup.remove(windLinesSystem);
+                windPointsSystem.geometry.dispose();
+                windLinesSystem.geometry.dispose();
+            }
+
+            windParticles = [];
+            const segsPerParticle = STREAM_PTS - 1;
+            const totalSegs = count * segsPerParticle;
+
+            const linePositions = new Float32Array(totalSegs * 2 * 3);
+            const lineColors = new Float32Array(totalSegs * 2 * 3);
+            const lineCoords = new Float32Array(totalSegs * 2);
+            const linePhases = new Float32Array(totalSegs * 2);
+            const lineSpeeds = new Float32Array(totalSegs * 2);
+
+            const pointPositions = new Float32Array(count * 3);
+            const pointColors = new Float32Array(count * 3);
+            const pointAlphas = new Float32Array(count);
+
+            let vIdx = 0;
+            let aIdx = 0;
+
+            for (let i = 0; i < count; i++) {
+                const p = new CometWindParticle();
+                // Pre-advance each particle along its streamline from the anticyclone so trails are immediately visible
+                const warmSteps = Math.floor(Math.random() * 85);
+                for (let s = 0; s < warmSteps; s++) {
+                    p.update(1.2);
+                const traj = buildLongTrajectory();
+                windParticles.push(traj);
+
+                const i3 = i * 3;
+                pointColors[i3] = traj.headColor.r;
+                pointColors[i3 + 1] = traj.headColor.g;
+                pointColors[i3 + 2] = traj.headColor.b;
+                pointAlphas[i] = 1.0;
+
+                for (let s = 0; s < segsPerParticle; s++) {
+                    const k0 = s * 3;
+                    const k1 = (s + 1) * 3;
+                    const c0 = s / segsPerParticle;
+                    const c1 = (s + 1) / segsPerParticle;
+
+                    // Vertex 0 of segment
+                    linePositions[vIdx] = traj.coords[k0];
+                    linePositions[vIdx + 1] = traj.coords[k0 + 1];
+                    linePositions[vIdx + 2] = traj.coords[k0 + 2];
+                    lineColors[vIdx] = traj.vertColors[k0];
+                    lineColors[vIdx + 1] = traj.vertColors[k0 + 1];
+                    lineColors[vIdx + 2] = traj.vertColors[k0 + 2];
+                    lineCoords[aIdx] = c0;
+                    linePhases[aIdx] = traj.phase;
+                    lineSpeeds[aIdx] = traj.speed;
+                    vIdx += 3;
+                    aIdx++;
+
+                    // Vertex 1 of segment
+                    linePositions[vIdx] = traj.coords[k1];
+                    linePositions[vIdx + 1] = traj.coords[k1 + 1];
+                    linePositions[vIdx + 2] = traj.coords[k1 + 2];
+                    lineColors[vIdx] = traj.vertColors[k1];
+                    lineColors[vIdx + 1] = traj.vertColors[k1 + 1];
+                    lineColors[vIdx + 2] = traj.vertColors[k1 + 2];
+                    lineCoords[aIdx] = c1;
+                    linePhases[aIdx] = traj.phase;
+                    lineSpeeds[aIdx] = traj.speed;
+                    vIdx += 3;
+                    aIdx++;
+                }
+                windParticles.push(p);
+            }
+
+            // 1. Fine Particle Heads
+            const pointPositions = new Float32Array(count * 3);
+            const pointColors = new Float32Array(count * 3);
+            // 1. Screen-Space Micro-Points (Pinned to the exact nose of each trail)
+            const pointGeo = new THREE.BufferGeometry();
+            pointGeo.setAttribute('position', new THREE.BufferAttribute(pointPositions, 3));
+            pointGeo.setAttribute('color', new THREE.BufferAttribute(pointColors, 3));
+            pointGeo.setAttribute('aAlpha', new THREE.BufferAttribute(pointAlphas, 1));
+
+            const spriteTex = createParticleSprite();
+            const pointMat = new THREE.PointsMaterial({
+                size: parseFloat(document.getElementById('wind-size').value),
+                map: spriteTex,
+            const pointMat = new THREE.ShaderMaterial({
+                vertexShader: MICRO_POINT_VERTEX_SHADER,
+                fragmentShader: MICRO_POINT_FRAGMENT_SHADER,
+                vertexColors: true,
+                transparent: true,
+                opacity: 0.96,
+                depthWrite: false,
+                blending: THREE.NormalBlending
+                blending: THREE.AdditiveBlending,
+                uniforms: {
+                    uPointSize: { value: parseFloat(document.getElementById('wind-size').value) },
+                    uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) }
+                }
+            });
+            windPointsSystem = new THREE.Points(pointGeo, pointMat);
+            earthGroup.add(windPointsSystem);
+
+            // 2. Long Smooth Streamline Trails (15 segments per particle)
+            const segsPerParticle = TRAIL_POINTS - 1;
+            const totalSegs = count * segsPerParticle;
+            const linePositions = new Float32Array(totalSegs * 2 * 3);
+            const lineColors = new Float32Array(totalSegs * 2 * 3);
+
+            // 2. GPU-Animated Ultra-Long Silky Trails
+            const lineGeo = new THREE.BufferGeometry();
+            lineGeo.setAttribute('position', new THREE.BufferAttribute(linePositions, 3));
+            lineGeo.setAttribute('color', new THREE.BufferAttribute(lineColors, 3));
+            lineGeo.setAttribute('aCoord', new THREE.BufferAttribute(lineCoords, 1));
+            lineGeo.setAttribute('aPhase', new THREE.BufferAttribute(linePhases, 1));
+            lineGeo.setAttribute('aSpeed', new THREE.BufferAttribute(lineSpeeds, 1));
+
+            const lineMat = new THREE.LineBasicMaterial({
+            const lineMat = new THREE.ShaderMaterial({
+                vertexShader: WIND_TRAIL_VERTEX_SHADER,
+                fragmentShader: WIND_TRAIL_FRAGMENT_SHADER,
+                vertexColors: true,
+                transparent: true,
+                opacity: 0.90,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending
+                blending: THREE.AdditiveBlending,
+                uniforms: {
+                    uTime: { value: windSimTime },
+                    uTrailLength: { value: currentTrailLength }
+                }
+            });
+            windLinesSystem = new THREE.LineSegments(lineGeo, lineMat);
+            earthGroup.add(windLinesSystem);
+
+            updateWindParticles(0);
+        }
+
+        function updateWindParticles(speedFactor = 1.2) {
+            if (!windPointsSystem || !windParticles.length) return;
+        function updateWindParticles(deltaScaled) {
+            if (!windPointsSystem || !windLinesSystem || !windParticles.length) return;
+
+            windSimTime += deltaScaled;
+            windLinesSystem.material.uniforms.uTime.value = windSimTime;
+
+            const ptPos = windPointsSystem.geometry.attributes.position.array;
+            const ptCol = windPointsSystem.geometry.attributes.color.array;
+            const lnPos = windLinesSystem.geometry.attributes.position.array;
+            const lnCol = windLinesSystem.geometry.attributes.color.array;
+            const ptAlpha = windPointsSystem.geometry.attributes.aAlpha.array;
+            const cycleSpan = 1.0 + currentTrailLength;
+            const maxSeg = STREAM_PTS - 1;
+
+            let ptIdx = 0;
+            let lnIdx = 0;
+            const cTmp = new THREE.Color();
+            const segs = TRAIL_POINTS - 1;
+
+            for (let i = 0; i < windParticles.length; i++) {
+                const p = windParticles[i];
+                p.update(speedFactor);
+                const s = windParticles[i];
+                const raw = (windSimTime * s.speed + s.phase) % 1.0;
+                const headCoord = (raw < 0 ? raw + 1.0 : raw) * cycleSpan;
+                const i3 = i * 3;
+
+                const c = getWindColor(p.speed);
+                const spawnFade = Math.min(1.0, p.age / 8.0);
+                const drainFade = p.draining ? Math.max(0.0, 1.0 - (p.drainSteps / segs)) : 1.0;
+                const lifeFade = spawnFade * drainFade * (1.0 - 0.35 * p.absorbAccum);
+                if (headCoord >= 0.005 && headCoord <= 0.995) {
+                    const exact = headCoord * maxSeg;
+                    const k0 = Math.floor(exact);
+                    const k1 = k0 < maxSeg ? k0 + 1 : maxSeg;
+                    const frac = exact - k0;
+                    const p0 = k0 * 3;
+                    const p1 = k1 * 3;
+
+                // Fine Head (dims out smoothly as it gets absorbed into a depression)
+                const head = p.trail[segs];
+                ptPos[ptIdx] = head.x;
+                ptPos[ptIdx + 1] = head.y;
+                ptPos[ptIdx + 2] = head.z;
+                    ptPos[i3]     = s.coords[p0]     + (s.coords[p1]     - s.coords[p0])     * frac;
+                    ptPos[i3 + 1] = s.coords[p0 + 1] + (s.coords[p1 + 1] - s.coords[p0 + 1]) * frac;
+                    ptPos[i3 + 2] = s.coords[p0 + 2] + (s.coords[p1 + 2] - s.coords[p0 + 2]) * frac;
+
+                const headVis = p.draining ? 0.0 : lifeFade * 1.15;
+                cTmp.copy(c).multiplyScalar(headVis);
+                ptCol[ptIdx] = cTmp.r;
+                ptCol[ptIdx + 1] = cTmp.g;
+                ptCol[ptIdx + 2] = cTmp.b;
+                ptIdx += 3;
+
+                // Long 15-Segment Trail
+                for (let s = 0; s < segs; s++) {
+                    const p1 = p.trail[s];
+                    const p2 = p.trail[s + 1];
+
+                    lnPos[lnIdx] = p1.x;
+                    lnPos[lnIdx + 1] = p1.y;
+                    lnPos[lnIdx + 2] = p1.z;
+
+                    const a1 = Math.pow(s / segs, 1.65) * lifeFade;
+                    cTmp.copy(c).multiplyScalar(a1);
+                    lnCol[lnIdx] = cTmp.r;
+                    lnCol[lnIdx + 1] = cTmp.g;
+                    lnCol[lnIdx + 2] = cTmp.b;
+                    lnIdx += 3;
+
+                    lnPos[lnIdx] = p2.x;
+                    lnPos[lnIdx + 1] = p2.y;
+                    lnPos[lnIdx + 2] = p2.z;
+
+                    const a2 = Math.pow((s + 1) / segs, 1.65) * lifeFade;
+                    cTmp.copy(c).multiplyScalar(a2);
+                    lnCol[lnIdx] = cTmp.r;
+                    lnCol[lnIdx + 1] = cTmp.g;
+                    lnCol[lnIdx + 2] = cTmp.b;
+                    lnIdx += 3;
+                    const fadeIn = Math.min(1.0, headCoord / 0.06);
+                    const fadeOut = Math.min(1.0, (1.0 - headCoord) / 0.08);
+                    ptAlpha[i] = fadeIn * fadeOut;
+                } else {
+                    ptAlpha[i] = 0.0;
+                }
+            }
+
+            windPointsSystem.geometry.attributes.position.needsUpdate = true;
+            windPointsSystem.geometry.attributes.color.needsUpdate = true;
+            windLinesSystem.geometry.attributes.position.needsUpdate = true;
+            windLinesSystem.geometry.attributes.color.needsUpdate = true;
+            windPointsSystem.geometry.attributes.aAlpha.needsUpdate = true;
+        }
+
+        // =====================================================================
+        // 9. RAYCASTING & HOVER INSPECTOR
+        // =====================================================================
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+
+        function updateInspectorAtLatLon(lat, lon) {
+            const w = sampleWeather(lat, lon);
+            const windKmh = (w.speed * 3.6).toFixed(1);
+            const windDeg = ((Math.atan2(-w.u, -w.v) * 180 / Math.PI) + 360) % 360;
+            const card = getCardinalDirection(windDeg);
+
+            document.getElementById('insp-coords').textContent = `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(1)}°${lon >= 0 ? 'E' : 'O'}`;
+            document.getElementById('insp-wind').innerHTML = `${windKmh} <span class="metric-unit">km/h</span>`;
+            document.getElementById('insp-wind-dir').textContent = `${card} (${Math.round(windDeg)}°)`;
+            document.getElementById('insp-temp').innerHTML = `${w.temp >= 0 ? '+' : ''}${w.temp.toFixed(1)} <span class="metric-unit">°C</span>`;
+            document.getElementById('insp-clouds').innerHTML = `${Math.round(w.clouds)} <span class="metric-unit">%</span>`;
+            document.getElementById('insp-rain').innerHTML = `${w.rain.toFixed(1)} <span class="metric-unit">mm/h</span>`;
+            document.getElementById('insp-press').innerHTML = `${Math.round(w.press)} <span class="metric-unit">hPa</span>`;
+        }
+
+        function onPointerMove(e) {
+            mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+
+            if (!earthMesh) return;
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObject(earthMesh);
+
+            if (intersects.length > 0) {
+                const hit = intersects[0];
+                const localPt = earthGroup.worldToLocal(hit.point.clone());
+                const { lat, lon } = vector3ToLatLon(localPt);
+
+                const screenPt = hit.point.clone().project(camera);
+                const sx = (screenPt.x * 0.5 + 0.5) * window.innerWidth;
+                const sy = (-(screenPt.y * 0.5) + 0.5) * window.innerHeight;
+                reticle.style.display = 'block';
+                reticle.style.left = `${sx}px`;
+                reticle.style.top = `${sy}px`;
+
+                updateInspectorAtLatLon(lat, lon);
+            } else {
+                reticle.style.display = 'none';
+            }
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // =====================================================================
+        // 10. MASTER ANIMATION LOOP
+        // =====================================================================
+        let clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const delta = clock.getDelta();
+            const elapsed = clock.getElapsedTime();
+
+            // Smooth Fly-To Camera Interpolation
+            if (flyTarget) {
+                camera.position.lerp(flyTarget, 0.06);
+                if (camera.position.distanceTo(flyTarget) < 1.5) {
+                    flyTarget = null;
+                }
+            }
+
+            controls.update();
+
+            // 1. Synchronous Planet Rotation (Earth + Clouds + Rain + Wind locked together)
+            if (autoRotate && earthGroup && !flyTarget) {
+                earthGroup.rotation.y += 0.0011;
+            }
+
+            // 2. Solar Time-Lapse Animation (Sun orbits Earth, sweeping Day/Sunset/Night)
+            if (solarTimeLapse) {
+                currentSolarHourUTC = (currentSolarHourUTC + delta * 1.6) % 24.0;
+                document.getElementById('solar-hour').value = currentSolarHourUTC;
+                document.getElementById('solar-hour-val').textContent = formatHourUTC(currentSolarHourUTC);
+                updateSunDirectionFromUTC(currentSolarHourUTC);
+            }
+
+            // 3. Animated 3D Falling Rain Curtains
+            if (rainShaftsMat) {
+                rainShaftsMat.uniforms.uTime.value = elapsed;
+            }
+
+            // 4. Radar pulse shimmer
+            if (rainRadarMesh && rainRadarMesh.visible) {
+                const pulse = 0.90 + 0.10 * Math.sin(elapsed * 3.2);
+                const baseOp = parseFloat(document.getElementById('rain-opacity').value);
+                rainRadarMat.opacity = baseOp * pulse;
+            }
+
+            // 5. Extreme Weather Beacons Pulsing Rings
+            if (showBeacons && beaconRings.length) {
+                for (let i = 0; i < beaconRings.length; i++) {
+                    const b = beaconRings[i];
+                    const s = 1.0 + 0.45 * Math.sin(elapsed * 4.0 + b.phase);
+                    b.mesh.scale.set(s, s, 1.0);
+                    b.mesh.material.opacity = 0.85 - 0.35 * Math.sin(elapsed * 4.0 + b.phase);
+                }
+            }
+
+            // 6. Comet Wind Streamlines Advection
+            // 6. GPU Micro-Points & Ultra-Long Trails Animation
+            if (document.getElementById('toggle-wind').checked) {
+                const speedVal = parseFloat(document.getElementById('wind-speed').value);
+                updateWindParticles(speedVal);
+                updateWindParticles(delta * speedVal);
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // =====================================================================
+        // 11. UI CONTROLS & PRESETS
+        // =====================================================================
+        function setupUI() {
+            // Day / Night & Solar Controls
+            document.getElementById('toggle-daynight').addEventListener('change', (e) => {
+                const mix = e.target.checked ? 1.0 : 0.0;
+                if (earthShaderMat) earthShaderMat.uniforms.uDayNightMix.value = mix;
+                if (cloudShaderMat) cloudShaderMat.uniforms.uDayNightMix.value = mix;
+                if (cloudCirrusMat) cloudCirrusMat.uniforms.uDayNightMix.value = mix;
+                if (atmosphereMat) atmosphereMat.uniforms.uDayNightMix.value = mix;
+            });
+
+            document.getElementById('solar-hour').addEventListener('input', (e) => {
+                currentSolarHourUTC = parseFloat(e.target.value);
+                document.getElementById('solar-hour-val').textContent = formatHourUTC(currentSolarHourUTC);
+                updateSunDirectionFromUTC(currentSolarHourUTC);
+            });
+
+            document.getElementById('night-glow').addEventListener('input', (e) => {
+                const val = parseFloat(e.target.value);
+                document.getElementById('night-glow-val').textContent = `${val.toFixed(1)}x`;
+                if (earthShaderMat) earthShaderMat.uniforms.uNightIntensity.value = val;
+                if (cloudShaderMat) cloudShaderMat.uniforms.uNightIntensity.value = val;
+            });
+
+            document.getElementById('ocean-glint').addEventListener('input', (e) => {
+                const val = parseFloat(e.target.value);
+                document.getElementById('ocean-glint-val').textContent = `${val.toFixed(1)}x`;
+                if (earthShaderMat) earthShaderMat.uniforms.uOceanGlint.value = val;
+            });
+
+            // Wind Controls
+            document.getElementById('toggle-wind').addEventListener('change', (e) => {
+                if (windPointsSystem) {
+                    windPointsSystem.visible = e.target.checked;
+                    windLinesSystem.visible = e.target.checked;
+                }
+            });
+            document.getElementById('wind-size').addEventListener('input', (e) => {
+                const sz = parseFloat(e.target.value);
+                document.getElementById('wind-size-val').textContent = `${sz.toFixed(1)}px`;
+                if (windPointsSystem) windPointsSystem.material.size = sz;
+                if (windPointsSystem && windPointsSystem.material.uniforms) {
+                    windPointsSystem.material.uniforms.uPointSize.value = sz;
+                }
+            });
+            document.getElementById('wind-trail').addEventListener('input', (e) => {
+                currentTrailLength = parseFloat(e.target.value);
+                const pct = Math.round(currentTrailLength * 100);
+                document.getElementById('wind-trail-val').textContent = `${pct}%`;
+                if (windLinesSystem && windLinesSystem.material.uniforms) {
+                    windLinesSystem.material.uniforms.uTrailLength.value = currentTrailLength;
+                }
+            });
+            document.getElementById('wind-speed').addEventListener('input', (e) => {
+                document.getElementById('wind-speed-val').textContent = `${e.target.value}x`;
+            });
+            document.getElementById('wind-count').addEventListener('change', (e) => {
+                const count = parseInt(e.target.value);
+                document.getElementById('wind-count-val').textContent = `${(count / 1000).toFixed(1)}k`;
+                initWindParticles(count);
+            });
+
+            // Cloud Controls
+            document.getElementById('toggle-clouds').addEventListener('change', (e) => {
+                const state = e.target.checked;
+                if (cloudMesh) cloudMesh.visible = state;
+                if (cloudCirrusMesh) cloudCirrusMesh.visible = state;
+                if (earthShaderMat) earthShaderMat.uniforms.uCloudShadow.value = state ? 0.9 : 0.0;
+            });
+            document.getElementById('cloud-opacity').addEventListener('input', (e) => {
+                const val = parseFloat(e.target.value);
+                document.getElementById('cloud-opacity-val').textContent = `${Math.round(val * 100)}%`;
+                if (cloudShaderMat) cloudShaderMat.uniforms.uOpacity.value = val;
+                if (cloudCirrusMat) cloudCirrusMat.uniforms.uOpacity.value = val * 0.35;
+                if (earthShaderMat) earthShaderMat.uniforms.uCloudShadow.value = val;
+            });
+            document.getElementById('cloud-relief').addEventListener('input', (e) => {
+                const val = parseFloat(e.target.value);
+                document.getElementById('cloud-relief-val').textContent = `${val.toFixed(1)}x`;
+                if (cloudShaderMat) cloudShaderMat.uniforms.uReliefScale.value = val;
+            });
+
+            // Rain Controls
+            document.getElementById('toggle-rain').addEventListener('change', (e) => {
+                if (rainRadarMesh) rainRadarMesh.visible = e.target.checked;
+                if (rainShaftsMesh) rainShaftsMesh.visible = e.target.checked;
+            });
+            document.getElementById('rain-opacity').addEventListener('input', (e) => {
+                const val = parseFloat(e.target.value);
+                document.getElementById('rain-opacity-val').textContent = `${Math.round(val * 100)}%`;
+                if (rainRadarMat) rainRadarMat.opacity = val;
+            });
+            document.getElementById('shafts-density').addEventListener('input', (e) => {
+                const val = parseFloat(e.target.value);
+                document.getElementById('shafts-density-val').textContent = `${val.toFixed(1)}x`;
+                if (rainShaftsMat) rainShaftsMat.uniforms.uDensity.value = val;
+            });
+
+            // Terrain & Atmosphere Controls
+            document.getElementById('toggle-relief').addEventListener('change', (e) => {
+                const state = e.target.checked;
+                if (atmosphereMesh) atmosphereMesh.visible = state;
+                if (earthShaderMat) earthShaderMat.uniforms.uReliefScale.value = state ? parseFloat(document.getElementById('terrain-relief').value) : 0.0;
+            });
+            document.getElementById('terrain-relief').addEventListener('input', (e) => {
+                const val = parseFloat(e.target.value);
+                document.getElementById('terrain-relief-val').textContent = `${val.toFixed(1)}x`;
+                if (earthShaderMat && document.getElementById('toggle-relief').checked) {
+                    earthShaderMat.uniforms.uReliefScale.value = val;
+                }
+            });
+
+            // Top Action Buttons
+            const btnRotate = document.getElementById('btn-rotate');
+            btnRotate.addEventListener('click', () => {
+                autoRotate = !autoRotate;
+                btnRotate.classList.toggle('active', autoRotate);
+            });
+
+            const btnTimelapse = document.getElementById('btn-timelapse');
+            btnTimelapse.addEventListener('click', () => {
+                solarTimeLapse = !solarTimeLapse;
+                btnTimelapse.classList.toggle('active', solarTimeLapse);
+                if (solarTimeLapse && !document.getElementById('toggle-daynight').checked) {
+                    document.getElementById('toggle-daynight').checked = true;
+                    document.getElementById('toggle-daynight').dispatchEvent(new Event('change'));
+                }
+            });
+
+            const btnBeacons = document.getElementById('btn-beacons');
+            btnBeacons.addEventListener('click', () => {
+                showBeacons = !showBeacons;
+                btnBeacons.classList.toggle('active', showBeacons);
+                if (beaconsGroup) beaconsGroup.visible = showBeacons;
+            });
+
+            document.getElementById('btn-reset').addEventListener('click', () => {
+                flyTarget = null;
+                controls.reset();
+                camera.position.set(-35, 55, 275);
+            });
+
+            // Presets
+            document.querySelectorAll('.btn-preset').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    document.querySelectorAll('.btn-preset').forEach(b => b.classList.remove('active'));
+                    btn.classList.add('active');
+                    applyPreset(btn.dataset.preset);
+                });
+            });
+        }
+
+        function applyPreset(preset) {
+            const setCheck = (id, state) => {
+                const el = document.getElementById(id);
+                el.checked = state;
+                el.dispatchEvent(new Event('change'));
+            };
+
+            switch (preset) {
+                case 'all':
+                    setCheck('toggle-daynight', true);
+                    setCheck('toggle-wind', true);
+                    setCheck('toggle-clouds', true);
+                    setCheck('toggle-rain', true);
+                    setCheck('toggle-relief', true);
+                    break;
+                case 'night-cyber':
+                    setCheck('toggle-daynight', true);
+                    document.getElementById('night-glow').value = 2.1;
+                    document.getElementById('night-glow').dispatchEvent(new Event('input'));
+                    setCheck('toggle-wind', true);
+                    setCheck('toggle-clouds', true);
+                    document.getElementById('cloud-opacity').value = 0.65;
+                    document.getElementById('cloud-opacity').dispatchEvent(new Event('input'));
+                    setCheck('toggle-rain', true);
+                    break;
+                case 'full-day':
+                    setCheck('toggle-daynight', false);
+                    setCheck('toggle-wind', true);
+                    setCheck('toggle-clouds', true);
+                    setCheck('toggle-rain', true);
+                    setCheck('toggle-relief', true);
+                    break;
+                case 'earth-pure':
+                    setCheck('toggle-daynight', true);
+                    setCheck('toggle-wind', false);
+                    setCheck('toggle-clouds', false);
+                    setCheck('toggle-rain', false);
+                    setCheck('toggle-relief', true);
+                    break;
+            }
+        }
+
+        // =====================================================================
+        // 12. BOOTSTRAP APPLICATION
+        // =====================================================================
+        async function start() {
+            initScene();
+            setupUI();
+
+            // Initialize solar hour to current UTC time
+            const now = new Date();
+            currentSolarHourUTC = now.getUTCHours() + now.getUTCMinutes() / 60.0;
+            document.getElementById('solar-hour').value = currentSolarHourUTC;
+            document.getElementById('solar-hour-val').textContent = formatHourUTC(currentSolarHourUTC);
+
+            try {
+                const [metaResp, shaftsResp, windResp] = await Promise.all([
+                    fetch('static/weather_meta.json'),
+                    fetch('static/rain_shafts.json'),
+                    fetch('static/wind.json')
+                ]);
+                weatherMeta = await metaResp.json();
+                rainShaftsData = await shaftsResp.json();
+                windField = await windResp.json();
+
+                if (weatherMeta && weatherMeta.run_hour !== undefined) {
+                    document.getElementById('run-badge').textContent = `ECMWF ${String(weatherMeta.run_hour).padStart(2, '0')}Z (H+${weatherMeta.step || 3})`;
+                }
+
+                await loadGlobeLayers();
+                updateSunDirectionFromUTC(currentSolarHourUTC);
+                buildExtremeBeacons();
+                initWindParticles(5500);
+                initWindParticles(6500);
+
+                const loader = document.getElementById('loader');
+                loader.style.opacity = '0';
+                setTimeout(() => loader.style.display = 'none', 500);
+
+                animate();
+            } catch (err) {
+                console.error("Initialization error:", err);
+                const isFileProtocol = window.location.protocol === 'file:';
+                const msg = isFileProtocol ?
+                    "Pour afficher le globe 8K avec les shaders et données météo locales, lancez le serveur :<br><br><code style='background:rgba(0,0,0,0.6);padding:6px 12px;border-radius:6px;color:#00f0ff;font-size:14px;border:1px solid rgba(0,240,255,0.3);'>./run_globe.sh</code><br><br>puis ouvrez <b>http://localhost:8085</b>" :
+                    `Erreur de chargement : ${err.message}`;
+                document.getElementById('loader').innerHTML = `<p style="color:#ffb74d;line-height:1.6;text-align:center;">⚠️ ${msg}</p>`;
+            }
+        }
+
+        window.addEventListener('DOMContentLoaded', start);
+    </script>
+</body>
+</html>

@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""
+CLI Tool: frequencyconf (Gestionnaire de Puissance & Dérogation de Veille)
+- Débridage 253W automatique en présence de l'utilisateur.
+- Planning freq.conf (65W jour / 45W nuit) en cas d'absence (> 60s).
+- Commande 'boost' / 'max' : maintient 253W ET interdit formellement la mise en veille.
+"""
+
+import os
+import sys
+import glob
+import json
+import time
+from pathlib import Path
+from datetime import datetime, timedelta, time as dtime
+
+CONFIG_DIR = Path("/home/matth/Documents/TheMeteo/frequencyconf")
+CONFIG_PATH = CONFIG_DIR / "freq.conf"
+OVERRIDE_PATH = CONFIG_DIR / "override.json"
+STATUS_PATH = CONFIG_DIR / "status.json"
+
+SYSFS_CPU_FREQ_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_max_freq"
+SYSFS_CPU_INFO_MAX_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq"
+RAPL_PL1_PATH = Path("/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw")
+
+
+def get_hw_max_freq_ghz() -> float:
+    info_files = glob.glob(SYSFS_CPU_INFO_MAX_PATTERN)
+    if info_files:
+        try:
+            with open(info_files[0], "r") as f:
+                return int(f.read().strip()) / 1_000_000
+        except Exception:
+            pass
+    return 4.90
+
+
+def get_current_scaling_max_ghz() -> float:
+    freq_files = glob.glob(SYSFS_CPU_FREQ_PATTERN)
+    if freq_files:
+        try:
+            with open(freq_files[0], "r") as f:
+                return int(f.read().strip()) / 1_000_000
+        except Exception:
+            pass
+    return 0.0
+
+
+def get_current_rapl_limit_w() -> float:
+    if RAPL_PL1_PATH.exists():
+        try:
+            with open(RAPL_PL1_PATH, "r") as f:
+                return int(f.read().strip()) / 1_000_000
+        except Exception:
+            pass
+    return 253.0
+
+
+def parse_duration_to_seconds(dur_str: str) -> int:
+    """Parse '1h', '2h', '30m', '90m', '1h30', '45', '2.5h'."""
+    s = dur_str.strip().lower()
+
+    if "h" in s and "m" in s:
+        parts = s.split("h")
+        h = float(parts[0])
+        m_str = parts[1].replace("m", "").strip()
+        m = float(m_str) if m_str else 0.0
+        return int(h * 3600 + m * 60)
+    elif s.endswith("h"):
+        return int(float(s.replace("h", "").strip()) * 3600)
+    elif s.endswith("m") or s.endswith("min") or s.endswith("mins"):
+        clean = s.replace("mins", "").replace("min", "").replace("m", "").strip()
+        return int(float(clean) * 60)
+    elif s.endswith("s") or s.endswith("sec"):
+        return int(float(s.replace("sec", "").replace("s", "").strip()))
+    else:
+        val = float(s)
+        return int(val * 60)
+
+
+def format_remaining_time(sec: float) -> str:
+    if sec <= 0:
+        return "0s"
+    m = int(sec // 60)
+    s = int(sec % 60)
+    if m >= 60:
+        h = m // 60
+        rem_m = m % 60
+        return f"{h}h {rem_m:02d}m"
+    elif m > 0:
+        return f"{m}m {s:02d}s"
+    else:
+        return f"{s}s"
+
+
+def cmd_status():
+    print("=" * 72)
+    print("⚡ THEMETEO — ÉTAT DU SERVICE DE PUISSANCE CPU (Intel RAPL)")
+    print("=" * 72)
+
+    hw_max = get_hw_max_freq_ghz()
+    cur_freq = get_current_scaling_max_ghz()
+    power_w = get_current_rapl_limit_w()
+
+    sdata = {}
+    if STATUS_PATH.exists():
+        try:
+            with open(STATUS_PATH, "r", encoding="utf-8") as f:
+                sdata = json.load(f)
+        except Exception:
+            pass
+
+    target_lbl = sdata.get("current_target_label", f"{power_w:.0f}W")
+    user_active = sdata.get("user_is_active", True)
+    uidle = sdata.get("user_idle_sec", 0.0)
+
+    print(f"🖥️  Fréquence maximale matérielle : {hw_max:.2f} GHz")
+    print(f"⚡ Enveloppe de puissance (RAPL)  : {power_w:.0f} W (Stock: 253 W) -> {target_lbl}")
+    print(f"🎯 Horloge processeur           : Dynamique (autorisée jusqu'à {cur_freq:.2f} GHz)")
+    print("-" * 72)
+
+    if OVERRIDE_PATH.exists():
+        try:
+            with open(OVERRIDE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            expires_at = data.get("expires_at")
+            now_ts = time.time()
+            if expires_at and now_ts < expires_at:
+                rem_str = format_remaining_time(expires_at - now_ts)
+                exp_iso = data.get("expires_at_iso", "inconnu")
+                tval = data.get("target_power") or data.get("target_freq") or "253W"
+                print("🔥 DÉROGATION MANUELLE ACTIVE (TÂCHE DE FOND) :")
+                print(f"   • Puissance maintenue          : {tval} (Plein régime)")
+                print(f"   • Veille automatique du PC    : ⛔ STRICTEMENT INTERDITE jusqu'à {exp_iso}")
+                print(f"   • Fin de dérogation dans       : {rem_str}")
+            else:
+                print("🔥 Dérogation manuelle            : Expirée (reprise du mode normal)")
+        except Exception as e:
+            print(f"⚠️  Erreur lecture override : {e}")
+    else:
+        print("🌱 Dérogation manuelle            : Inactive (Mode automatique actif)")
+        if user_active:
+            print(f"👤 Statut utilisateur             : 🟢 PRÉSENT AU PC (Inactivité: {format_remaining_time(uidle)})")
+            print("   • Régime appliqué              : ⚡ 253W DÉBRIDÉ MAXIMUM (Pleine puissance)")
+        else:
+            print(f"👤 Statut utilisateur             : 💤 ABSENT (Inactivité: {format_remaining_time(uidle)} >= 60s)")
+            print(f"   • Régime appliqué              : 📋 PLANNING D'ABSENCE ({target_lbl})")
+
+    print("-" * 72)
+    print(f"📋 Planning d'absence configuré ({CONFIG_PATH}) :")
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    print(f"   • {line}")
+    else:
+        print("   (Fichier freq.conf introuvable)")
+    print("=" * 72 + "\n")
+
+
+def cmd_boost(args):
+    duration_str = args[0] if args else "1h"
+    dur_sec = parse_duration_to_seconds(duration_str)
+
+    now_dt = datetime.now()
+    expires_dt = now_dt + timedelta(seconds=dur_sec)
+
+    override_data = {
+        "target_power": "max",
+        "inhibit_sleep": True,
+        "expires_at": time.time() + dur_sec,
+        "expires_at_iso": expires_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "duration_str": duration_str,
+        "created_at": time.time(),
+        "created_at_iso": now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    }
+
+    with open(OVERRIDE_PATH, "w", encoding="utf-8") as f:
+        json.dump(override_data, f, indent=2)
+
+    hw_max = get_hw_max_freq_ghz()
+    print("=" * 72)
+    print(f"🚀 [BOOST CPU & TÂCHE DE FOND ACTIVÉ] Débridage maximal à 253 Watts ({hw_max:.2f} GHz) !")
+    print("🛡️  Mise en veille du PC : ⛔ FORMELLEMENT INTERDITE pendant toute la durée.")
+    print(f"⏱️  Durée : {duration_str} | Fin prévue à : {expires_dt.strftime('%H:%M:%S')}")
+    print(f"ℹ️  À la seconde de fin ({expires_dt.strftime('%H:%M:%S')}), la veille reprendra et le CPU se calera sur le planning.")
+    print("   Pour annuler immédiatement : frequencyconf restore")
+    print("=" * 72)
+
+
+def cmd_set(args):
+    if not args:
+        print("Erreur : Spécifiez une consigne (ex: frequencyconf boost 2h ou frequencyconf set 65W 2h)")
+        sys.exit(1)
+
+    target_val = args[0]
+    duration_str = args[1] if len(args) > 1 else "1h"
+    dur_sec = parse_duration_to_seconds(duration_str)
+
+    now_dt = datetime.now()
+    expires_dt = now_dt + timedelta(seconds=dur_sec)
+
+    override_data = {
+        "target_power": target_val,
+        "inhibit_sleep": True,
+        "expires_at": time.time() + dur_sec,
+        "expires_at_iso": expires_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "duration_str": duration_str,
+        "created_at": time.time(),
+        "created_at_iso": now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    }
+
+    with open(OVERRIDE_PATH, "w", encoding="utf-8") as f:
+        json.dump(override_data, f, indent=2)
+
+    print("=" * 72)
+    print(f"⚡ [DÉROGATION TÂCHE DE FOND ACTIVÉE] Puissance maintenue à '{target_val}' !")
+    print("🛡️  Mise en veille du PC : ⛔ FORMELLEMENT INTERDITE.")
+    print(f"⏱️  Durée : {duration_str} | Fin prévue à : {expires_dt.strftime('%H:%M:%S')}")
+    print(f"ℹ️  À {expires_dt.strftime('%H:%M:%S')}, la veille sera de nouveau autorisée et le planning reprendra.")
+    print("=" * 72)
+
+
+def cmd_restore():
+    if OVERRIDE_PATH.exists():
+        try:
+            OVERRIDE_PATH.unlink()
+            print("=" * 72)
+            print("🔄 [DÉROGATION ANNULÉE] Tâche de fond terminée.")
+            print("   • Le mode automatique (253W si actif / planning en absence) est rétabli.")
+            print("   • L'autorisation de veille pour themeteo-rtcwake est débloquée immédiatement.")
+            print("=" * 72)
+        except Exception as e:
+            print(f"⚠️  Erreur suppression override : {e}")
+    else:
+        print("ℹ️  Aucune dérogation n'était active. Le mode automatique est déjà en cours.")
+
+
+def print_help():
+    print("""Usage : frequencyconf <commande> [options]
+
+Commandes :
+  status                   Affiche la puissance actuelle, le planning et la dérogation en cours
+  boost [durée]            Maintient 253W ET interdit la veille (défaut : 1h, ex: 30m, 2h, 4h)
+  max [durée]              Synonyme de 'boost'
+  set <valeur> [durée]     Fixe une puissance spécifique et interdit la veille (ex: frequencyconf set 65W 2h)
+  restore / reset          Annule immédiatement la dérogation (réautorise la veille et reprend l'auto)
+  help                     Affiche cette aide
+
+Exemples :
+  frequencyconf status     # Vérifie l'état actuel (253W actif ou planning d'absence)
+  frequencyconf boost      # Maintient le PC à fond (253W) sans jamais dormir pendant 1 heure
+  frequencyconf boost 3h   # Idem pendant 3 heures (pour un gros encodage ou compilation)
+  frequencyconf restore    # Annule le boost : veille autorisée et retour au planning
+""")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("status", "info", "-s"):
+        cmd_status()
+    elif args[0] in ("boost", "max", "unthrottle", "b"):
+        cmd_boost(args[1:])
+    elif args[0] == "set":
+        cmd_set(args[1:])
+    elif args[0] in ("restore", "reset", "cancel", "normal"):
+        cmd_restore()
+    elif args[0] in ("help", "-h", "--help"):
+        print_help()
+    elif any(args[0].lower().endswith(unit) for unit in ("w", "ghz", "mhz", "khz")):
+        cmd_set(args)
+    else:
+        print(f"Commande inconnue : '{args[0]}'\n")
+        print_help()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,30 @@
+[Unit]
+Description=TheMeteo — Daemon Météo Silencieux & Orchestrateur Découplé
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/matth/Documents/TheMeteo/TheMeteoBackend
+ExecStart=/home/matth/Documents/TheMeteo/TheMeteoBackend/scripts/run_in_conda.sh --watch
+Restart=always
+RestartSec=60
+
+# Arrêt propre et ultra-rapide (Zéro blocage à l'extinction de l'ordinateur)
+TimeoutStopSec=5s
+KillMode=mixed
+SendSIGKILL=yes
+
+# Priorités Linux Ultra-Basses (Zéro impact sur l'ordinateur)
+Nice=19
+CPUSchedulingPolicy=idle
+CPUSchedulingPriority=0
+IOSchedulingClass=idle
+IOSchedulingPriority=7
+CPUWeight=20
+
+# Variables d'environnement
+Environment="PYTHONUNBUFFERED=1"
+
+[Install]
+WantedBy=default.target
