@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-CPU Power & Frequency Scheduling Daemon (Service Système Root Indépendant)
-- Utilisateur actif (présent au PC) : Débridage systématique à 253 Watts (Maximum).
-- Utilisateur absent (inactif > 60s) : Application du planning freq.conf (65W jour / 45W nuit).
-- Commande dérogation manuelle (boost / tâche de fond) : Débridage à 253 Watts ET interdiction de la veille.
+CPU Power & Frequency Scheduling Daemon (Service Système Root Indépendant — Intel & AMD)
+- Supporte Intel (RAPL PL1/PL2 + intel_pstate) et AMD (RyzenAdj SMU PPT + amd-pstate-epp / acpi-cpufreq + Core Performance Boost).
+- Adaptatif Desktop (GNOME Wayland/X11) & Serveur Dédié Headless (SSH/TTY ou autonome).
+- Utilisateur actif (présent au PC ou en SSH) : Débridage systématique au maximum.
+- Utilisateur absent (inactif > 60s ou serveur sans session) : Application du planning freq.conf (ex: 65W jour / 20W nuit).
+- Commande dérogation manuelle (boost / tâche de fond) : Débridage maximal ET interdiction de la veille.
 """
 
 import os
@@ -11,6 +13,7 @@ import sys
 import glob
 import time
 import json
+import shutil
 import signal
 import logging
 import subprocess
@@ -24,11 +27,28 @@ STATUS_PATH = Path("/home/matth/Documents/TheMeteo/frequencyconf/status.json")
 
 SYSFS_CPU_FREQ_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_max_freq"
 SYSFS_CPU_INFO_MAX_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq"
+SYSFS_CPU_INFO_MIN_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_min_freq"
+SYSFS_CPU_BASE_FREQ_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/base_frequency"
+SYSFS_EPP_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/energy_performance_preference"
+SYSFS_CPB_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpb"
+SYSFS_GLOBAL_BOOST_PATH = Path("/sys/devices/system/cpu/cpufreq/boost")
+SYSFS_INTEL_NO_TURBO_PATH = Path("/sys/devices/system/cpu/intel_pstate/no_turbo")
+SYSFS_PLATFORM_PROFILE_PATH = Path("/sys/firmware/acpi/platform_profile")
+SYSFS_PLATFORM_CHOICES_PATH = Path("/sys/firmware/acpi/platform_profile_choices")
 
 RAPL_DIR = Path("/sys/class/powercap/intel-rapl:0")
 PL1_PATH = RAPL_DIR / "constraint_0_power_limit_uw"
 PL2_PATH = RAPL_DIR / "constraint_1_power_limit_uw"
 STOCK_POWER_UW = 253_000_000  # 253 Watts
+
+# État interne mémorisé pour les processeurs AMD sans lecture directe de limite RAPL
+_LAST_APPLIED_STATE: Dict[str, Any] = {
+    "power_w": 253.0,
+    "freq_khz": 0,
+    "epp": "balance_performance",
+    "boost_enabled": True,
+    "backend_used": "init"
+}
 
 # Délai d'inactivité avant de considérer l'utilisateur absent (en secondes)
 USER_ACTIVE_THRESHOLD_SEC = 60
@@ -39,6 +59,85 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S"
 )
 logger = logging.getLogger("cpu_freq_daemon")
+
+
+def detect_cpu_hardware() -> Dict[str, Any]:
+    """
+    Détecte le constructeur CPU (Intel vs AMD), le modèle, le driver cpufreq,
+    et les interfaces matérielles de contrôle de puissance disponibles.
+    """
+    vendor = "Generic"
+    model_name = "Unknown CPU"
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("vendor_id") and ":" in line:
+                    v = line.split(":", 1)[1].strip()
+                    if "AMD" in v:
+                        vendor = "AMD"
+                    elif "Intel" in v:
+                        vendor = "Intel"
+                elif line.startswith("model name") and ":" in line:
+                    model_name = line.split(":", 1)[1].strip()
+                    break
+    except Exception:
+        pass
+
+    scaling_driver = "unknown"
+    drv_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver")
+    if drv_path.exists():
+        try:
+            scaling_driver = drv_path.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+
+    # Vérifie si RAPL PL1 est réellement disponible et inscriptible (Intel principalement)
+    rapl_writable = False
+    if PL1_PATH.exists():
+        try:
+            cur_val = PL1_PATH.read_text(encoding="utf-8").strip()
+            with open(PL1_PATH, "w") as f:
+                f.write(f"{cur_val}\n")
+            rapl_writable = True
+        except Exception:
+            rapl_writable = False
+
+    ryzenadj_bin = shutil.which("ryzenadj")
+
+    # Vérifie si un capteur hwmon AMD expose power1_cap inscriptible (certains GPU/APU/CPU AMD)
+    amd_hwmon_cap_path: Optional[Path] = None
+    if vendor == "AMD":
+        for p_str in glob.glob("/sys/class/hwmon/hwmon*/power1_cap"):
+            p = Path(p_str)
+            if os.access(p, os.W_OK):
+                amd_hwmon_cap_path = p
+                break
+
+    has_epp = len(glob.glob(SYSFS_EPP_PATTERN)) > 0
+    has_boost_ctrl = SYSFS_GLOBAL_BOOST_PATH.exists() or len(glob.glob(SYSFS_CPB_PATTERN)) > 0
+
+    if rapl_writable:
+        primary_backend = "Intel RAPL (PL1/PL2)" if vendor == "Intel" else "RAPL (PL1/PL2)"
+    elif vendor == "AMD" and ryzenadj_bin:
+        primary_backend = f"AMD RyzenAdj SMU + {scaling_driver}"
+    elif vendor == "AMD" and amd_hwmon_cap_path:
+        primary_backend = f"AMD Hwmon PowerCap + {scaling_driver}"
+    elif vendor == "AMD":
+        primary_backend = f"AMD P-State / CPUFreq ({scaling_driver}" + (" + EPP" if has_epp else "") + (" + Boost" if has_boost_ctrl else "") + ")"
+    else:
+        primary_backend = f"CPUFreq ({scaling_driver})"
+
+    return {
+        "vendor": vendor,
+        "model_name": model_name,
+        "scaling_driver": scaling_driver,
+        "rapl_writable": rapl_writable,
+        "ryzenadj_bin": ryzenadj_bin,
+        "amd_hwmon_cap_path": str(amd_hwmon_cap_path) if amd_hwmon_cap_path else None,
+        "has_epp": has_epp,
+        "has_boost_ctrl": has_boost_ctrl,
+        "primary_backend": primary_backend
+    }
 
 
 def parse_time_str(t_str: str) -> dtime:
@@ -99,15 +198,117 @@ def get_hardware_max_freq_khz() -> int:
     return 4_900_000
 
 
-def get_user_idle_seconds() -> float:
+def get_hardware_min_freq_khz() -> int:
+    """Lit la fréquence minimale physique du processeur."""
+    info_files = glob.glob(SYSFS_CPU_INFO_MIN_PATTERN)
+    if info_files:
+        try:
+            with open(info_files[0], "r") as f:
+                return int(f.read().strip())
+        except Exception:
+            pass
+    return 800_000
+
+
+def get_hardware_base_freq_khz(hw_max_khz: int) -> int:
+    """Lit la fréquence de base (hors Turbo) sur AMD/Intel ou l'estime à ~68% du max."""
+    base_files = glob.glob(SYSFS_CPU_BASE_FREQ_PATTERN)
+    if base_files:
+        try:
+            with open(base_files[0], "r") as f:
+                val = int(f.read().strip())
+                if 400_000 <= val <= hw_max_khz:
+                    return val
+        except Exception:
+            pass
+    return int(hw_max_khz * 0.68)
+
+
+def get_current_scaling_max_khz() -> int:
+    """Lit la fréquence maximale actuellement autorisée dans scaling_max_freq."""
+    freq_files = sorted(glob.glob(SYSFS_CPU_FREQ_PATTERN))
+    if freq_files:
+        try:
+            with open(freq_files[0], "r") as f:
+                return int(f.read().strip())
+        except Exception:
+            pass
+    return get_hardware_max_freq_khz()
+
+
+def set_cpu_boost(enable: bool) -> bool:
+    """Active ou désactive le Turbo Boost matériel (Core Performance Boost AMD / Turbo Intel)."""
+    applied = False
+    if SYSFS_GLOBAL_BOOST_PATH.exists():
+        try:
+            with open(SYSFS_GLOBAL_BOOST_PATH, "w") as f:
+                f.write("1\n" if enable else "0\n")
+            applied = True
+        except Exception:
+            pass
+
+    cpb_files = glob.glob(SYSFS_CPB_PATTERN)
+    for c_path in cpb_files:
+        try:
+            with open(c_path, "w") as f:
+                f.write("1\n" if enable else "0\n")
+            applied = True
+        except Exception:
+            pass
+
+    if SYSFS_INTEL_NO_TURBO_PATH.exists():
+        try:
+            with open(SYSFS_INTEL_NO_TURBO_PATH, "w") as f:
+                f.write("0\n" if enable else "1\n")
+            applied = True
+        except Exception:
+            pass
+
+    return applied
+
+
+def set_energy_performance_preference(pref: str) -> bool:
+    """Configure l'EPP (amd-pstate-epp / intel_pstate) sur tous les coeurs."""
+    epp_files = sorted(glob.glob(SYSFS_EPP_PATTERN))
+    if not epp_files:
+        return False
+
+    success = 0
+    for e_path in epp_files:
+        try:
+            with open(e_path, "w") as f:
+                f.write(f"{pref}\n")
+            success += 1
+        except Exception:
+            pass
+    return success > 0
+
+
+def set_acpi_platform_profile(profile: str) -> bool:
+    """Configure le profil ACPI matériel (low-power / balanced / performance) si disponible."""
+    if not SYSFS_PLATFORM_PROFILE_PATH.exists():
+        return False
+    try:
+        if SYSFS_PLATFORM_CHOICES_PATH.exists():
+            choices = SYSFS_PLATFORM_CHOICES_PATH.read_text(encoding="utf-8").strip().split()
+            if profile not in choices:
+                return False
+        with open(SYSFS_PLATFORM_PROFILE_PATH, "w") as f:
+            f.write(f"{profile}\n")
+        return True
+    except Exception:
+        return False
+
+
+def get_user_idle_seconds(daemon_start_ts: float = 0.0) -> float:
     """
-    Interroge le moniteur d'inactivité Mutter GNOME Wayland via le bus de session.
-    1. Tente l'interrogation directe via Mutter D-Bus (sous l'identité de l'UID propriétaire si root).
-    2. Fallback robuste sur le status.json de themeteo-rtcwake (exécuté dans la session utilisateur).
-    3. Fallback loginctl IdleHint.
-    En cas d'échec total, renvoie 0.0s (considéré actif par sécurité).
+    Mesure adaptative de l'inactivité utilisateur (Desktop GNOME Wayland/X11 & Serveur Dédié SSH/Headless) :
+    1. Tente l'interrogation directe via Mutter D-Bus (Desktop GNOME).
+    2. Fallback sur le status.json de themeteo-rtcwake (qui gère déjà Desktop + Serveur SSH/Headless).
+    3. Fallback autonome sur les sessions loginctl (Wayland/X11 ou SSH/TTY via mtime de /dev/pts/*).
+    4. Si serveur headless sans aucune session ouverte : renvoie le temps écoulé depuis le démarrage.
     """
-    # 1. Interrogation directe D-Bus (Mutter IdleMonitor)
+    # 1. Interrogation directe D-Bus (Mutter IdleMonitor sur Desktop GNOME)
     try:
         bus_paths = sorted(glob.glob("/run/user/[0-9]*/bus"), key=lambda p: 0 if "1000" in p else 1)
         for b_path in bus_paths:
@@ -137,7 +338,7 @@ def get_user_idle_seconds() -> float:
     except Exception:
         pass
 
-    # 2. Fallback robuste sur status.json de themeteo-rtcwake
+    # 2. Fallback sur status.json de themeteo-rtcwake
     try:
         rtcwake_status = Path("/home/matth/Documents/TheMeteo/themeteo-rtcwake/status.json")
         if rtcwake_status.exists():
@@ -156,48 +357,174 @@ def get_user_idle_seconds() -> float:
     except Exception:
         pass
 
-    # 3. Fallback loginctl
+    # 3. Fallback autonome loginctl (Desktop ou Serveur SSH/Headless)
     try:
         res = subprocess.run(
-            ["loginctl", "show-user", "1000", "-p", "IdleHint"],
+            ["loginctl", "list-sessions", "--no-legend"],
             capture_output=True, text=True, timeout=1.5
         )
-        if "IdleHint=yes" in res.stdout:
-            return 9999.0
+        if res.returncode == 0:
+            now_ts = time.time()
+            tty_idles = []
+            has_active_graphical = False
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if not parts:
+                    continue
+                s_res = subprocess.run(
+                    ["loginctl", "show-session", parts[0]],
+                    capture_output=True, text=True, timeout=1.5
+                )
+                if s_res.returncode != 0:
+                    continue
+                props = dict(
+                    l.split("=", 1) for l in s_res.stdout.splitlines() if "=" in l
+                )
+                if props.get("Class") != "user" or props.get("State") not in ("active", "online"):
+                    continue
+                stype = props.get("Type", "")
+                if stype in ("wayland", "x11"):
+                    has_active_graphical = True
+                    if props.get("IdleHint") == "yes":
+                        return 9999.0
+                elif props.get("Remote") == "yes" or stype == "tty":
+                    tty_name = props.get("TTY", "")
+                    if tty_name and Path(f"/dev/{tty_name}").exists():
+                        tty_idles.append(max(0.0, now_ts - Path(f"/dev/{tty_name}").stat().st_mtime))
+            if tty_idles:
+                return min(tty_idles)
+            if not has_active_graphical:
+                # Serveur dédié sans session graphique ni SSH ouverte -> inactif (mode absence)
+                return max(999.0, now_ts - daemon_start_ts) if daemon_start_ts else 9999.0
     except Exception:
         pass
 
     return 0.0
 
 
-def apply_power_limit(target_w: float, label: str) -> bool:
+def apply_power_limit(target_w: float, label: str, cpu_hw: Optional[Dict[str, Any]] = None) -> bool:
     """
-    Applique la limite de puissance en Watts (PL1 / PL2) via Intel RAPL
-    et s'assure que la fréquence d'horloge est débridée au maximum physique.
+    Applique la consigne de puissance de manière compatible Intel ET AMD :
+    - Sur Intel (ou RAPL inscriptible) : applique PL1/PL2 via RAPL et débride l'horloge max.
+    - Sur AMD :
+        1. Si ryzenadj est présent : configure STAPM/Fast/Slow PPT en mW dans le SMU AMD.
+        2. Si hwmon power1_cap est inscriptible : configure l'enveloppe en µW.
+        3. Pilote systématiquement amd-pstate-epp / acpi-cpufreq (EPP + Core Performance Boost + scaling_max_freq)
+           pour garantir l'économie d'énergie même sans ryzenadj.
     """
-    try:
-        power_uw = int(target_w * 1_000_000)
-        success_rapl = False
-        if PL1_PATH.exists():
-            with open(PL1_PATH, "w") as f:
-                f.write(f"{power_uw}\n")
-            success_rapl = True
-        if PL2_PATH.exists():
-            with open(PL2_PATH, "w") as f:
-                f.write(f"{power_uw}\n")
-            success_rapl = True
+    if cpu_hw is None:
+        cpu_hw = detect_cpu_hardware()
 
-        # Débrider la fréquence d'horloge
-        hw_max = get_hardware_max_freq_khz()
-        apply_max_frequency(hw_max, silent=True)
+    hw_max = get_hardware_max_freq_khz()
+    hw_min = get_hardware_min_freq_khz()
+    hw_base = get_hardware_base_freq_khz(hw_max)
 
-        if success_rapl:
-            logger.info(f"⚡ [PUISSANCE APPLIQUÉE] {target_w:.0f} W ({label}). Horloge libre jusqu'à {hw_max / 1_000_000:.2f} GHz.")
-            return True
-        return False
-    except Exception as e:
-        logger.error(f"Échec d'application de la puissance RAPL : {e}")
-        return False
+    # CAS A : RAPL PL1/PL2 inscriptible (Intel principalement)
+    if cpu_hw.get("rapl_writable"):
+        try:
+            power_uw = int(target_w * 1_000_000)
+            success_rapl = False
+            if PL1_PATH.exists():
+                with open(PL1_PATH, "w") as f:
+                    f.write(f"{power_uw}\n")
+                success_rapl = True
+            if PL2_PATH.exists():
+                with open(PL2_PATH, "w") as f:
+                    f.write(f"{power_uw}\n")
+                success_rapl = True
+
+            set_cpu_boost(True)
+            apply_max_frequency(hw_max, silent=True)
+
+            if success_rapl:
+                _LAST_APPLIED_STATE.update({
+                    "power_w": target_w,
+                    "freq_khz": hw_max,
+                    "epp": "balance_performance",
+                    "boost_enabled": True,
+                    "backend_used": "RAPL"
+                })
+                logger.info(f"⚡ [PUISSANCE INTEL RAPL] {target_w:.0f} W ({label}). Horloge libre jusqu'à {hw_max / 1_000_000:.2f} GHz.")
+                return True
+        except Exception as e:
+            logger.warning(f"Échec RAPL ({e}), bascule sur le contrôle P-State/CPUFreq...")
+
+    # CAS B : Processeurs AMD (Ryzen / EPYC / APU Soyo S4 Plus) ou fallback sans RAPL inscriptible
+    hw_cap_applied = False
+    ryzenadj_bin = cpu_hw.get("ryzenadj_bin")
+    if ryzenadj_bin:
+        try:
+            # Plafonne à 100W sur APU/Mini-PC si consigne "253W" débridée
+            eff_w = min(target_w, 100.0) if target_w >= 150.0 else target_w
+            mw = int(eff_w * 1000)
+            res = subprocess.run(
+                [ryzenadj_bin, f"--stapm-limit={mw}", f"--fast-limit={mw}", f"--slow-limit={mw}"],
+                capture_output=True, text=True, timeout=3.0
+            )
+            if res.returncode == 0:
+                hw_cap_applied = True
+        except Exception as ex:
+            logger.debug(f"ryzenadj non applicable : {ex}")
+
+    amd_hwmon_cap = cpu_hw.get("amd_hwmon_cap_path")
+    if amd_hwmon_cap and not hw_cap_applied:
+        try:
+            with open(amd_hwmon_cap, "w") as f:
+                f.write(f"{int(target_w * 1_000_000)}\n")
+            hw_cap_applied = True
+        except Exception:
+            pass
+
+    # Pilotage AMD P-State / CPUFreq + EPP + Core Performance Boost (Turbo)
+    if target_w >= 100.0:
+        # Régime Débridé / Pleine Puissance (Utilisateur actif ou Boost)
+        boost_on = True
+        epp = "balance_performance"
+        acpi_prof = "performance"
+        target_freq_khz = hw_max
+    elif target_w > 30.0:
+        # Régime Absence Jour / Modéré (ex: 65W ou 45W)
+        boost_on = True
+        epp = "balance_power"
+        acpi_prof = "balanced"
+        if hw_cap_applied:
+            target_freq_khz = hw_max
+        else:
+            # Mise à l'échelle proportionnelle entre la fréquence de base (à 25W) et le Turbo max (à 85W)
+            ratio = min(1.0, max(0.0, (target_w - 25.0) / 60.0))
+            target_freq_khz = int(hw_base + ratio * (hw_max - hw_base))
+    else:
+        # Régime Absence Nuit / Éco Silencieux (ex: 20W) -> Coupure du Turbo Boost AMD (CPB=0) !
+        boost_on = False
+        epp = "power"
+        acpi_prof = "low-power"
+        if hw_cap_applied:
+            target_freq_khz = hw_base
+        else:
+            # Mise à l'échelle douce entre min_freq et base_freq (hors Turbo)
+            ratio = min(1.0, max(0.35, (target_w - 10.0) / 20.0))
+            target_freq_khz = max(hw_min, int(hw_min + ratio * (hw_base - hw_min)))
+
+    set_cpu_boost(boost_on)
+    set_energy_performance_preference(epp)
+    set_acpi_platform_profile(acpi_prof)
+    freq_ok = apply_max_frequency(target_freq_khz, silent=True)
+
+    _LAST_APPLIED_STATE.update({
+        "power_w": target_w,
+        "freq_khz": target_freq_khz,
+        "epp": epp,
+        "boost_enabled": boost_on,
+        "backend_used": cpu_hw.get("primary_backend", "AMD P-State/CPUFreq")
+    })
+
+    boost_str = "ON" if boost_on else "OFF (Éco Nuit)"
+    logger.info(
+        f"⚡ [PUISSANCE {cpu_hw.get('vendor', 'CPU')}] Consigne {target_w:.0f} W ({label}) -> "
+        f"Max {target_freq_khz / 1_000_000:.2f} GHz | Turbo: {boost_str} | EPP: {epp}"
+        + (" | SMU RyzenAdj actif" if hw_cap_applied else "")
+    )
+    return freq_ok or hw_cap_applied
 
 
 def apply_max_frequency(target_khz: int, silent: bool = False) -> bool:
@@ -214,18 +541,25 @@ def apply_max_frequency(target_khz: int, silent: bool = False) -> bool:
             success_count += 1
         except Exception:
             pass
+    if success_count > 0 and not silent:
+        _LAST_APPLIED_STATE["freq_khz"] = target_khz
+        logger.info(f"🎯 [FRÉQUENCE APPLIQUÉE] Plafond fixé à {target_khz / 1_000_000:.2f} GHz sur {success_count} coeurs.")
     return success_count > 0
 
 
-def get_current_power_limit_w() -> float:
-    """Lit la limite de puissance PL1 actuelle en Watts."""
-    if PL1_PATH.exists():
+def get_current_power_limit_w(cpu_hw: Optional[Dict[str, Any]] = None) -> float:
+    """
+    Lit la limite de puissance actuelle en Watts :
+    - Sur Intel RAPL : lit constraint_0_power_limit_uw.
+    - Sur AMD (sans fichier constraint_0_power_limit_uw) : retourne la consigne active mémorisée.
+    """
+    if (cpu_hw is None or cpu_hw.get("rapl_writable")) and PL1_PATH.exists():
         try:
             with open(PL1_PATH, "r") as f:
                 return int(f.read().strip()) / 1_000_000
         except Exception:
             pass
-    return 253.0
+    return float(_LAST_APPLIED_STATE.get("power_w", 253.0))
 
 
 def load_config(config_file: Path, hardware_max_khz: int) -> List[Tuple[dtime, dtime, str, float, str]]:
@@ -316,16 +650,28 @@ def write_status_file(
     hw_max_khz: int,
     user_idle_sec: float,
     user_active: bool,
-    override_info: Optional[Dict[str, Any]]
+    override_info: Optional[Dict[str, Any]],
+    cpu_hw: Optional[Dict[str, Any]] = None
 ):
     """Écrit le statut actuel dans status.json."""
     try:
+        if cpu_hw is None:
+            cpu_hw = detect_cpu_hardware()
         now_dt = datetime.now()
-        power_w = get_current_power_limit_w()
+        power_w = get_current_power_limit_w(cpu_hw)
+        cur_scaling_khz = get_current_scaling_max_khz()
         status_data = {
+            "cpu_vendor": cpu_hw.get("vendor", "Generic"),
+            "cpu_model": cpu_hw.get("model_name", "Unknown CPU"),
+            "scaling_driver": cpu_hw.get("scaling_driver", "unknown"),
+            "power_backend": cpu_hw.get("primary_backend", "CPUFreq"),
+            "rapl_writable": cpu_hw.get("rapl_writable", False),
             "current_mode": current_mode,
             "current_target_label": current_label,
             "current_power_w": power_w,
+            "current_scaling_max_ghz": round(cur_scaling_khz / 1_000_000, 2),
+            "current_epp": _LAST_APPLIED_STATE.get("epp", "balance_performance"),
+            "boost_enabled": _LAST_APPLIED_STATE.get("boost_enabled", True),
             "hw_max_ghz": round(hw_max_khz / 1_000_000, 2),
             "user_idle_sec": round(user_idle_sec, 1),
             "user_is_active": user_active,
@@ -349,22 +695,26 @@ def write_status_file(
 
 def run_daemon():
     if os.geteuid() != 0:
-        logger.error("Ce script nécessite les privilèges ROOT pour modifier /sys/class/powercap/...")
+        logger.error("Ce script nécessite les privilèges ROOT pour piloter la puissance/fréquence CPU...")
         print("Erreur : Lancez ce daemon en root.", file=sys.stderr)
         sys.exit(1)
 
+    cpu_hw = detect_cpu_hardware()
+    daemon_start_ts = time.time()
     running = True
 
     def _sig_handler(sig, frame):
-        logger.info("Signal d'arrêt reçu, restauration de la puissance stock (253W)...")
-        apply_power_limit(253.0, "restauration stock")
+        logger.info("Signal d'arrêt reçu, restauration de la puissance stock débridée...")
+        apply_power_limit(253.0, "restauration stock", cpu_hw=cpu_hw)
         sys.exit(0)
 
     signal.signal(signal.SIGINT, _sig_handler)
     signal.signal(signal.SIGTERM, _sig_handler)
 
     logger.info("==============================================================================")
-    logger.info("🚀 DÉMARRAGE DU DAEMON CPU : 253W SI ACTIF / PLANNING EN ABSENCE (65W / 45W)")
+    logger.info("🚀 DÉMARRAGE DU DAEMON CPU (Compatible Intel & AMD — Desktop & Serveur)")
+    logger.info(f"🧠 Processeur détecté : {cpu_hw['model_name']} ({cpu_hw['vendor']})")
+    logger.info(f"⚙️  Pilote / Backend   : {cpu_hw['primary_backend']}")
     logger.info(f"📁 Planning d'absence : {CONFIG_PATH}")
     logger.info(f"🔥 Dérogations       : {OVERRIDE_PATH}")
     logger.info("==============================================================================")
@@ -377,21 +727,21 @@ def run_daemon():
         hw_max_khz = get_hardware_max_freq_khz()
         override_info = check_override(hw_max_khz)
 
-        # 1. Mesure de l'inactivité utilisateur (GNOME Mutter Wayland)
-        user_idle_sec = get_user_idle_seconds()
+        # 1. Mesure adaptative de l'inactivité utilisateur (Desktop GNOME / Serveur SSH ou Headless)
+        user_idle_sec = get_user_idle_seconds(daemon_start_ts=daemon_start_ts)
         user_active = user_idle_sec < USER_ACTIVE_THRESHOLD_SEC
 
         # 2. Arbitrage de la consigne
         if override_info is not None:
-            # CAS 1 : Dérogation manuelle explicite (boost / tâche de fond) -> 253W et veille bloquée
+            # CAS 1 : Dérogation manuelle explicite (boost / tâche de fond) -> Pleine puissance et veille bloquée
             target_mode = override_info["mode"]
             target_val = override_info["val"]
             target_label = override_info["label"]
         elif user_active:
-            # CAS 2 : Utilisateur présent au PC -> DÉBRIDAGE SYSTÉMATIQUE À 253W (Max stock)
+            # CAS 2 : Utilisateur présent au PC (ou session SSH active) -> DÉBRIDAGE SYSTÉMATIQUE
             target_mode = "power"
             target_val = 253.0
-            target_label = f"UTILISATEUR ACTIF (253W Débridé - inactivité: {int(user_idle_sec)}s)"
+            target_label = f"UTILISATEUR ACTIF (Débridé Max - inactivité: {int(user_idle_sec)}s)"
         else:
             # CAS 3 : Utilisateur absent (> 60s sans activité) -> Application du planning freq.conf
             rules = load_config(CONFIG_PATH, hw_max_khz)
@@ -408,23 +758,28 @@ def run_daemon():
 
         target_key = f"{target_mode}_{target_val}"
 
-        # 3. Application en cas de changement de consigne OU de dérive matérielle (post-veille / thermald)
-        current_actual_w = get_current_power_limit_w()
+        # 3. Application en cas de changement de consigne OU de dérive matérielle (post-veille S3/S0ix)
+        current_actual_w = get_current_power_limit_w(cpu_hw)
         need_reapply = False
         if target_key != last_applied_key:
             need_reapply = True
-        elif target_mode == "power" and abs(current_actual_w - target_val) > 2.0:
-            need_reapply = True
+        elif target_mode == "power":
+            if cpu_hw.get("rapl_writable") and abs(current_actual_w - target_val) > 2.0:
+                need_reapply = True
+            elif not cpu_hw.get("rapl_writable"):
+                expected_khz = _LAST_APPLIED_STATE.get("freq_khz", 0)
+                if expected_khz > 0 and abs(get_current_scaling_max_khz() - expected_khz) > 50_000:
+                    need_reapply = True
 
         if need_reapply:
             if target_key != last_applied_key:
                 logger.info(f"🕒 Consigne : {target_label}")
             else:
-                logger.info(f"⚡ [RÉALIGNEMENT MATÉRIEL] Restauration de la puissance cible {target_val:.0f}W (dérive détectée : {current_actual_w:.0f}W mesurés)")
+                logger.info(f"⚡ [RÉALIGNEMENT MATÉRIEL] Restauration de la consigne cible ({target_label})")
 
             applied = False
             if target_mode == "power":
-                applied = apply_power_limit(target_val, target_label)
+                applied = apply_power_limit(target_val, target_label, cpu_hw=cpu_hw)
             else:
                 applied = apply_max_frequency(int(target_val))
 
@@ -435,7 +790,7 @@ def run_daemon():
         if now_epoch - last_status_write >= 3.0 or target_key != last_applied_key:
             write_status_file(
                 target_mode, target_val, target_label, hw_max_khz,
-                user_idle_sec, user_active, override_info
+                user_idle_sec, user_active, override_info, cpu_hw=cpu_hw
             )
             last_status_write = now_epoch
 

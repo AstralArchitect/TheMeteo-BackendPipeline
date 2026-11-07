@@ -94,14 +94,6 @@ def format_remaining_time(sec: float) -> str:
 
 
 def cmd_status():
-    print("=" * 72)
-    print("⚡ THEMETEO — ÉTAT DU SERVICE DE PUISSANCE CPU (Intel RAPL)")
-    print("=" * 72)
-
-    hw_max = get_hw_max_freq_ghz()
-    cur_freq = get_current_scaling_max_ghz()
-    power_w = get_current_rapl_limit_w()
-
     sdata = {}
     if STATUS_PATH.exists():
         try:
@@ -110,13 +102,53 @@ def cmd_status():
         except Exception:
             pass
 
+    cpu_vendor = sdata.get("cpu_vendor")
+    cpu_model = sdata.get("cpu_model")
+    if not cpu_vendor or not cpu_model:
+        cpu_vendor, cpu_model = "Intel/AMD", "Processeur x86_64"
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("vendor_id") and ":" in line:
+                        v = line.split(":", 1)[1].strip()
+                        cpu_vendor = "AMD" if "AMD" in v else ("Intel" if "Intel" in v else v)
+                    elif line.startswith("model name") and ":" in line:
+                        cpu_model = line.split(":", 1)[1].strip()
+                        break
+        except Exception:
+            pass
+    power_backend = sdata.get("power_backend")
+    if not power_backend:
+        drv = "cpufreq"
+        p_drv = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver")
+        if p_drv.exists():
+            drv = p_drv.read_text(encoding="utf-8").strip()
+        power_backend = f"{cpu_vendor} RAPL ({drv})" if RAPL_PL1_PATH.exists() and cpu_vendor == "Intel" else f"{cpu_vendor} P-State/CPUFreq ({drv})"
+    rapl_writable = sdata.get("rapl_writable", (RAPL_PL1_PATH.exists() and cpu_vendor == "Intel"))
+    epp = sdata.get("current_epp", "balance_performance")
+    boost_enabled = sdata.get("boost_enabled", True)
+
+    hw_max = get_hw_max_freq_ghz()
+    cur_freq = get_current_scaling_max_ghz()
+    power_w = sdata.get("current_power_w", get_current_rapl_limit_w())
+
     target_lbl = sdata.get("current_target_label", f"{power_w:.0f}W")
     user_active = sdata.get("user_is_active", True)
     uidle = sdata.get("user_idle_sec", 0.0)
 
+    print("=" * 72)
+    print(f"⚡ THEMETEO — ÉTAT DU SERVICE DE PUISSANCE CPU ({cpu_vendor})")
+    print("=" * 72)
+    print(f"🧠 Processeur détecté            : {cpu_model}")
+    print(f"⚙️  Pilote / Backend matériel     : {power_backend}")
     print(f"🖥️  Fréquence maximale matérielle : {hw_max:.2f} GHz")
-    print(f"⚡ Enveloppe de puissance (RAPL)  : {power_w:.0f} W (Stock: 253 W) -> {target_lbl}")
-    print(f"🎯 Horloge processeur           : Dynamique (autorisée jusqu'à {cur_freq:.2f} GHz)")
+    if rapl_writable:
+        print(f"⚡ Enveloppe de puissance (RAPL)  : {power_w:.0f} W (Max: 253 W) -> {target_lbl}")
+    else:
+        boost_badge = "ON (Turbo actif)" if boost_enabled else "OFF (Éco Nuit hors-Turbo)"
+        print(f"⚡ Consigne de puissance ({cpu_vendor})    : {power_w:.0f} W -> {target_lbl}")
+        print(f"🔋 Profil P-State / Turbo        : EPP={epp} | Core Boost={boost_badge}")
+    print(f"🎯 Horloge processeur autorisée  : Jusqu'à {cur_freq:.2f} GHz")
     print("-" * 72)
 
     if OVERRIDE_PATH.exists():
