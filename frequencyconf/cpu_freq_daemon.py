@@ -50,6 +50,10 @@ _LAST_APPLIED_STATE: Dict[str, Any] = {
     "backend_used": "init"
 }
 
+# Cache de la fréquence maximale Turbo réelle (pour éviter que cpuinfo_max_freq ne renvoie
+# la fréquence de base 3.80 GHz lorsque cpufreq/boost=0 en mode nuit sur amd-pstate-epp)
+_TRUE_HW_MAX_FREQ_KHZ: int = 0
+
 # Délai d'inactivité avant de considérer l'utilisateur absent (en secondes)
 # 900 secondes = 15 minutes (identique au seuil bureautique themeteo-rtcwake)
 USER_ACTIVE_THRESHOLD_SEC = 900
@@ -66,9 +70,9 @@ def detect_max_hardware_power_w(cpu_hw: Dict[str, Any]) -> Tuple[float, str]:
     """
     Détecte la puissance maximale physique / TDP du processeur lorsque disponible :
     1. Mesure via RAPL sysfs (constraint_*_max_power_uw et constraint_*_power_limit_uw).
-    2. Mesure via AMD ryzenadj (si installé).
-    3. Mesure via capteurs hwmon power1_cap_max / power1_max.
-    4. Heuristique basée sur la spécification TDP officielle du modèle CPU (AMD Ryzen U/H/X, Intel N/U/P/H/K).
+    2. Mesure via AMD ryzenadj (si installé et supporté par le SMU).
+    3. Mesure via capteurs hwmon power1_cap_max / power1_max / power1_cap_default.
+    4. Heuristique basée sur la spécification TDP officielle du modèle CPU (AMD Ryzen 200/U/H/X, Intel N/U/P/H/K).
     5. Fallback par défaut sécurisé (65W ou 45W).
     """
     vendor = cpu_hw.get("vendor", "Generic")
@@ -103,14 +107,14 @@ def detect_max_hardware_power_w(cpu_hw: Dict[str, Any]) -> Tuple[float, str]:
         if best_w >= 10.0:
             return round(best_w, 1), f"Matériel {best_src} ({best_w:.0f}W)"
 
-    # 2. AMD RyzenAdj (si disponible)
+    # 2. AMD RyzenAdj (si disponible et supporté)
     ryzenadj_bin = cpu_hw.get("ryzenadj_bin") or shutil.which("ryzenadj")
     if ryzenadj_bin:
         try:
             res = subprocess.run([ryzenadj_bin, "-i"], capture_output=True, text=True, timeout=2.0)
             if res.returncode == 0:
                 for line in res.stdout.splitlines():
-                    if any(k in line for k in ("fast-limit", "stapm-limit", "slow-limit")):
+                    if any(k in line.lower() for k in ("fast-limit", "stapm-limit", "slow-limit", "ppt limit")):
                         m = re.search(r"\|\s*([0-9]+\.?[0-9]*)\s*\|", line)
                         if m:
                             val = float(m.group(1))
@@ -121,8 +125,13 @@ def detect_max_hardware_power_w(cpu_hw: Dict[str, Any]) -> Tuple[float, str]:
         except Exception:
             pass
 
-    # 3. Hwmon power caps
-    for p in glob.glob("/sys/class/hwmon/hwmon*/power1_cap_max") + glob.glob("/sys/class/hwmon/hwmon*/power1_max"):
+    # 3. Hwmon power caps (incluant power1_cap_default sur APU AMD)
+    hwmon_candidates = (
+        glob.glob("/sys/class/hwmon/hwmon*/power1_cap_max")
+        + glob.glob("/sys/class/hwmon/hwmon*/power1_max")
+        + glob.glob("/sys/class/hwmon/hwmon*/power1_cap_default")
+    )
+    for p in hwmon_candidates:
         try:
             v = int(Path(p).read_text().strip())
             if v > 0:
@@ -135,17 +144,19 @@ def detect_max_hardware_power_w(cpu_hw: Dict[str, Any]) -> Tuple[float, str]:
     # 4. Heuristiques basées sur le modèle CPU et son enveloppe TDP constructeur
     m_lower = model.lower()
     if vendor == "AMD" or "ryzen" in m_lower:
+        if re.search(r"ryzen\s+[3579]\s+2[0-9]{2}\b", m_lower):
+            return 45.0, "Spécification AMD Ryzen 200-Series Hawk Point (TDP 45W)"
         if re.search(r"\b\d{4,5}u\b", m_lower):
             return 25.0, "Spécification AMD Ryzen U-Series (TDP 15-25W)"
         if re.search(r"\b\d{4,5}(h|hs|hx)\b", m_lower):
-            return 54.0, "Spécification AMD Ryzen H-Series (TDP 45-54W)"
+            return 54.0, "Spécification AMD Ryzen H/HS-Series (TDP 45-54W)"
         if re.search(r"\b\d{4,5}g\b", m_lower):
             return 65.0, "Spécification AMD Ryzen Desktop APU (TDP 65W)"
         if re.search(r"\b\d{4,5}x3d\b", m_lower):
             return 120.0, "Spécification AMD Ryzen X3D (TDP 120W)"
         if re.search(r"\b\d{4,5}x\b", m_lower):
             return 105.0, "Spécification AMD Ryzen X-Series (TDP 105W)"
-        return 45.0, "Spécification AMD Ryzen par défaut (45W)"
+        return 45.0, "Spécification AMD Ryzen APU/Mobile (TDP 45W)"
     elif vendor == "Intel" or "intel" in m_lower:
         if re.search(r"\b(n100|n95|n97|n200|n300|n305)\b", m_lower):
             return 15.0, "Spécification Intel N-Series Alder Lake-N (TDP 6-15W)"
@@ -208,6 +219,13 @@ def detect_cpu_hardware() -> Dict[str, Any]:
             rapl_writable = False
 
     ryzenadj_bin = shutil.which("ryzenadj")
+    ryzenadj_works = False
+    if vendor == "AMD" and ryzenadj_bin and os.geteuid() == 0:
+        try:
+            res = subprocess.run([ryzenadj_bin, "-i"], capture_output=True, text=True, timeout=2.0)
+            ryzenadj_works = (res.returncode == 0)
+        except Exception:
+            ryzenadj_works = False
 
     # Vérifie si un capteur hwmon AMD expose power1_cap inscriptible (certains GPU/APU/CPU AMD)
     amd_hwmon_cap_path: Optional[Path] = None
@@ -223,12 +241,12 @@ def detect_cpu_hardware() -> Dict[str, Any]:
 
     if rapl_writable:
         primary_backend = "Intel RAPL (PL1/PL2)" if vendor == "Intel" else "RAPL (PL1/PL2)"
-    elif vendor == "AMD" and ryzenadj_bin:
+    elif vendor == "AMD" and ryzenadj_works:
         primary_backend = f"AMD RyzenAdj SMU + {scaling_driver}"
     elif vendor == "AMD" and amd_hwmon_cap_path:
         primary_backend = f"AMD Hwmon PowerCap + {scaling_driver}"
     elif vendor == "AMD":
-        primary_backend = f"AMD P-State / CPUFreq ({scaling_driver}" + (" + EPP" if has_epp else "") + (" + Boost" if has_boost_ctrl else "") + ")"
+        primary_backend = f"AMD P-State ({scaling_driver}" + (" + EPP" if has_epp else "") + (" + Core Boost" if has_boost_ctrl else "") + ")"
     else:
         primary_backend = f"CPUFreq ({scaling_driver})"
 
@@ -238,6 +256,7 @@ def detect_cpu_hardware() -> Dict[str, Any]:
         "scaling_driver": scaling_driver,
         "rapl_writable": rapl_writable,
         "ryzenadj_bin": ryzenadj_bin,
+        "ryzenadj_works": ryzenadj_works,
         "amd_hwmon_cap_path": str(amd_hwmon_cap_path) if amd_hwmon_cap_path else None,
         "has_epp": has_epp,
         "has_boost_ctrl": has_boost_ctrl,
@@ -297,15 +316,24 @@ def parse_target_val(val_str: str, hardware_max_khz: int, max_stock_w: float = 2
 
 
 def get_hardware_max_freq_khz() -> int:
-    """Lit la fréquence maximale physique du processeur."""
+    """
+    Lit la fréquence maximale physique (Turbo inclus) du processeur.
+    Mémorise la valeur haute dans _TRUE_HW_MAX_FREQ_KHZ afin que la désactivation
+    temporaire du Turbo (cpufreq/boost=0 en mode nuit sur amd-pstate-epp) ne fasse
+    pas croire que le plafond matériel du CPU est tombé à la fréquence de base (ex: 3.80 GHz).
+    """
+    global _TRUE_HW_MAX_FREQ_KHZ
     info_files = glob.glob(SYSFS_CPU_INFO_MAX_PATTERN)
     if info_files:
         try:
             with open(info_files[0], "r") as f:
-                return int(f.read().strip())
+                val = int(f.read().strip())
+                if val > _TRUE_HW_MAX_FREQ_KHZ:
+                    _TRUE_HW_MAX_FREQ_KHZ = val
+                return _TRUE_HW_MAX_FREQ_KHZ
         except Exception:
             pass
-    return 4_900_000
+    return _TRUE_HW_MAX_FREQ_KHZ if _TRUE_HW_MAX_FREQ_KHZ > 0 else 4_900_000
 
 
 def get_hardware_min_freq_khz() -> int:
@@ -321,7 +349,7 @@ def get_hardware_min_freq_khz() -> int:
 
 
 def get_hardware_base_freq_khz(hw_max_khz: int) -> int:
-    """Lit la fréquence de base (hors Turbo) sur AMD/Intel ou l'estime à ~68% du max."""
+    """Lit la fréquence de base (hors Turbo) sur AMD/Intel ou l'estime à ~75% du max."""
     base_files = glob.glob(SYSFS_CPU_BASE_FREQ_PATTERN)
     if base_files:
         try:
@@ -331,7 +359,18 @@ def get_hardware_base_freq_khz(hw_max_khz: int) -> int:
                     return val
         except Exception:
             pass
-    return int(hw_max_khz * 0.68)
+    # Si cpufreq/boost est actuellement à 0 sur amd-pstate-epp, cpuinfo_max_freq vaut justement la base_freq !
+    if SYSFS_GLOBAL_BOOST_PATH.exists():
+        try:
+            if SYSFS_GLOBAL_BOOST_PATH.read_text().strip() == "0":
+                info_files = glob.glob(SYSFS_CPU_INFO_MAX_PATTERN)
+                if info_files:
+                    val = int(Path(info_files[0]).read_text().strip())
+                    if 400_000 <= val < hw_max_khz:
+                        return val
+        except Exception:
+            pass
+    return int(hw_max_khz * 0.75)
 
 
 def get_current_scaling_max_khz() -> int:
@@ -348,6 +387,7 @@ def get_current_scaling_max_khz() -> int:
 
 def set_cpu_boost(enable: bool) -> bool:
     """Active ou désactive le Turbo Boost matériel (Core Performance Boost AMD / Turbo Intel)."""
+    global _TRUE_HW_MAX_FREQ_KHZ
     applied = False
     if SYSFS_GLOBAL_BOOST_PATH.exists():
         try:
@@ -373,6 +413,17 @@ def set_cpu_boost(enable: bool) -> bool:
             applied = True
         except Exception:
             pass
+
+    # Dès que le Boost est activé, on met à jour le cache de la fréquence maximale Turbo réelle
+    if enable:
+        info_files = glob.glob(SYSFS_CPU_INFO_MAX_PATTERN)
+        if info_files:
+            try:
+                val = int(Path(info_files[0]).read_text().strip())
+                if val > _TRUE_HW_MAX_FREQ_KHZ:
+                    _TRUE_HW_MAX_FREQ_KHZ = val
+            except Exception:
+                pass
 
     return applied
 
@@ -414,10 +465,12 @@ def get_user_idle_seconds(daemon_start_ts: float = 0.0) -> float:
     """
     Mesure adaptative de l'inactivité utilisateur (Desktop GNOME Wayland/X11 & Serveur Dédié SSH/Headless) :
     1. Tente l'interrogation directe via Mutter D-Bus (Desktop GNOME).
-    2. Fallback sur le status.json de themeteo-rtcwake (qui gère déjà Desktop + Serveur SSH/Headless).
-    3. Fallback autonome sur les sessions loginctl (Wayland/X11 ou SSH/TTY via mtime de /dev/pts/*).
+    2. Inspecte directement les terminaux interactifs /dev/pts/[0-9]* (st_atime clavier sur UID >= 1000) et loginctl.
+    3. Consulte également le status.json de themeteo-rtcwake.
     4. Si serveur headless sans aucune session ouverte : renvoie le temps écoulé depuis le démarrage.
     """
+    mutter_idle: Optional[float] = None
+
     # 1. Interrogation directe D-Bus (Mutter IdleMonitor sur Desktop GNOME)
     try:
         bus_paths = sorted(glob.glob("/run/user/[0-9]*/bus"), key=lambda p: 0 if "1000" in p else 1)
@@ -444,39 +497,23 @@ def get_user_idle_seconds(daemon_start_ts: float = 0.0) -> float:
 
             if res.returncode == 0 and "uint64" in res.stdout:
                 ms_val = int(res.stdout.split("uint64")[1].replace(")", "").replace(",", "").strip())
-                return ms_val / 1000.0
+                mutter_idle = ms_val / 1000.0
+                break
     except Exception:
         pass
 
-    # 2. Fallback sur status.json de themeteo-rtcwake
-    try:
-        rtcwake_status = Path("/home/matth/Documents/TheMeteo/themeteo-rtcwake/status.json")
-        if rtcwake_status.exists():
-            with open(rtcwake_status, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            ts = data.get("last_updated_ts")
-            if ts is None and "last_updated_iso" in data:
-                try:
-                    ts = datetime.strptime(data["last_updated_iso"], "%Y-%m-%d %H:%M:%S").timestamp()
-                except Exception:
-                    ts = 0.0
-            if ts and abs(time.time() - ts) < 90:
-                elapsed = max(0.0, time.time() - ts)
-                base_idle = float(data.get("user_idle_seconds", 0.0))
-                return base_idle + elapsed
-    except Exception:
-        pass
+    # 2. Inspection directe des sessions terminales /dev/pts/[0-9]* et loginctl
+    now_ts = time.time()
+    tty_idles: List[float] = []
+    has_active_graphical = (mutter_idle is not None)
+    has_remote_session = False
 
-    # 3. Fallback autonome loginctl (Desktop ou Serveur SSH/Headless)
     try:
         res = subprocess.run(
             ["loginctl", "list-sessions", "--no-legend"],
             capture_output=True, text=True, timeout=1.5
         )
         if res.returncode == 0:
-            now_ts = time.time()
-            tty_idles = []
-            has_active_graphical = False
             for line in res.stdout.splitlines():
                 parts = line.split()
                 if not parts:
@@ -493,21 +530,57 @@ def get_user_idle_seconds(daemon_start_ts: float = 0.0) -> float:
                 if props.get("Class") != "user" or props.get("State") not in ("active", "online"):
                     continue
                 stype = props.get("Type", "")
+                if props.get("Remote") == "yes":
+                    has_remote_session = True
                 if stype in ("wayland", "x11"):
                     has_active_graphical = True
-                    if props.get("IdleHint") == "yes":
-                        return 9999.0
+                    if mutter_idle is None and props.get("IdleHint") == "yes":
+                        mutter_idle = 9999.0
                 elif props.get("Remote") == "yes" or stype == "tty":
                     tty_name = props.get("TTY", "")
                     if tty_name and Path(f"/dev/{tty_name}").exists():
-                        tty_idles.append(max(0.0, now_ts - Path(f"/dev/{tty_name}").stat().st_mtime))
-            if tty_idles:
-                return min(tty_idles)
-            if not has_active_graphical:
-                # Serveur dédié sans session graphique ni SSH ouverte -> inactif (mode absence)
-                return max(999.0, now_ts - daemon_start_ts) if daemon_start_ts else 9999.0
+                        st = Path(f"/dev/{tty_name}").stat()
+                        last_act = st.st_atime if st.st_atime > 0 else st.st_mtime
+                        tty_idles.append(max(0.0, now_ts - last_act))
     except Exception:
         pass
+
+    # Inspection directe de tous les pseudo-terminaux /dev/pts/[0-9]* appartenant à un utilisateur humain (UID >= 1000)
+    for p_str in sorted(glob.glob("/dev/pts/[0-9]*")):
+        try:
+            st = os.stat(p_str)
+            if st.st_uid >= 1000:
+                last_act = st.st_atime if st.st_atime > 0 else st.st_mtime
+                tty_idles.append(max(0.0, now_ts - last_act))
+        except Exception:
+            pass
+
+    candidates: List[float] = []
+    if mutter_idle is not None:
+        candidates.append(mutter_idle)
+    if tty_idles:
+        candidates.append(min(tty_idles))
+
+    if candidates:
+        return min(candidates)
+
+    # 3. Fallback sur status.json de themeteo-rtcwake si une session humaine y est signalée
+    try:
+        rtcwake_status = Path("/home/matth/Documents/TheMeteo/themeteo-rtcwake/status.json")
+        if rtcwake_status.exists():
+            with open(rtcwake_status, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            ts = data.get("last_updated_ts")
+            if ts and abs(now_ts - ts) < 90 and data.get("human_presence_detected"):
+                elapsed = max(0.0, now_ts - ts)
+                base_idle = float(data.get("user_idle_seconds", 0.0))
+                return base_idle + elapsed
+    except Exception:
+        pass
+
+    # 4. Serveur dédié autonome sans aucune session graphique ni SSH ouverte -> mode absence
+    if not has_active_graphical:
+        return max(999.0, now_ts - daemon_start_ts) if daemon_start_ts else 9999.0
 
     return 0.0
 
@@ -517,17 +590,16 @@ def apply_power_limit(target_w: float, label: str, cpu_hw: Optional[Dict[str, An
     Applique la consigne de puissance de manière compatible Intel ET AMD :
     - Sur Intel (ou RAPL inscriptible) : applique PL1/PL2 via RAPL et débride l'horloge max.
     - Sur AMD :
-        1. Si ryzenadj est présent : configure STAPM/Fast/Slow PPT en mW dans le SMU AMD.
+        1. Si ryzenadj est présent et supporté : configure STAPM/Fast/Slow PPT en mW dans le SMU AMD.
         2. Si hwmon power1_cap est inscriptible : configure l'enveloppe en µW.
-        3. Pilote systématiquement amd-pstate-epp / acpi-cpufreq (EPP + Core Performance Boost + scaling_max_freq)
-           pour garantir l'économie d'énergie même sans ryzenadj.
+        3. Pilote systématiquement amd-pstate-epp / acpi-cpufreq (Core Performance Boost + EPP + scaling_max_freq)
+           en activant d'abord le Boost avant de lire cpuinfo_max_freq (4.97 GHz).
     """
     if cpu_hw is None:
         cpu_hw = detect_cpu_hardware()
 
-    hw_max = get_hardware_max_freq_khz()
-    hw_min = get_hardware_min_freq_khz()
-    hw_base = get_hardware_base_freq_khz(hw_max)
+    max_stock_w = float(cpu_hw.get("max_power_w", 253.0))
+    full_power_threshold_w = min(100.0, max_stock_w * 0.95)
 
     # CAS A : RAPL PL1/PL2 inscriptible (Intel principalement)
     if cpu_hw.get("rapl_writable"):
@@ -544,6 +616,7 @@ def apply_power_limit(target_w: float, label: str, cpu_hw: Optional[Dict[str, An
                 success_rapl = True
 
             set_cpu_boost(True)
+            hw_max = get_hardware_max_freq_khz()
             apply_max_frequency(hw_max, silent=True)
 
             if success_rapl:
@@ -564,7 +637,6 @@ def apply_power_limit(target_w: float, label: str, cpu_hw: Optional[Dict[str, An
     ryzenadj_bin = cpu_hw.get("ryzenadj_bin")
     if ryzenadj_bin:
         try:
-            # Plafonne à 100W sur APU/Mini-PC si consigne "253W" débridée
             eff_w = min(target_w, 100.0) if target_w >= 150.0 else target_w
             mw = int(eff_w * 1000)
             res = subprocess.run(
@@ -585,37 +657,41 @@ def apply_power_limit(target_w: float, label: str, cpu_hw: Optional[Dict[str, An
         except Exception:
             pass
 
+    # Détermination du mode Boost AVANT la lecture de hw_max (car sous amd-pstate-epp,
+    # cpufreq/boost=0 abaisse cpuinfo_max_freq à la fréquence de base 3.80 GHz au lieu de 4.97 GHz !)
+    boost_on = target_w > 25.0
+    set_cpu_boost(boost_on)
+
+    hw_max = get_hardware_max_freq_khz()
+    hw_min = get_hardware_min_freq_khz()
+    hw_base = get_hardware_base_freq_khz(hw_max)
+
     # Pilotage AMD P-State / CPUFreq + EPP + Core Performance Boost (Turbo)
-    if target_w >= 100.0:
-        # Régime Débridé / Pleine Puissance (Utilisateur actif ou Boost)
-        boost_on = True
+    if target_w >= full_power_threshold_w:
+        # Régime Débridé / Pleine Puissance (ex: 45W sur Ryzen 7 255 45W, ou 253W sur i7-12700K)
         epp = "balance_performance"
         acpi_prof = "performance"
         target_freq_khz = hw_max
-    elif target_w > 30.0:
-        # Régime Absence Jour / Modéré (ex: 65W ou 45W)
-        boost_on = True
+    elif target_w > 25.0:
+        # Régime Absence Jour / Modéré (inférieur au TDP max stock mais > 25W)
         epp = "balance_power"
         acpi_prof = "balanced"
         if hw_cap_applied:
             target_freq_khz = hw_max
         else:
-            # Mise à l'échelle proportionnelle entre la fréquence de base (à 25W) et le Turbo max (à 85W)
-            ratio = min(1.0, max(0.0, (target_w - 25.0) / 60.0))
+            span = max(10.0, full_power_threshold_w - 25.0)
+            ratio = min(1.0, max(0.2, (target_w - 25.0) / span))
             target_freq_khz = int(hw_base + ratio * (hw_max - hw_base))
     else:
         # Régime Absence Nuit / Éco Silencieux (ex: 20W) -> Coupure du Turbo Boost AMD (CPB=0) !
-        boost_on = False
         epp = "power"
         acpi_prof = "low-power"
         if hw_cap_applied:
             target_freq_khz = hw_base
         else:
-            # Mise à l'échelle douce entre min_freq et base_freq (hors Turbo)
-            ratio = min(1.0, max(0.35, (target_w - 10.0) / 20.0))
+            ratio = min(1.0, max(0.35, (target_w - 10.0) / 15.0))
             target_freq_khz = max(hw_min, int(hw_min + ratio * (hw_base - hw_min)))
 
-    set_cpu_boost(boost_on)
     set_energy_performance_preference(epp)
     set_acpi_platform_profile(acpi_prof)
     freq_ok = apply_max_frequency(target_freq_khz, silent=True)
@@ -850,6 +926,15 @@ def run_daemon():
     logger.info(f"🔥 Dérogations       : {OVERRIDE_PATH}")
     logger.info("==============================================================================")
 
+    # Si cpufreq/boost était resté à 0 avant le démarrage du démon, on l'active brièvement
+    # pour échantillonner la vraie fréquence maximale Turbo du processeur (ex: 4.97 GHz au lieu de 3.80 GHz)
+    if SYSFS_GLOBAL_BOOST_PATH.exists():
+        try:
+            if SYSFS_GLOBAL_BOOST_PATH.read_text().strip() == "0":
+                set_cpu_boost(True)
+        except Exception:
+            pass
+
     hw_max_khz = get_hardware_max_freq_khz()
     last_applied_key = ""
     last_status_write = 0.0
@@ -890,7 +975,7 @@ def run_daemon():
             target_val = sched_val
             target_label = f"PLANNING ABSENCE ({sched_label}) [inactivité: {int(user_idle_sec)}s >= {idle_threshold_sec}s]"
 
-        target_key = f"{target_mode}_{target_val}"
+        target_key = f"{target_mode}_{target_val}_{'active' if user_active else 'idle'}"
 
         # 3. Application en cas de changement de consigne OU de dérive matérielle (post-veille S3/S0ix)
         current_actual_w = get_current_power_limit_w(cpu_hw)
@@ -921,10 +1006,11 @@ def run_daemon():
                 last_applied_key = target_key
 
         now_epoch = time.time()
-        if now_epoch - last_status_write >= 3.0 or target_key != last_applied_key:
+        if now_epoch - last_status_write >= 2.0 or target_key != last_applied_key:
             write_status_file(
-                target_mode, target_val, target_label, hw_max_khz,
-                user_idle_sec, user_active, override_info, cpu_hw=cpu_hw
+                target_mode, target_val, target_label, get_hardware_max_freq_khz(),
+                user_idle_sec, user_active, override_info, cpu_hw=cpu_hw,
+                idle_threshold_sec=idle_threshold_sec
             )
             last_status_write = now_epoch
 

@@ -26,10 +26,11 @@ RAPL_PL1_PATH = Path("/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_
 
 try:
     sys.path.insert(0, str(CONFIG_DIR))
-    from cpu_freq_daemon import detect_cpu_hardware, detect_max_hardware_power_w
+    from cpu_freq_daemon import detect_cpu_hardware, detect_max_hardware_power_w, get_user_idle_seconds
 except Exception:
     detect_cpu_hardware = None
     detect_max_hardware_power_w = None
+    get_user_idle_seconds = None
 
 
 def get_detected_max_power_w() -> Tuple[float, str]:
@@ -156,13 +157,26 @@ def cmd_status():
     boost_enabled = sdata.get("boost_enabled", True)
 
     hw_max_w, hw_max_src = get_detected_max_power_w()
-    hw_max = get_hw_max_freq_ghz()
+    hw_max = max(get_hw_max_freq_ghz(), float(sdata.get("hw_max_ghz", 0.0)))
     cur_freq = get_current_scaling_max_ghz()
     power_w = sdata.get("current_power_w", get_current_rapl_limit_w())
 
     target_lbl = sdata.get("current_target_label", f"{power_w:.0f}W")
     user_active = sdata.get("user_is_active", True)
     uidle = sdata.get("user_idle_sec", 0.0)
+    idle_th = sdata.get("idle_threshold_sec", 900)
+
+    if get_user_idle_seconds is not None:
+        try:
+            live_idle = get_user_idle_seconds()
+            if live_idle < idle_th:
+                uidle = live_idle
+                user_active = True
+                rem_a = max(0, int(idle_th - uidle))
+                if not OVERRIDE_PATH.exists():
+                    target_lbl = f"UTILISATEUR ACTIF ({hw_max_w:.0f}W Débridé - inactivité: {int(uidle)}s / seuil: {idle_th}s, encore {rem_a}s)"
+        except Exception:
+            pass
 
     print("=" * 72)
     print(f"⚡ THEMETEO — ÉTAT DU SERVICE DE PUISSANCE CPU ({cpu_vendor})")

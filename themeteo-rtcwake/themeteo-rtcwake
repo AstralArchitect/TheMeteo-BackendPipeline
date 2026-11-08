@@ -67,6 +67,28 @@ def show_status():
     reason = data.get("block_reason", "")
     last_up = data.get("last_updated_iso", "")
 
+    # Rafraîchissement instantané de l'activité utilisateur si une session vient d'être sollicitée
+    try:
+        sys.path.insert(0, str(DIR))
+        from rtcwake_daemon import detect_environment_and_idle, load_config
+        cfg = load_config()
+        live_idle, live_env_mode, live_has_sess, live_env_label = detect_environment_and_idle(
+            data.get("last_updated_ts", time.time())
+        )
+        env_mode = live_env_mode
+        env_label = live_env_label
+        if live_has_sess and live_idle < cfg["idle_threshold_sec"]:
+            user_idle = live_idle
+            idle_threshold = cfg["idle_threshold_sec"]
+            user_active = True
+            human_present = True
+            if can_sleep:
+                can_sleep = False
+                rem_s = max(0, int(idle_threshold - user_idle))
+                reason = f"Présence humaine [{env_label}] (inactivité: {int(user_idle)}s / seuil: {int(idle_threshold)}s — encore {rem_s}s)"
+    except Exception:
+        pass
+
     # 1. Profil Matériel & Activité Utilisateur
     print("👤 PROFIL SYSTÈME & ACTIVITÉ UTILISATEUR :")
     env_icon = "🖥️ " if env_mode == "desktop" else "🖧 "

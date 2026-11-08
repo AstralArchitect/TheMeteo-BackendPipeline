@@ -8,6 +8,7 @@ et met le PC en veille profonde (S3/suspend-to-RAM) pour maximiser les économie
 
 import os
 import sys
+import glob
 import time
 import json
 import signal
@@ -57,7 +58,7 @@ def load_config() -> Dict[str, Any]:
         "snooze_interval_sec": 1800,
         "min_sleep_sec": 600,
         "pre_wake_margin_sec": 300,
-        "check_interval_sec": 30,
+        "check_interval_sec": 5,
         "themeteo_state_path": "/home/matth/Documents/TheMeteo/TheMeteoBackend/data/.pipeline_state.json",
         "sleep_mode": "auto"
     }
@@ -81,7 +82,7 @@ def load_config() -> Dict[str, Any]:
                         "pre_wake_margin_sec",
                         "check_interval_sec"
                     ):
-                        cfg[k] = max(10, int(v))
+                        cfg[k] = max(2, int(v))
                     elif k in ("themeteo_state_path", "sleep_mode"):
                         cfg[k] = v
     except Exception as e:
@@ -154,7 +155,7 @@ def detect_sleep_capability(requested_mode: str = "auto") -> Tuple[str, str, boo
     if s3_supported:
         return "mem", "S3 (Suspend-to-RAM / deep)", True
     else:
-        return "freeze", "S0ix (Modern Standby / s2idle — fallback auto, S3 non supporté)", False
+        return "freeze", "S0ix (Modern Standby / s2idle)", False
 
 
 def _get_gnome_mutter_idle_seconds() -> Optional[float]:
@@ -188,15 +189,19 @@ def _get_gnome_mutter_idle_seconds() -> Optional[float]:
     return None
 
 
-def _get_terminal_sessions_idle() -> Tuple[bool, Optional[float], int, bool]:
+def _get_terminal_sessions_idle(mutter_active: bool = False) -> Tuple[bool, Optional[float], int, bool]:
     """
-    Inspecte les sessions loginctl et les terminaux /dev/pts/* pour détecter :
+    Inspecte les sessions loginctl ainsi que directement les pseudo-terminaux /dev/pts/[0-9]*
+    et consoles /dev/tty[1-6] pour détecter :
     - Si une session graphique (wayland/x11) existe
-    - Si des sessions terminales interactives (SSH ou TTY local) sont ouvertes
-      et quel est leur temps d'inactivité (via mtime du périphérique /dev/pts/X ou /dev/ttyX).
+    - Si des sessions terminales interactives (SSH, VS Code Remote, tmux, TTY local) sont ouvertes
+      et quel est leur temps d'inactivité clavier réel (via st_atime du périphérique /dev/pts/X).
+      Note : sous Linux (drivers/tty/tty_io.c), st_atime n'est mis à jour que lors d'une saisie
+      clavier réelle (tty_read) et non lors d'affichages en arrière-plan (tty_write -> st_mtime).
     Retourne : (has_graphical_session, min_tty_idle_sec, active_tty_count, graphical_idle_hint)
     """
     has_graphical = False
+    has_remote_session = False
     graphical_idle_hint = False
     tty_idles = []
     now_ts = time.time()
@@ -235,6 +240,9 @@ def _get_terminal_sessions_idle() -> Tuple[bool, Optional[float], int, bool]:
                 remote = props.get("Remote", "no") == "yes"
                 tty_name = props.get("TTY", "")
 
+                if remote:
+                    has_remote_session = True
+
                 if sess_type in ("wayland", "x11"):
                     has_graphical = True
                     if props.get("IdleHint") == "yes":
@@ -244,17 +252,34 @@ def _get_terminal_sessions_idle() -> Tuple[bool, Optional[float], int, bool]:
                         dev_path = Path(f"/dev/{tty_name}")
                         if dev_path.exists():
                             try:
-                                mtime = dev_path.stat().st_mtime
-                                tty_idles.append(max(0.0, now_ts - mtime))
+                                st = dev_path.stat()
+                                last_act = st.st_atime if st.st_atime > 0 else st.st_mtime
+                                tty_idles.append(max(0.0, now_ts - last_act))
                             except Exception:
                                 pass
     except Exception as ex:
         logger.debug(f"Erreur inspection loginctl : {ex}")
 
+    # Inspection directe de tous les pseudo-terminaux /dev/pts/[0-9]* appartenant à un utilisateur
+    # humain (UID >= 1000). Comme st_atime n'est mis à jour par le noyau Linux (tty_io.c) QUE lors d'une
+    # lecture clavier réelle (stdin) et jamais lors d'un affichage stdout, cette mesure est 100% fiable
+    # aussi bien en SSH / VS Code Remote qu'en terminal local.
+    pts_count = 0
+    for p_str in sorted(glob.glob("/dev/pts/[0-9]*")):
+        try:
+            st = os.stat(p_str)
+            if st.st_uid >= 1000:
+                pts_count += 1
+                last_act = st.st_atime if st.st_atime > 0 else st.st_mtime
+                tty_idles.append(max(0.0, now_ts - last_act))
+        except Exception:
+            pass
+
     if not tty_idles:
         return has_graphical, None, 0, graphical_idle_hint
 
-    return has_graphical, min(tty_idles), len(tty_idles), graphical_idle_hint
+    eff_count = max(1, pts_count if pts_count > 0 else len(tty_idles))
+    return has_graphical, min(tty_idles), eff_count, graphical_idle_hint
 
 
 def detect_environment_and_idle(fallback_since_ts: float) -> Tuple[float, str, bool, str]:
@@ -266,7 +291,9 @@ def detect_environment_and_idle(fallback_since_ts: float) -> Tuple[float, str, b
       - has_interactive_session : True si un bureau graphique ou une session SSH/TTY est ouverte
     """
     mutter_idle = _get_gnome_mutter_idle_seconds()
-    has_graphical, min_tty_idle, tty_count, graph_idle_hint = _get_terminal_sessions_idle()
+    has_graphical, min_tty_idle, tty_count, graph_idle_hint = _get_terminal_sessions_idle(
+        mutter_active=(mutter_idle is not None)
+    )
 
     # Cas 1 : Environnement Desktop (GNOME Mutter actif ou session Wayland/X11 active)
     if mutter_idle is not None or has_graphical:
@@ -277,7 +304,7 @@ def detect_environment_and_idle(fallback_since_ts: float) -> Tuple[float, str, b
 
         if min_tty_idle is not None and tty_count > 0:
             eff_idle = min(desktop_idle, min_tty_idle)
-            label = f"Desktop + {tty_count} session(s) SSH/TTY"
+            label = f"Desktop + {tty_count} session(s) SSH/terminal"
         else:
             eff_idle = desktop_idle
             label = "Desktop (Session Graphique)"
@@ -286,11 +313,12 @@ def detect_environment_and_idle(fallback_since_ts: float) -> Tuple[float, str, b
 
     # Cas 2 : Environnement Serveur Dédié / Headless (aucune session graphique)
     if min_tty_idle is not None and tty_count > 0:
+        s_plur = "s" if tty_count > 1 else ""
         return (
             min_tty_idle,
             "server",
             True,
-            f"Serveur Dédié ({tty_count} session(s) SSH/TTY active(s))"
+            f"Serveur Dédié ({tty_count} session{s_plur} SSH/terminal active{s_plur})"
         )
 
     # Serveur 100% autonome (aucune session graphique ni SSH ouverte)
@@ -299,7 +327,7 @@ def detect_environment_and_idle(fallback_since_ts: float) -> Tuple[float, str, b
         autonomous_idle,
         "server",
         False,
-        "Serveur Dédié Autonome (Headless)"
+        "Serveur Dédié Autonome (Headless — aucune session ouverte)"
     )
 
 
@@ -497,20 +525,22 @@ def get_next_scheduled_run(
 class HumanActivityTracker:
     """
     Distingue la présence humaine (Desktop ou SSH Serveur) du mode autonome (réveil automatique batch).
-    - En présence humaine : applique le seuil de sécurité standard (15 min).
-    - En mode autonome sans humain (ou serveur headless sans session SSH) : autorise la veille rapide (90s)
-      dès la fin des calculs.
+    - En présence humaine (session graphique ou SSH active < 15 min) : applique le seuil de 15 min (900s).
+    - En mode autonome (réveil RTC sans interaction humaine ou serveur headless sans aucune session SSH) :
+      autorise la veille rapide (90s) dès la fin des calculs.
     """
     def __init__(self, idle_threshold_sec: float = 900, fast_idle_threshold_sec: float = 90):
         self.idle_threshold_sec = idle_threshold_sec
         self.fast_idle_threshold_sec = fast_idle_threshold_sec
         self.human_present = False
+        self.interacted_since_wake = False
         self.wake_ts = time.time()
 
     def on_wake(self):
         self.wake_ts = time.time()
         # Au réveil matériel RTC, aucun humain n'est présumé devant l'ordinateur
         self.human_present = False
+        self.interacted_since_wake = False
 
     def update(
         self,
@@ -518,29 +548,38 @@ class HumanActivityTracker:
         has_interactive_session: bool = True,
         env_label: str = "Desktop"
     ) -> Tuple[bool, float, str]:
+        time_since_wake = time.time() - self.wake_ts
+
         if not has_interactive_session:
             # Serveur dédié sans aucune session graphique ni SSH ouverte -> 100% autonome
             self.human_present = False
+            self.interacted_since_wake = False
         else:
-            # Si une interaction très récente est détectée (< 45s) sur le Desktop ou en SSH : l'humain est là !
-            if user_idle_sec < 45.0:
+            # Si l'inactivité est inférieure au seuil (15 min) et qu'une interaction a eu lieu
+            # depuis le réveil (ou avant le démarrage du démon), l'humain est présent.
+            if user_idle_sec < self.idle_threshold_sec and (
+                self.interacted_since_wake or user_idle_sec < 120.0 or user_idle_sec <= time_since_wake + 5.0
+            ):
                 self.human_present = True
+                self.interacted_since_wake = True
 
-            # Si l'inactivité dépasse le grand seuil standard (ex: 15 min) : l'humain s'est absenté
+            # Si l'inactivité dépasse le seuil de 15 min : l'humain s'est absenté
             if user_idle_sec >= self.idle_threshold_sec:
                 self.human_present = False
 
-        if self.human_present:
+        if self.human_present or (has_interactive_session and self.interacted_since_wake):
             threshold = self.idle_threshold_sec
             rem = max(0, int(threshold - user_idle_sec))
             is_active = user_idle_sec < threshold
-            desc = f"Présence humaine [{env_label}] (inactivité: {int(user_idle_sec)}s / seuil: {int(threshold)}s — encore {rem}s)"
+            if is_active:
+                desc = f"Présence humaine [{env_label}] (inactivité: {int(user_idle_sec)}s / seuil: {int(threshold)}s — encore {rem}s)"
+            else:
+                desc = f" Inactivité humaine prolongée [{env_label}] (inactivité: {int(user_idle_sec)}s >= seuil: {int(threshold)}s)"
         else:
             threshold = self.fast_idle_threshold_sec
-            time_since_wake = time.time() - self.wake_ts
             # Laisse au moins 45s après le réveil pour la réactivation des cartes réseau
             rem_wake = max(0, int(45.0 - time_since_wake))
-            is_active = (user_idle_sec < threshold) or (time_since_wake < 45.0)
+            is_active = (user_idle_sec < threshold and has_interactive_session) or (time_since_wake < 45.0)
 
             if time_since_wake < 45.0:
                 desc = f"Stabilisation post-réveil autonome [{env_label}] (encore {rem_wake}s avant autorisation de veille)"
@@ -736,6 +775,7 @@ def run_daemon():
     )
     if init_has_sess and init_idle < initial_cfg["idle_threshold_sec"]:
         tracker.human_present = True
+        tracker.interacted_since_wake = True
 
     while running:
         cfg = load_config()
