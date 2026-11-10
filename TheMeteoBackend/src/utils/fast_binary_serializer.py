@@ -150,17 +150,17 @@ if HAS_NUMBA:
                 # --- Échéances ShortTermStep (72 pas) ---
                 for s_idx in range(n_steps):
                     s = grid[y, x, s_idx]
-                    step_offset = pt_offset + header_len + s_idx * 31
+                    step_offset = pt_offset + header_len + s_idx * 33
 
                     # Tag 5 (step envelope) + Tag 1 (hour_offset_from_00z sint32)
                     out[y, step_offset + 0] = 0x2A
-                    out[y, step_offset + 1] = 0x1D
+                    out[y, step_offset + 1] = 0x1F
                     out[y, step_offset + 2] = 0x08
                     out[y, step_offset + 3] = step_zigzag[s_idx]
 
-                    # Tag 2 (packed_floats_f16: 5 float16 = 10 octets)
+                    # Tag 2 (packed_floats_f16: 7 float16 = 14 octets)
                     out[y, step_offset + 4] = 0x12
-                    out[y, step_offset + 5] = 0x0C
+                    out[y, step_offset + 5] = 0x0E
 
                     is_valid = s.valid_point
                     ws = s.wind_speed
@@ -196,13 +196,18 @@ if HAS_NUMBA:
                     fp16_sp = float32_to_fp16_bits(round_precip_numba(s.snow_precipitation))
                     out[y, step_offset + 14] = fp16_sp & 0xFF
                     out[y, step_offset + 15] = (fp16_sp >> 8) & 0xFF
-                    fp16_max_p = float32_to_fp16_bits(round_precip_numba(s.max_possible_precipitation))
-                    out[y, step_offset + 16] = fp16_max_p & 0xFF
-                    out[y, step_offset + 17] = (fp16_max_p >> 8) & 0xFF
+
+                    fp16_q90 = float32_to_fp16_bits(round_precip_numba(s.precipitation_q90))
+                    out[y, step_offset + 16] = fp16_q90 & 0xFF
+                    out[y, step_offset + 17] = (fp16_q90 >> 8) & 0xFF
+
+                    fp16_cond = float32_to_fp16_bits(round_precip_numba(s.precipitation_cond))
+                    out[y, step_offset + 18] = fp16_cond & 0xFF
+                    out[y, step_offset + 19] = (fp16_cond >> 8) & 0xFF
 
                     # Tag 3 (packed_bytes_i8: 11 octets)
-                    out[y, step_offset + 18] = 0x1A
-                    out[y, step_offset + 19] = 0x0B
+                    out[y, step_offset + 20] = 0x1A
+                    out[y, step_offset + 21] = 0x0B
 
                     wmo_raw = s.wmo_int
                     wmo_u8 = 255
@@ -212,17 +217,17 @@ if HAS_NUMBA:
                         else:
                             wmo_u8 = wmo_raw
 
-                    out[y, step_offset + 20] = wmo_u8
-                    out[y, step_offset + 21] = to_temp_i8(s.temperature, temp_scale)
-                    out[y, step_offset + 22] = to_temp_i8(s.apparent_temperature, temp_scale)
-                    out[y, step_offset + 23] = to_press_u8(s.pressure)
-                    out[y, step_offset + 24] = to_i8(s.probability_of_precip)
-                    out[y, step_offset + 25] = to_i8(s.probability_of_thunderstorm)
-                    out[y, step_offset + 26] = to_i8(s.relative_humidity)
-                    out[y, step_offset + 27] = to_i8(s.low_cloud_cover)
-                    out[y, step_offset + 28] = to_i8(s.medium_cloud_cover)
-                    out[y, step_offset + 29] = to_i8(s.high_cloud_cover)
-                    out[y, step_offset + 30] = to_i8(s.total_cloud_cover)
+                    out[y, step_offset + 22] = wmo_u8
+                    out[y, step_offset + 23] = to_temp_i8(s.temperature, temp_scale)
+                    out[y, step_offset + 24] = to_temp_i8(s.apparent_temperature, temp_scale)
+                    out[y, step_offset + 25] = to_press_u8(s.pressure)
+                    out[y, step_offset + 26] = to_i8(s.probability_of_precip)
+                    out[y, step_offset + 27] = to_i8(s.probability_of_thunderstorm)
+                    out[y, step_offset + 28] = to_i8(s.relative_humidity)
+                    out[y, step_offset + 29] = to_i8(s.low_cloud_cover)
+                    out[y, step_offset + 30] = to_i8(s.medium_cloud_cover)
+                    out[y, step_offset + 31] = to_i8(s.high_cloud_cover)
+                    out[y, step_offset + 32] = to_i8(s.total_cloud_cover)
 
 
     @nb.njit(parallel=True, fastmath=True)
@@ -231,7 +236,7 @@ if HAS_NUMBA:
         out,             # shape: (n_lat, n_lon * pt_size), dtype uint8 (mmap)
         header_static,   # uint8[11]
         step_zigzag,     # uint8[72]
-        pt_size: int,    # 2109
+        pt_size: int,    # 2397
         header_len: int, # 21
         temp_scale: float = 1.0
     ):
@@ -272,17 +277,17 @@ if HAS_NUMBA:
                 # --- Échéances ShortTermStep (72 pas) ---
                 for s_idx in range(n_steps):
                     s = grid[s_idx, y, x]
-                    step_offset = pt_offset + header_len + s_idx * 31
+                    step_offset = pt_offset + header_len + s_idx * 33
 
                     # Tag 5 (step envelope) + Tag 1 (hour_offset_from_00z sint32)
                     out[y, step_offset + 0] = 0x2A
-                    out[y, step_offset + 1] = 0x1D
+                    out[y, step_offset + 1] = 0x1F
                     out[y, step_offset + 2] = 0x08
                     out[y, step_offset + 3] = step_zigzag[s_idx]
 
-                    # Tag 2 (packed_floats_f16: 5 float16 = 10 octets)
+                    # Tag 2 (packed_floats_f16: 7 float16 = 14 octets)
                     out[y, step_offset + 4] = 0x12
-                    out[y, step_offset + 5] = 0x0C
+                    out[y, step_offset + 5] = 0x0E
 
                     fp16_ws = float32_to_fp16_bits(s.wind_speed)
                     out[y, step_offset + 6] = fp16_ws & 0xFF
@@ -303,13 +308,18 @@ if HAS_NUMBA:
                     fp16_sp = float32_to_fp16_bits(round_precip_numba(s.snow_precipitation))
                     out[y, step_offset + 14] = fp16_sp & 0xFF
                     out[y, step_offset + 15] = (fp16_sp >> 8) & 0xFF
-                    fp16_max_p = float32_to_fp16_bits(round_precip_numba(s.max_possible_precipitation))
-                    out[y, step_offset + 16] = fp16_max_p & 0xFF
-                    out[y, step_offset + 17] = (fp16_max_p >> 8) & 0xFF
+
+                    fp16_q90 = float32_to_fp16_bits(round_precip_numba(s.precipitation_q90))
+                    out[y, step_offset + 16] = fp16_q90 & 0xFF
+                    out[y, step_offset + 17] = (fp16_q90 >> 8) & 0xFF
+
+                    fp16_cond = float32_to_fp16_bits(round_precip_numba(s.precipitation_cond))
+                    out[y, step_offset + 18] = fp16_cond & 0xFF
+                    out[y, step_offset + 19] = (fp16_cond >> 8) & 0xFF
 
                     # Tag 3 (packed_bytes_i8: 11 octets)
-                    out[y, step_offset + 18] = 0x1A
-                    out[y, step_offset + 19] = 0x0B
+                    out[y, step_offset + 20] = 0x1A
+                    out[y, step_offset + 21] = 0x0B
 
                     wmo_raw = s.wmo_int
                     wmo_u8 = 255
@@ -319,17 +329,17 @@ if HAS_NUMBA:
                         else:
                             wmo_u8 = wmo_raw
 
-                    out[y, step_offset + 20] = wmo_u8
-                    out[y, step_offset + 21] = to_temp_i8(s.temperature, temp_scale)
-                    out[y, step_offset + 22] = to_temp_i8(s.apparent_temperature, temp_scale)
-                    out[y, step_offset + 23] = to_press_u8(s.pressure)
-                    out[y, step_offset + 24] = to_i8(s.probability_of_precip)
-                    out[y, step_offset + 25] = to_i8(s.probability_of_thunderstorm)
-                    out[y, step_offset + 26] = to_i8(s.relative_humidity)
-                    out[y, step_offset + 27] = to_i8(s.low_cloud_cover)
-                    out[y, step_offset + 28] = to_i8(s.medium_cloud_cover)
-                    out[y, step_offset + 29] = to_i8(s.high_cloud_cover)
-                    out[y, step_offset + 30] = to_i8(s.total_cloud_cover)
+                    out[y, step_offset + 22] = wmo_u8
+                    out[y, step_offset + 23] = to_temp_i8(s.temperature, temp_scale)
+                    out[y, step_offset + 24] = to_temp_i8(s.apparent_temperature, temp_scale)
+                    out[y, step_offset + 25] = to_press_u8(s.pressure)
+                    out[y, step_offset + 26] = to_i8(s.probability_of_precip)
+                    out[y, step_offset + 27] = to_i8(s.probability_of_thunderstorm)
+                    out[y, step_offset + 28] = to_i8(s.relative_humidity)
+                    out[y, step_offset + 29] = to_i8(s.low_cloud_cover)
+                    out[y, step_offset + 30] = to_i8(s.medium_cloud_cover)
+                    out[y, step_offset + 31] = to_i8(s.high_cloud_cover)
+                    out[y, step_offset + 32] = to_i8(s.total_cloud_cover)
 
 
     @nb.njit(inline='always')
@@ -621,7 +631,7 @@ def prepare_numba_constants(model_name: str, reference_00z_ts: int, n_steps: int
     header_static = np.array(header_static_list, dtype=np.uint8)
 
     header_len = 10 + len(header_static)
-    step_size = 31
+    step_size = 33
     pt_size = header_len + n_steps * step_size
 
     step_zigzag_list = [encode_zigzag32_py(s - 12)[0] for s in range(n_steps)]

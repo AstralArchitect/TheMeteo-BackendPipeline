@@ -956,6 +956,10 @@ def build_step_array(
             tp0_round = np.where(tp0 > 2.0, np.round(tp0), tp0)
             if 'total_precipitation' in names:
                 step_arr['total_precipitation'] = tp0_round
+            if 'precipitation_q90' in names:
+                step_arr['precipitation_q90'] = tp0_round
+            if 'precipitation_cond' in names:
+                step_arr['precipitation_cond'] = tp0_round
             if 'max_possible_precipitation' in names:
                 step_arr['max_possible_precipitation'] = tp0_round
             if 'total_precipitation_p50' in names:

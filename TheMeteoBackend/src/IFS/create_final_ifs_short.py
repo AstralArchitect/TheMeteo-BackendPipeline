@@ -134,17 +134,19 @@ def serialize_short_term_point_fast(
 
         tp_val = round_precip(float(s['total_precipitation']))
         sp_val = round_precip(float(s['snow_precipitation']))
-        max_p_val = round_precip(float(s['max_possible_precipitation'])) if 'max_possible_precipitation' in s.dtype.names else tp_val
+        q90_val = round_precip(float(s['precipitation_q90'])) if 'precipitation_q90' in s.dtype.names else tp_val
+        cond_val = round_precip(float(s['precipitation_cond'])) if 'precipitation_cond' in s.dtype.names else tp_val
         floats_16 = struct.pack(
-            "<6e",
+            "<7e",
             float(s['wind_speed']),
             float(s['wind_direction']),
             float(s['wind_gust_speed']),
             tp_val,
             sp_val,
-            max_p_val
+            q90_val,
+            cond_val
         )
-        step_body.extend(b"\x12\x0c" + floats_16)
+        step_body.extend(b"\x12\x0e" + floats_16)
 
         # Tag 3: packed_bytes_i8 (bytes, 11 variables = 11 octets) -> (3<<3)|2 = 0x1A, len = 0x0B
         #  0: wmo_code (uint8, 0..99, 255 si inconnu)
@@ -371,7 +373,8 @@ def assemble_ifs_short_72h_matrix(
     # Champs à NE PAS interpoler (paliers bruts conservés)
     STEP_FIELDS = [
         'total_precipitation',
-        'max_possible_precipitation',
+        'precipitation_q90',
+        'precipitation_cond',
         'snow_precipitation'
     ]
 
@@ -586,7 +589,7 @@ def create_final_ifs_short_bin(
         ) if f in latest_raw.dtype.names
     ]
     STEP_FIELDS = [
-        f for f in ('total_precipitation', 'max_possible_precipitation', 'snow_precipitation')
+        f for f in ('total_precipitation', 'precipitation_q90', 'precipitation_cond', 'snow_precipitation')
         if f in latest_raw.dtype.names
     ]
     has_wdir = 'wind_direction' in latest_raw.dtype.names

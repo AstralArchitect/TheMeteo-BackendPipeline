@@ -117,12 +117,18 @@ def interpolate_ifs_to_hourly(ifs_short_3h: np.ndarray, n_hourly_steps: int = N_
         # Précipitations cumulées (interpolation monotone) - règle > 2mm toujours arrondie à l'unité
         tp_interp = np.maximum(0.0, (1.0 - alpha) * pt0['total_precipitation'] + alpha * pt1['total_precipitation'])
         target['total_precipitation'] = np.where(tp_interp > 2.0, np.round(tp_interp), tp_interp)
-        if 'max_possible_precipitation' in target.dtype.names:
-            max_p_interp = np.maximum(
+        if 'precipitation_q90' in target.dtype.names:
+            q90_interp = np.maximum(
                 target['total_precipitation'],
-                (1.0 - alpha) * pt0['max_possible_precipitation'] + alpha * pt1['max_possible_precipitation']
+                (1.0 - alpha) * pt0['precipitation_q90'] + alpha * pt1['precipitation_q90']
             )
-            target['max_possible_precipitation'] = np.where(max_p_interp > 2.0, np.round(max_p_interp), max_p_interp)
+            target['precipitation_q90'] = np.where(q90_interp > 2.0, np.round(q90_interp), q90_interp)
+        if 'precipitation_cond' in target.dtype.names:
+            cond_interp = np.maximum(
+                target['total_precipitation'],
+                (1.0 - alpha) * pt0['precipitation_cond'] + alpha * pt1['precipitation_cond']
+            )
+            target['precipitation_cond'] = np.where(cond_interp > 2.0, np.round(cond_interp), cond_interp)
         sp_interp = np.maximum(0.0, (1.0 - alpha) * pt0['snow_precipitation'] + alpha * pt1['snow_precipitation'])
         target['snow_precipitation'] = np.where(sp_interp > 2.0, np.round(sp_interp), sp_interp)
         target['total_cloud_cover'] = np.clip((1.0 - alpha) * pt0['total_cloud_cover'] + alpha * pt1['total_cloud_cover'], 0.0, 100.0)

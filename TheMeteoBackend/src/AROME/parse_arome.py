@@ -30,6 +30,7 @@ try:
         apply_temporal_tolerance_numba,
         compute_nominal_precip_numba,
         compute_max_possible_precip_numba,
+        compute_ensemble_precip_episodes_numba,
         compute_thunderstorm_prob_numba,
         assemble_arome_step_direct_numba,
     )
@@ -42,6 +43,7 @@ except ImportError:
             apply_temporal_tolerance_numba,
             compute_nominal_precip_numba,
             compute_max_possible_precip_numba,
+            compute_ensemble_precip_episodes_numba,
             compute_thunderstorm_prob_numba,
             assemble_arome_step_direct_numba,
         )
@@ -54,6 +56,7 @@ except ImportError:
                 apply_temporal_tolerance_numba,
                 compute_nominal_precip_numba,
                 compute_max_possible_precip_numba,
+                compute_ensemble_precip_episodes_numba,
                 compute_thunderstorm_prob_numba,
                 assemble_arome_step_direct_numba,
             )
@@ -227,14 +230,14 @@ def _compute_single_member_spatial_score(
     """
     Calcule le score spatial [0.0 - 1.0] pour un membre donné (2D ou 3D).
     
-    Barème physique par anneaux de distance (indépendant de l'intensité ponctuelle) :
-      - Point p (d = 0, maille exacte) : +60% si pluie (R >= 0.1 mm/h ou bruine > 0.02 mm/h sous saturation)
+    Barème physique par anneaux de distance (indépendant de l'intensité ponctuelle, sans bavage horaire) :
+      - Point p (d = 0, maille exacte) : +80% si pluie (R >= 0.1 mm/h ou bruine > 0.02 mm/h sous saturation)
       - Cercle 1 (d = 1, voisinage immédiat ~2.5 km, 8 mailles) :
-          • 1 maille en pluie  : +15%
-          • >= 2 mailles       : +30% (saturation)
-      - Cercle 2 (d = 2, pourtour étendu ~5 km, 16 mailles) :
           • 1 maille en pluie  : +5%
-          • >= 2 mailles       : +10% (saturation)
+          • >= 2 mailles       : +15% (saturation)
+      - Cercle 2 (d = 2, pourtour étendu ~5 km, 16 mailles) :
+          • >= 1 maille en pluie : +5% (saturation)
+    Propriété mathématique : si p = 0 mm sur tous les membres, PoP <= 20% strictement.
     """
     if HAS_NUMBA:
         out_score = np.empty_like(precip, dtype=np.float32)
@@ -261,9 +264,9 @@ def _compute_single_member_spatial_score(
     count_1 = np.maximum(0.0, np.round(sum_3 - hit))
     count_2 = np.maximum(0.0, np.round(sum_5 - sum_3))
 
-    score_p = hit * 0.60
-    score_1 = np.clip(count_1, 0.0, 2.0) * 0.15
-    score_2 = np.clip(count_2, 0.0, 2.0) * 0.05
+    score_p = hit * 0.80
+    score_1 = np.where(count_1 >= 2.0, 0.15, np.where(count_1 >= 1.0, 0.05, 0.0))
+    score_2 = np.where(count_2 >= 1.0, 0.05, 0.0)
 
     return np.clip(score_p + score_1 + score_2, 0.0, 1.0).astype(np.float32)
 
@@ -572,41 +575,75 @@ def load_and_disaggregate_pearo(
     return pearo_hourly, len(member_dirs), max_hour_covered
 
 
+def compute_ensemble_precipitation_episodes(
+    total_precip_3d: np.ndarray,
+    pop_3d: np.ndarray,
+    pearo_hourly: Optional[np.ndarray] = None,
+    nb_pearo: int = 0,
+    max_ens_hour: int = 0,
+    rain_threshold: float = 0.02,
+    ep_pop_threshold: float = 15.0
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Calcule les 3 grandeurs de précipitation ensembliste par segmentation d'épisodes pluvieux (Wet Spells) :
+      - nominal_precip (total_precipitation) : Intensité horaire recalibrée par PMM d'épisode (somme = Q_cible médian).
+      - q90_precip     (precipitation_q90)   : 90e centile (Q90) de l'ensemble sur le point exact p.
+      - cond_precip    (precipitation_cond)  : Médiane conditionnelle brute des membres pluvieux (>= 0.02 mm/h) sur p.
+    """
+    n_steps, ny, nx = total_precip_3d.shape
+    out_nominal = np.zeros_like(total_precip_3d, dtype=np.float32)
+    out_q90 = np.zeros_like(total_precip_3d, dtype=np.float32)
+    out_cond = np.zeros_like(total_precip_3d, dtype=np.float32)
+
+    max_ens_step = min(n_steps, max_ens_hour + 1) if (pearo_hourly is not None and nb_pearo > 0 and max_ens_hour > 0) else 0
+
+    if HAS_NUMBA:
+        compute_ensemble_precip_episodes_numba(
+            total_precip_3d,
+            pearo_hourly if (pearo_hourly is not None and nb_pearo > 0) else None,
+            pop_3d,
+            max_ens_step,
+            out_nominal,
+            out_q90,
+            out_cond,
+            rain_threshold=rain_threshold,
+            ep_pop_threshold=ep_pop_threshold
+        )
+        return out_nominal, out_q90, out_cond
+
+    # Repli NumPy (si Numba absent)
+    det_clean = np.maximum(0.0, np.nan_to_num(total_precip_3d, nan=0.0)).astype(np.float32)
+    out_nominal = np.where((det_clean >= rain_threshold) & (pop_3d >= 50.0), det_clean, 0.0).astype(np.float32)
+    out_q90 = np.where((det_clean >= rain_threshold) & (pop_3d >= ep_pop_threshold), det_clean, 0.0).astype(np.float32)
+    out_cond = np.where((det_clean >= rain_threshold) & (pop_3d >= ep_pop_threshold), det_clean, 0.0).astype(np.float32)
+    return out_nominal, out_q90, out_cond
+
+
 def compute_spatio_temporal_pop(
     member_0: np.ndarray,
     pearo_dir: Optional[Union[str, Path]] = None,
     runtime_str: Optional[str] = None,
     raw_dir: Optional[Union[str, Path]] = None,
     return_max_precip: bool = True,
-    return_nominal_precip: bool = False
+    return_nominal_precip: bool = False,
+    return_cond_precip: bool = False
 ) -> Union[np.ndarray, Tuple[np.ndarray, ...]]:
     """
-    Calcule la probabilité de précipitation spatio-temporelle continue et calibrée (PoP 0.0% à 100.0%),
-    ainsi que la précipitation maximale possible (voisinage 5x5 + +/- 1h multi-membres) si return_max_precip=True,
-    et la précipitation nominale (médiane conditionnelle sur le point exact si PoP >= 25%) si return_nominal_precip=True.
-
-    Architecture NEP (Neighborhood Ensemble Probability - Solution 2) :
-      1. Si des membres PE-AROME sont disponibles (jusqu'à H+48) :
-         - Désagrégation horaire physique 100% autonome et indépendante du membre 0 jusqu'à H+48.
-         - Pour chaque membre (déterministe et perturbés), calcul du pourcentage de pluie dans le voisinage 5x5 (R >= 0.1 mm/h ou bruine > 0.02 mm/h).
-         - Probabilité d'ensemble = moyenne arithmétique exacte des pourcentages de tous les membres.
-         - Régularisation bayésienne d'humidité (évite les 0% stricts sous air saturé et ciel couvert).
-         - Raccordement continu au-delà de l'horizon ensemble (H+49 à H+51).
-      2. En mode 100% Déterministe (au-delà de l'horizon PE ou fallback sans ensemble) :
-         - Pourcentage issu directement du voisinage spatial 5x5 du déterministe (Roberts & Lean).
-      3. Lissage temporel conservateur (+/- 1h) assurant la continuité chronologique.
+    Calcule la probabilité de précipitation spatiale calibrée (PoP 0.0% à 100.0%, sans bavage horaire) :
+      - Pondération spatiale par membre : +80% sur p (d=0), +15% (>=2 d=1) ou +5% (1 d=1), +5% (>=1 d=2).
+      - Si p = 0 mm sur tous les membres à l'heure t, PoP <= 20% strictement.
+      - Segmentation en épisodes continus (Wet Spells, PoP >= 15%) et allocation PMM Temporel :
+        retourne (final_pop, precipitation_q90, precipitation_cond, nominal_precip).
     """
     n_steps, ny, nx = member_0.shape
     total_precip = np.maximum(0.0, np.nan_to_num(member_0['total_precipitation'], nan=0.0))
 
-    # A priori bayésien d'humidité / nébulosité (évite les 0% stricts sous air saturé et ciel couvert)
     humidity = np.nan_to_num(member_0['relative_humidity'], nan=0.0)
     cloud_cover = np.nan_to_num(member_0['total_cloud_cover'], nan=0.0) if 'total_cloud_cover' in member_0.dtype.names else np.zeros_like(humidity)
     if 'low_cloud_cover' in member_0.dtype.names and not np.all(np.isnan(member_0['low_cloud_cover'])):
         low_cloud = np.nan_to_num(member_0['low_cloud_cover'], nan=0.0)
     else:
         low_cloud = cloud_cover
-    moisture_prior = np.clip((humidity - 85.0) / 15.0, 0.0, 1.0) * np.clip((cloud_cover - 70.0) / 30.0, 0.0, 1.0) * 0.10
 
     # Détection de bruine spécifique AROME : RH > 80% et couverture nuageuse basse > 70% prédite par le membre 0
     drizzle_mask_member_0 = (humidity > 80.0) & (low_cloud > 70.0)
@@ -620,66 +657,49 @@ def compute_spatio_temporal_pop(
     if pearo_path is not None:
         pearo_hourly, nb_pearo, max_ens_hour = load_and_disaggregate_pearo(pearo_path, total_precip, n_steps)
 
-    w_shift = 0.88
-
-    # 1. Calcul spatio-temporel pour le Membre 0 (déterministe)
+    # 1. Calcul spatial pur pour le Membre 0 (déterministe, sans bavage horaire)
     s_0_spatial = _compute_single_member_spatial_score(total_precip, drizzle_mask=drizzle_mask_member_0)
-    s_0_st = _apply_member_temporal_tolerance(s_0_spatial, w=w_shift)
 
     if pearo_hourly is not None and nb_pearo > 0:
         total_members = 1 + nb_pearo
         max_ens_step = min(n_steps, max_ens_hour + 1)
-        print(f"  ↪️ Moteur PoP : Mode Ensemble Spatio-Temporel activé avec {nb_pearo} membres PE-AROME + Membre 0 Déterministe ({total_members} membres au total, portée H+{max_ens_hour:02d}, w_temp={w_shift})", flush=True)
+        print(f"  ↪️ Moteur PoP & Wet Spells : Mode Ensemble Spatial activé avec {nb_pearo} membres PE-AROME + Membre 0 Déterministe ({total_members} membres au total, portée H+{max_ens_hour:02d})", flush=True)
 
-        # Somme des scores spatio-temporels de tous les membres
-        ens_prob_sum = np.copy(s_0_st)
+        # Somme des scores spatiaux de tous les membres (sans bavage horaire)
+        ens_prob_sum = np.copy(s_0_spatial)
         for m in range(nb_pearo):
             s_m_spatial = _compute_single_member_spatial_score(pearo_hourly[m], drizzle_mask=drizzle_mask_member_0)
-            s_m_st = _apply_member_temporal_tolerance(s_m_spatial, w=w_shift)
-            ens_prob_sum += s_m_st
+            ens_prob_sum += s_m_spatial
 
         # Moyenne exacte de l'ensemble
         mean_pop = np.zeros((n_steps, ny, nx), dtype=np.float32)
         mean_pop[:max_ens_step] = ens_prob_sum[:max_ens_step] / float(total_members)
         if max_ens_step < n_steps:
             # Au-delà de l'horizon PE : Déterministe seul
-            mean_pop[max_ens_step:] = s_0_st[max_ens_step:]
+            mean_pop[max_ens_step:] = s_0_spatial[max_ens_step:]
 
-        calibrated = np.clip(mean_pop + moisture_prior, 0.0, 1.0)
-        final_pop = np.clip(calibrated * 100.0, 0.0, 100.0).astype(np.float32)
+        final_pop = np.clip(mean_pop * 100.0, 0.0, 100.0).astype(np.float32)
 
     else:
-        print(f"  ↪️ Moteur PoP : Mode Déterministe Spatio-Temporel (w_temp={w_shift})", flush=True)
-        calibrated_det = np.clip(s_0_st + moisture_prior, 0.0, 1.0)
-        final_pop = np.clip(calibrated_det * 100.0, 0.0, 100.0).astype(np.float32)
+        print(f"  ↪️ Moteur PoP & Wet Spells : Mode Déterministe Spatial (sans bavage horaire)", flush=True)
+        final_pop = np.clip(s_0_spatial * 100.0, 0.0, 100.0).astype(np.float32)
 
-    max_possible_precip = None
-    if return_max_precip:
-        max_possible_precip = compute_max_possible_precipitation(
-            total_precip,
-            pearo_hourly=pearo_hourly,
-            nb_pearo=nb_pearo,
-            max_ens_hour=max_ens_hour,
-            size=5,
-            pop_3d=final_pop
-        )
-
-    nominal_precip = None
-    if return_nominal_precip:
-        nominal_precip = compute_nominal_precipitation(
+    if return_max_precip or return_nominal_precip or return_cond_precip:
+        nominal_precip, q90_precip, cond_precip = compute_ensemble_precipitation_episodes(
             total_precip,
             pop_3d=final_pop,
             pearo_hourly=pearo_hourly,
             nb_pearo=nb_pearo,
             max_ens_hour=max_ens_hour
         )
-
-    if return_max_precip and return_nominal_precip:
-        return final_pop, max_possible_precip, nominal_precip
-    if return_max_precip:
-        return final_pop, max_possible_precip
-    if return_nominal_precip:
-        return final_pop, nominal_precip
+        if return_max_precip and return_cond_precip and return_nominal_precip:
+            return final_pop, q90_precip, cond_precip, nominal_precip
+        if return_max_precip and return_nominal_precip:
+            return final_pop, q90_precip, nominal_precip
+        if return_max_precip:
+            return final_pop, q90_precip
+        if return_nominal_precip:
+            return final_pop, nominal_precip
 
     return final_pop
 
@@ -960,8 +980,9 @@ FINAL_WEATHER_POINT_DTYPE = np.dtype([
     ('wind_gust_speed', 'f4'),      # Vitesse maximale des rafales (m/s ou km/h)
 
     # Précipitations et nuages
-    ('total_precipitation', 'f4'),        # Précipitations cumulées totales (mm ou kg/m²)
-    ('max_possible_precipitation', 'f4'), # Précipitation maximale possible (voisinage 5x5 du pire membre)
+    ('total_precipitation', 'f4'),        # Précipitations cumulées totales recalibrées par épisode (mm ou kg/m²)
+    ('precipitation_q90', 'f4'),          # Précipitation Q90 (90e centile de l'ensemble sur le point p)
+    ('precipitation_cond', 'f4'),         # Précipitation conditionnelle (médiane des membres pluvieux sur le point p)
     ('snow_precipitation', 'f4'),         # Précipitations de neige (mm ou kg/m²)
     ('low_cloud_cover', 'f4'),      # Nébulosité basse (0-100%)
     ('medium_cloud_cover', 'f4'),   # Nébulosité moyenne (0-100%)
@@ -1023,13 +1044,14 @@ def parse_and_save_arome(
 
     print(f"\nCalcul du moteur Spatio-Temporel d'Orage & de Précipitation AROME ({n_steps} pas)...", flush=True)
     all_storm_prob_3d = compute_spatio_temporal_thunderstorm_prob(member_0)
-    all_pop_3d, all_max_precip_3d, all_nominal_precip_3d = compute_spatio_temporal_pop(
+    all_pop_3d, all_q90_precip_3d, all_cond_precip_3d, all_nominal_precip_3d = compute_spatio_temporal_pop(
         member_0,
         pearo_dir=pearo_dir,
         runtime_str=runtime_str,
         raw_dir=raw_dir,
         return_max_precip=True,
-        return_nominal_precip=True
+        return_nominal_precip=True,
+        return_cond_precip=True
     )
 
     print(f"Calcul vectorisé WMO & assemblage de la matrice finale...", flush=True)
@@ -1054,12 +1076,14 @@ def parse_and_save_arome(
                 step_data['low_cloud_cover'], step_data['medium_cloud_cover'],
                 step_data['high_cloud_cover'], total_c_val,
                 step_data['total_precipitation'], snow_val, graupel_val,
-                step_storm_prob, step_pop, step_nominal_precip, all_max_precip_3d[step_idx],
+                step_storm_prob, step_pop, step_nominal_precip,
+                all_q90_precip_3d[step_idx], all_cond_precip_3d[step_idx],
                 target['valid_point'], target['latitude'], target['longitude'],
                 target['wmo_int'], target['probability_of_thunderstorm'], target['probability_of_precip'],
                 target['temperature'], target['apparent_temperature'], target['relative_humidity'],
                 target['pressure'], target['wind_speed'], target['wind_direction'],
-                target['wind_gust_speed'], target['total_precipitation'], target['max_possible_precipitation'],
+                target['wind_gust_speed'], target['total_precipitation'],
+                target['precipitation_q90'], target['precipitation_cond'],
                 target['snow_precipitation'], target['low_cloud_cover'], target['medium_cloud_cover'],
                 target['high_cloud_cover'], target['total_cloud_cover']
             )
@@ -1095,8 +1119,10 @@ def parse_and_save_arome(
             target['wind_direction'] = step_data['wind_direction']
             target['wind_gust_speed'] = step_data['wind_gust_speed']
             target['total_precipitation'] = scaled_tp
-            max_p = all_max_precip_3d[step_idx]
-            target['max_possible_precipitation'] = np.where(max_p > 2.0, np.round(max_p), max_p)
+            q90_p = all_q90_precip_3d[step_idx]
+            target['precipitation_q90'] = np.where(q90_p > 2.0, np.round(q90_p), q90_p)
+            cond_p = all_cond_precip_3d[step_idx]
+            target['precipitation_cond'] = np.where(cond_p > 2.0, np.round(cond_p), cond_p)
             target['probability_of_precip'] = step_pop
             target['snow_precipitation'] = scaled_snow
             target['low_cloud_cover'] = step_data['low_cloud_cover']

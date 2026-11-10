@@ -305,9 +305,9 @@ if HAS_NUMBA:
                     count_1 = max(0.0, sum_3 - hit)
                     count_2 = max(0.0, sum_5 - sum_3)
 
-                    score_p = hit * 0.60
-                    score_1 = min(count_1, 2.0) * 0.15
-                    score_2 = min(count_2, 2.0) * 0.05
+                    score_p = hit * 0.80
+                    score_1 = 0.15 if count_1 >= 2.0 else (0.05 if count_1 >= 1.0 else 0.0)
+                    score_2 = 0.05 if count_2 >= 1.0 else 0.0
                     out_score[y, x] = min(score_p + score_1 + score_2, 1.0)
 
         elif precip.ndim == 3:
@@ -352,9 +352,9 @@ if HAS_NUMBA:
                         count_1 = max(0.0, sum_3 - hit)
                         count_2 = max(0.0, sum_5 - sum_3)
 
-                        score_p = hit * 0.60
-                        score_1 = min(count_1, 2.0) * 0.15
-                        score_2 = min(count_2, 2.0) * 0.05
+                        score_p = hit * 0.80
+                        score_1 = 0.15 if count_1 >= 2.0 else (0.05 if count_1 >= 1.0 else 0.0)
+                        score_2 = 0.05 if count_2 >= 1.0 else 0.0
                         out_score[t, y, x] = min(score_p + score_1 + score_2, 1.0)
 
 
@@ -514,6 +514,250 @@ if HAS_NUMBA:
 
 
     @nb.njit(parallel=True, fastmath=True)
+    def compute_ensemble_precip_episodes_numba(
+        det_precip_3d,
+        pearo_hourly_4d,
+        pop_3d,
+        max_ens_step,
+        out_nominal,
+        out_q90,
+        out_cond,
+        rain_threshold=0.02,
+        ep_pop_threshold=15.0
+    ):
+        """
+        Post-traitement ensembliste PE-AROME par segmentation d'épisodes pluvieux (Wet Spells) :
+          1. Pour chaque heure t < max_ens_step (si PoP >= ep_pop_threshold) :
+             - out_cond[t, y, x] : Médiane conditionnelle brute des membres pluvieux (>= rain_threshold) sur le point p.
+             - out_q90[t, y, x]  : 90e centile (Q90) de l'ensemble sur le point p.
+          2. Segmentation temporelle en épisodes pluvieux continus (Wet Spells) :
+             - Ouverture dès que PoP >= 15%.
+             - Fermeture après 2 heures consécutives avec PoP < 15% (un creux isolé de 1h est ponté).
+          3. Allocation de volume par épisode (PMM Temporel) :
+             - Q_cible = Médiane des cumuls d'épisode des M membres.
+             - N_pluie = round(Médiane du nombre d'heures pluvieuses >= 0.02 mm des M membres).
+             - Sélection des N_pluie meilleures heures (triées par PoP décroissante puis I_cond décroissante)
+               + toute heure où PoP >= 50%.
+             - Normalisation conservatrice de volume sur les heures actives afin que sum(out_nominal) == Q_cible.
+        """
+        n_steps, ny, nx = det_precip_3d.shape
+        nb_pearo = pearo_hourly_4d.shape[0] if pearo_hourly_4d is not None else 0
+        total_members = 1 + nb_pearo
+        ens_limit = min(n_steps, max_ens_step) if nb_pearo > 0 else 0
+
+        for y in nb.prange(ny):
+            all_vals = np.empty(total_members, dtype=np.float32)
+            wet_vals = np.empty(total_members, dtype=np.float32)
+            q_members = np.empty(total_members, dtype=np.float32)
+            n_members = np.empty(total_members, dtype=np.float32)
+            ep_hours = np.empty(n_steps, dtype=np.int32)
+            ep_active = np.empty(n_steps, dtype=np.uint8)
+
+            for x in range(nx):
+                # 1. Passe horaire : calcul de I_cond et Q90 sur le point exact p
+                for t in range(n_steps):
+                    out_nominal[t, y, x] = 0.0
+                    out_q90[t, y, x] = 0.0
+                    out_cond[t, y, x] = 0.0
+
+                    pop_val = pop_3d[t, y, x]
+                    if np.isnan(pop_val):
+                        pop_val = 0.0
+
+                    if t >= ens_limit:
+                        d = det_precip_3d[t, y, x]
+                        if np.isnan(d) or d < 0.0:
+                            d = 0.0
+                        if d >= rain_threshold:
+                            if pop_val >= 50.0:
+                                out_nominal[t, y, x] = d
+                            if pop_val >= ep_pop_threshold:
+                                out_q90[t, y, x] = d
+                                out_cond[t, y, x] = d
+                        continue
+
+                    if pop_val < ep_pop_threshold:
+                        continue
+
+                    # Collecte des M membres sur le point exact p = (y, x)
+                    d0 = det_precip_3d[t, y, x]
+                    if np.isnan(d0) or d0 < 0.0:
+                        d0 = 0.0
+                    all_vals[0] = d0
+                    wet_count = 0
+                    if d0 >= rain_threshold:
+                        wet_vals[wet_count] = d0
+                        wet_count += 1
+
+                    for m in range(nb_pearo):
+                        pm = pearo_hourly_4d[m, t, y, x]
+                        if np.isnan(pm) or pm < 0.0:
+                            pm = 0.0
+                        all_vals[1 + m] = pm
+                        if pm >= rain_threshold:
+                            wet_vals[wet_count] = pm
+                            wet_count += 1
+
+                    # Médiane conditionnelle brute (I_cond)
+                    if wet_count == 0:
+                        i_cond = 0.0
+                    elif wet_count == 1:
+                        i_cond = wet_vals[0]
+                    else:
+                        for i in range(1, wet_count):
+                            key = wet_vals[i]
+                            j = i - 1
+                            while j >= 0 and wet_vals[j] > key:
+                                wet_vals[j + 1] = wet_vals[j]
+                                j -= 1
+                            wet_vals[j + 1] = key
+                        mid_w = wet_count // 2
+                        if wet_count % 2 == 1:
+                            i_cond = wet_vals[mid_w]
+                        else:
+                            i_cond = 0.5 * (wet_vals[mid_w - 1] + wet_vals[mid_w])
+
+                    out_cond[t, y, x] = i_cond
+
+                    # Centile Q90 sur les M membres
+                    for i in range(1, total_members):
+                        key = all_vals[i]
+                        j = i - 1
+                        while j >= 0 and all_vals[j] > key:
+                            all_vals[j + 1] = all_vals[j]
+                            j -= 1
+                        all_vals[j + 1] = key
+
+                    pos = 0.90 * (total_members - 1)
+                    idx_lo = int(np.floor(pos))
+                    idx_hi = idx_lo + 1 if (idx_lo + 1) < total_members else (total_members - 1)
+                    frac = pos - idx_lo
+                    q90 = all_vals[idx_lo] + frac * (all_vals[idx_hi] - all_vals[idx_lo])
+                    out_q90[t, y, x] = q90 if q90 >= rain_threshold else 0.0
+
+                # 2. Segmentation en épisodes pluvieux (Wet Spells) sur [0 .. ens_limit - 1]
+                in_episode = False
+                h_start = 0
+                h_last_wet = 0
+
+                for t in range(ens_limit):
+                    pop_t = pop_3d[t, y, x]
+                    if np.isnan(pop_t):
+                        pop_t = 0.0
+                    is_wet_pop = (pop_t >= ep_pop_threshold)
+
+                    if not in_episode:
+                        if is_wet_pop:
+                            in_episode = True
+                            h_start = t
+                            h_last_wet = t
+                    else:
+                        if is_wet_pop:
+                            h_last_wet = t
+
+                    # Vérifier si l'épisode ouvert doit se fermer à l'issue de l'heure t
+                    if in_episode and (not is_wet_pop or t == ens_limit - 1):
+                        close_episode = False
+                        if t == ens_limit - 1:
+                            close_episode = True
+                        else:
+                            pop_next = pop_3d[t + 1, y, x]
+                            if np.isnan(pop_next):
+                                pop_next = 0.0
+                            # 2 heures consécutives avec PoP < 15% ferment l'épisode
+                            if (not is_wet_pop) and (pop_next < ep_pop_threshold):
+                                close_episode = True
+
+                        if close_episode:
+                            h_end = h_last_wet
+                            ep_len = h_end - h_start + 1
+
+                            # Cumul Q_m et durée N_m par membre sur l'épisode [h_start .. h_end]
+                            for m in range(total_members):
+                                q_m = 0.0
+                                n_m = 0.0
+                                for h in range(h_start, h_end + 1):
+                                    val = det_precip_3d[h, y, x] if m == 0 else pearo_hourly_4d[m - 1, h, y, x]
+                                    if np.isnan(val) or val < 0.0:
+                                        val = 0.0
+                                    q_m += val
+                                    if val >= rain_threshold:
+                                        n_m += 1.0
+                                q_members[m] = q_m
+                                n_members[m] = n_m
+
+                            # Tri de q_members et n_members pour extraire Q_cible et N_pluie
+                            for i in range(1, total_members):
+                                key_q = q_members[i]
+                                j = i - 1
+                                while j >= 0 and q_members[j] > key_q:
+                                    q_members[j + 1] = q_members[j]
+                                    j -= 1
+                                q_members[j + 1] = key_q
+
+                                key_n = n_members[i]
+                                j = i - 1
+                                while j >= 0 and n_members[j] > key_n:
+                                    n_members[j + 1] = n_members[j]
+                                    j -= 1
+                                n_members[j + 1] = key_n
+
+                            mid_m = total_members // 2
+                            if total_members % 2 == 1:
+                                q_cible = q_members[mid_m]
+                                n_med = n_members[mid_m]
+                            else:
+                                q_cible = 0.5 * (q_members[mid_m - 1] + q_members[mid_m])
+                                n_med = 0.5 * (n_members[mid_m - 1] + n_members[mid_m])
+
+                            n_pluie = int(np.round(n_med))
+
+                            if q_cible >= rain_threshold and n_pluie >= 1:
+                                for i in range(ep_len):
+                                    ep_hours[i] = h_start + i
+                                    ep_active[i] = 0
+
+                                # Tri décroissant par PoP(h), puis par I_cond(h) en cas d'égalité
+                                for i in range(1, ep_len):
+                                    h_key = ep_hours[i]
+                                    pop_key = pop_3d[h_key, y, x]
+                                    cond_key = out_cond[h_key, y, x]
+                                    j = i - 1
+                                    while j >= 0:
+                                        h_j = ep_hours[j]
+                                        pop_j = pop_3d[h_j, y, x]
+                                        cond_j = out_cond[h_j, y, x]
+                                        if (pop_j < pop_key) or (pop_j == pop_key and cond_j < cond_key):
+                                            ep_hours[j + 1] = h_j
+                                            j -= 1
+                                        else:
+                                            break
+                                    ep_hours[j + 1] = h_key
+
+                                sum_weights = 0.0
+                                for i in range(ep_len):
+                                    h_i = ep_hours[i]
+                                    if (i < n_pluie) or (pop_3d[h_i, y, x] >= 50.0):
+                                        ep_active[i] = 1
+                                        w_h = out_cond[h_i, y, x]
+                                        if w_h < rain_threshold:
+                                            w_h = rain_threshold
+                                        sum_weights += w_h
+
+                                if sum_weights > 0.0:
+                                    scale = q_cible / sum_weights
+                                    for i in range(ep_len):
+                                        if ep_active[i] == 1:
+                                            h_i = ep_hours[i]
+                                            w_h = out_cond[h_i, y, x]
+                                            if w_h < rain_threshold:
+                                                w_h = rain_threshold
+                                            out_nominal[h_i, y, x] = w_h * scale
+
+                            in_episode = False
+
+
+    @nb.njit(parallel=True, fastmath=True)
     def compute_thunderstorm_prob_numba(
         graupel_3d,
         total_precip_3d,
@@ -606,11 +850,11 @@ if HAS_NUMBA:
         lat, lon, temp, rh, p_msl, ws, wdir, gust,
         low_cloud, medium_cloud, high_cloud, total_cloud,
         det_total_precip, det_snow_precip, det_graupel_precip,
-        step_storm_prob, step_pop, step_nominal_precip, step_max_precip,
+        step_storm_prob, step_pop, step_nominal_precip, step_q90_precip, step_cond_precip,
         out_valid, out_lat, out_lon, out_wmo, out_storm_p, out_pop,
         out_temp, out_apparent_t, out_rh, out_pressure,
         out_ws, out_wdir, out_gust,
-        out_total_precip, out_max_precip, out_snow_precip,
+        out_total_precip, out_q90_precip, out_cond_precip, out_snow_precip,
         out_low_cloud, out_med_cloud, out_high_cloud, out_tot_cloud
     ):
         """
@@ -621,7 +865,8 @@ if HAS_NUMBA:
         has_storm = step_storm_prob is not None
         has_pop = step_pop is not None
         has_nom = step_nominal_precip is not None
-        has_max_p = step_max_precip is not None
+        has_q90_p = step_q90_precip is not None
+        has_cond_p = step_cond_precip is not None
         has_graup = det_graupel_precip is not None
         has_snow = det_snow_precip is not None
         has_tot_c = total_cloud is not None
@@ -646,7 +891,8 @@ if HAS_NUMBA:
                     out_wdir[y, x] = wdir[y, x]
                     out_gust[y, x] = gust[y, x]
                     out_total_precip[y, x] = 0.0
-                    out_max_precip[y, x] = 0.0
+                    out_q90_precip[y, x] = 0.0
+                    out_cond_precip[y, x] = 0.0
                     out_snow_precip[y, x] = 0.0
                     out_low_cloud[y, x] = low_cloud[y, x]
                     out_med_cloud[y, x] = medium_cloud[y, x]
@@ -715,10 +961,15 @@ if HAS_NUMBA:
                 raw_scaled_snow = total_p * (det_sp / max(det_tp, 0.001)) if det_tp >= 0.05 else (total_p if t <= 0.0 else 0.0)
                 scaled_snow = np.round(raw_scaled_snow) if raw_scaled_snow > 2.0 else raw_scaled_snow
 
-                raw_max_p = step_max_precip[y, x] if has_max_p else det_tp
-                if np.isnan(raw_max_p) or raw_max_p < 0.0:
-                    raw_max_p = 0.0
-                final_max_p = np.round(raw_max_p) if raw_max_p > 2.0 else raw_max_p
+                raw_q90_p = step_q90_precip[y, x] if has_q90_p else det_tp
+                if np.isnan(raw_q90_p) or raw_q90_p < 0.0:
+                    raw_q90_p = 0.0
+                final_q90_p = np.round(raw_q90_p) if raw_q90_p > 2.0 else raw_q90_p
+
+                raw_cond_p = step_cond_precip[y, x] if has_cond_p else det_tp
+                if np.isnan(raw_cond_p) or raw_cond_p < 0.0:
+                    raw_cond_p = 0.0
+                final_cond_p = np.round(raw_cond_p) if raw_cond_p > 2.0 else raw_cond_p
 
                 storm_p = step_storm_prob[y, x] if has_storm else 0.0
                 if np.isnan(storm_p):
@@ -847,7 +1098,8 @@ if HAS_NUMBA:
                 out_wdir[y, x] = wdir[y, x]
                 out_gust[y, x] = gust[y, x]
                 out_total_precip[y, x] = scaled_tp
-                out_max_precip[y, x] = final_max_p
+                out_q90_precip[y, x] = final_q90_p
+                out_cond_precip[y, x] = final_cond_p
                 out_snow_precip[y, x] = scaled_snow
                 out_low_cloud[y, x] = low_cloud[y, x]
                 out_med_cloud[y, x] = medium_cloud[y, x]

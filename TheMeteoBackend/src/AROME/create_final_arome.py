@@ -235,17 +235,19 @@ def serialize_short_term_point_fast(
 
         tp_val = round_precip(float(s['total_precipitation']))
         sp_val = round_precip(float(s['snow_precipitation']))
-        max_p_val = round_precip(float(s['max_possible_precipitation'])) if 'max_possible_precipitation' in s.dtype.names else tp_val
+        q90_val = round_precip(float(s['precipitation_q90'])) if 'precipitation_q90' in s.dtype.names else tp_val
+        cond_val = round_precip(float(s['precipitation_cond'])) if 'precipitation_cond' in s.dtype.names else tp_val
         floats_16 = struct.pack(
-            "<6e",
+            "<7e",
             ws_val,
             wdir_val,
             wg_val,
             tp_val,
             sp_val,
-            max_p_val
+            q90_val,
+            cond_val
         )
-        step_body.extend(b"\x12\x0c" + floats_16)
+        step_body.extend(b"\x12\x0e" + floats_16)
 
         # Tag 3: packed_bytes_i8 (bytes, 11 variables = 11 octets) -> (3<<3)|2 = 0x1A, len = 0x0B
         #  0: wmo_code (uint8, 0..99, 255 si inconnu)
@@ -576,7 +578,7 @@ def assemble_72h_matrix(
                 ifs_slice = ifs_arr[ifs_step_idx, y_ifs[:, None], x_ifs[None, :]]
                 if h == end_latest_idx - 1:
                     # Pour le dernier pas AROME, on complète les champs de précipitation depuis IFS
-                    for field in ['total_precipitation', 'snow_precipitation', 'max_possible_precipitation']:
+                    for field in ['total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond']:
                         if field in ifs_slice.dtype.names and field in mat_72.dtype.names:
                             mat_72[field][:, :, h] = ifs_slice[field]
                 else:
@@ -599,7 +601,7 @@ def assemble_72h_matrix(
                     for h in range(start_ifs_fill, TARGET_WINDOW_HOURS):
                         ifs_slice = hist_ifs[h, y_ifs[:, None], x_ifs[None, :]]
                         if h == end_latest_idx - 1:
-                            for field in ['total_precipitation', 'snow_precipitation', 'max_possible_precipitation']:
+                            for field in ['total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond']:
                                 if field in ifs_slice.dtype.names and field in mat_72.dtype.names:
                                     mat_72[field][:, :, h] = ifs_slice[field]
                         else:
@@ -939,15 +941,16 @@ def create_final_arome_bin(
             hum = struct.unpack("b", bytes([b[6]]))[0]
             vent = floats[0]
             pluie = floats[3]
-            pluie_max = floats[5] if len(floats) >= 6 else floats[3]
-            return temp, vent, pression, hum, pluie, pluie_max, wmo
+            pluie_q90 = floats[5] if len(floats) >= 6 else floats[3]
+            pluie_cond = floats[6] if len(floats) >= 7 else floats[3]
+            return temp, vent, pression, hum, pluie, pluie_q90, pluie_cond, wmo
 
-        s0_t, s0_v, s0_press, s0_h, s0_p, s0_pmax, s0_wmo = decode_step_sample(pt_obj.steps[0])
-        s12_t, s12_v, s12_press, s12_h, s12_p, s12_pmax, s12_wmo = decode_step_sample(pt_obj.steps[12])
-        s24_t, s24_v, s24_press, s24_h, s24_p, s24_pmax, s24_wmo = decode_step_sample(pt_obj.steps[24])
-        print(f"  • Échantillon [-12h UTC]  : Temp={s0_t:.1f}°C, Vent={s0_v:.1f} m/s, Press={s0_press} hPa, Hum={s0_h}%, Pluie={s0_p:.2f} mm/h, PluieMax={s0_pmax:.2f} mm/h, WMO={s0_wmo}")
-        print(f"  • Échantillon [ 00h UTC]  : Temp={s12_t:.1f}°C, Vent={s12_v:.1f} m/s, Press={s12_press} hPa, Hum={s12_h}%, Pluie={s12_p:.2f} mm/h, PluieMax={s12_pmax:.2f} mm/h, WMO={s12_wmo}")
-        print(f"  • Échantillon [ 12h UTC]  : Temp={s24_t:.1f}°C, Vent={s24_v:.1f} m/s, Press={s24_press} hPa, Hum={s24_h}%, Pluie={s24_p:.2f} mm/h, PluieMax={s24_pmax:.2f} mm/h, WMO={s24_wmo}")
+        s0_t, s0_v, s0_press, s0_h, s0_p, s0_pq90, s0_pcond, s0_wmo = decode_step_sample(pt_obj.steps[0])
+        s12_t, s12_v, s12_press, s12_h, s12_p, s12_pq90, s12_pcond, s12_wmo = decode_step_sample(pt_obj.steps[12])
+        s24_t, s24_v, s24_press, s24_h, s24_p, s24_pq90, s24_pcond, s24_wmo = decode_step_sample(pt_obj.steps[24])
+        print(f"  • Échantillon [-12h UTC]  : Temp={s0_t:.1f}°C, Vent={s0_v:.1f} m/s, Press={s0_press} hPa, Hum={s0_h}%, Pluie={s0_p:.2f} mm/h, Q90={s0_pq90:.2f} mm/h, Cond={s0_pcond:.2f} mm/h, WMO={s0_wmo}")
+        print(f"  • Échantillon [ 00h UTC]  : Temp={s12_t:.1f}°C, Vent={s12_v:.1f} m/s, Press={s12_press} hPa, Hum={s12_h}%, Pluie={s12_p:.2f} mm/h, Q90={s12_pq90:.2f} mm/h, Cond={s12_pcond:.2f} mm/h, WMO={s12_wmo}")
+        print(f"  • Échantillon [ 12h UTC]  : Temp={s24_t:.1f}°C, Vent={s24_v:.1f} m/s, Press={s24_press} hPa, Hum={s24_h}%, Pluie={s24_p:.2f} mm/h, Q90={s24_pq90:.2f} mm/h, Cond={s24_pcond:.2f} mm/h, WMO={s24_wmo}")
         
         assert len(pt_obj.steps) == TARGET_WINDOW_HOURS, f"Nombre de pas invalide: {len(pt_obj.steps)} != {TARGET_WINDOW_HOURS}"
         assert pt_obj.steps[0].hour_offset_from_00z == -12
