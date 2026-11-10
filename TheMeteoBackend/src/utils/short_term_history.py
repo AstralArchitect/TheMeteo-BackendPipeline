@@ -39,7 +39,8 @@ COMPACT_HISTORY_DTYPE = np.dtype([
     ('wind_gust_speed', 'f2'),
     ('total_precipitation', 'f2'),
     ('snow_precipitation', 'f2'),
-    ('max_possible_precipitation', 'f2'),
+    ('precipitation_q90', 'f2'),
+    ('precipitation_cond', 'f2'),
     ('low_cloud_cover', 'i1'),
     ('medium_cloud_cover', 'i1'),
     ('high_cloud_cover', 'i1'),
@@ -104,12 +105,21 @@ def pack_compact_history_slice(src: np.ndarray, dst: Optional[np.ndarray] = None
         else:
             out[f] = 0.0
 
-    if 'max_possible_precipitation' in src_names:
-        out['max_possible_precipitation'] = src['max_possible_precipitation'].astype(np.float16)
+    if 'precipitation_q90' in src_names:
+        out['precipitation_q90'] = src['precipitation_q90'].astype(np.float16)
+    elif 'max_possible_precipitation' in src_names:
+        out['precipitation_q90'] = src['max_possible_precipitation'].astype(np.float16)
     elif 'total_precipitation' in src_names:
-        out['max_possible_precipitation'] = out['total_precipitation']
+        out['precipitation_q90'] = out['total_precipitation']
     else:
-        out['max_possible_precipitation'] = 0.0
+        out['precipitation_q90'] = 0.0
+
+    if 'precipitation_cond' in src_names:
+        out['precipitation_cond'] = src['precipitation_cond'].astype(np.float16)
+    elif 'total_precipitation' in src_names:
+        out['precipitation_cond'] = out['total_precipitation']
+    else:
+        out['precipitation_cond'] = 0.0
 
     if 'pressure' in src_names:
         out['pressure'] = src['pressure'].astype(np.float32)
@@ -315,7 +325,9 @@ def fill_past_hours_from_history(
                         mat_72[f][:, :, h] = val
 
                 for f in missing_fields:
-                    if f == 'max_possible_precipitation' and 'total_precipitation' in src_slice.dtype.names:
+                    if f == 'precipitation_q90' and 'max_possible_precipitation' in src_slice.dtype.names:
+                        val = src_slice['max_possible_precipitation']
+                    elif f in ('precipitation_q90', 'precipitation_cond') and 'total_precipitation' in src_slice.dtype.names:
                         val = src_slice['total_precipitation']
                     elif f == 'wmo_int':
                         val = -1

@@ -675,7 +675,7 @@ class ExtendedStreamWriter:
         if self.pending_step is not None:
             prev_idx, prev_h_off, prev_arr = self.pending_step
             # Transfert de la pluie du pas actuel vers le pas précédent
-            for f in ['total_precipitation', 'snow_precipitation', 'max_possible_precipitation', 'probability_of_precip']:
+            for f in ['total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond', 'probability_of_precip']:
                 if f in prev_arr.dtype.names and f in step_arr.dtype.names:
                     prev_arr[f] = step_arr[f]
             # Recalcul du code WMO moyen terme pour le pas précédent

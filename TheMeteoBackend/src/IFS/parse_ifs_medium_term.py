@@ -253,7 +253,7 @@ def parse_ifs_medium_term_full(
 
     # Décalage anticipatif : chaque pas s (3h) donne les précipitations tombant entre s et s+3h
     # Le dernier pas est artificiellement fixé à 0.0
-    precip_fields = ['total_precipitation', 'snow_precipitation', 'max_possible_precipitation', 'probability_of_precip']
+    precip_fields = ['total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond', 'probability_of_precip']
     n_med_steps = len(target_medium_steps)
     for f in precip_fields:
         if f in final_data.dtype.names:

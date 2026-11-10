@@ -200,7 +200,8 @@ FINAL_WEATHER_POINT_DTYPE = np.dtype([
 
     # Précipitations et nuages
     ('total_precipitation', 'f4'),        # Précipitations cumulées totales (mm)
-    ('max_possible_precipitation', 'f4'), # Précipitation maximale possible (mm)
+    ('precipitation_q90', 'f4'),          # Précipitation Q90 (mm)
+    ('precipitation_cond', 'f4'),         # Précipitation conditionnelle (mm)
     ('snow_precipitation', 'f4'),         # Précipitations de neige (mm)
     ('low_cloud_cover', 'f4'),      # Nébulosité basse (NaN pour IFS)
     ('medium_cloud_cover', 'f4'),   # Nébulosité moyenne (NaN pour IFS)
