@@ -25,6 +25,7 @@ import argparse
 import logging
 import threading
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 from dataclasses import dataclass, field
 from enum import Enum
@@ -50,6 +51,7 @@ class PipelineTask:
     required_events: List[str]
     completion_event: str
     priority: int = 10  # Plus le nombre est petit, plus la tâche est prioritaire
+    is_upload: bool = False  # Découplage strict : exécuté par le thread d'upload dédié
     state: TaskState = TaskState.PENDING
     start_time: Optional[float] = None
     end_time: Optional[float] = None
@@ -76,7 +78,10 @@ class ThreadLocalStream:
 
     def write(self, data):
         t_name = threading.current_thread().name
-        if "Downloader" in t_name or "ThreadPoolExecutor" in t_name or "ifs_downloader" in t_name or "arome_downloader" in t_name:
+        if "Upload" in t_name:
+            self.console_stream.write(data)
+            self.console_stream.flush()
+        elif "Downloader" in t_name or "Pearo" in t_name or "ifs_downloader" in t_name or "arome_downloader" in t_name:
             with self._lock:
                 self._log_file.write(data)
                 self._log_file.flush()
@@ -86,7 +91,9 @@ class ThreadLocalStream:
 
     def flush(self):
         t_name = threading.current_thread().name
-        if "Downloader" in t_name or "ThreadPoolExecutor" in t_name or "ifs_downloader" in t_name:
+        if "Upload" in t_name:
+            self.console_stream.flush()
+        elif "Downloader" in t_name or "Pearo" in t_name or "ifs_downloader" in t_name:
             with self._lock:
                 self._log_file.flush()
         else:
@@ -249,7 +256,8 @@ class DynamicPipelineOrchestrator:
                 action=self._action_parse_arome,
                 required_events=["AROME_DOWNLOADED"],
                 completion_event="AROME_PARSED",
-                priority=1
+                priority=1,
+                is_upload=False
             ))
             arome_bin_req = ["AROME_PARSED"]
             if not self.no_ifs:
@@ -260,7 +268,8 @@ class DynamicPipelineOrchestrator:
                 action=self._action_bin_arome,
                 required_events=arome_bin_req,
                 completion_event="AROME_BIN_READY",
-                priority=2
+                priority=2,
+                is_upload=False
             ))
             if not self.no_upload:
                 self.tasks.append(PipelineTask(
@@ -268,7 +277,8 @@ class DynamicPipelineOrchestrator:
                     action=self._action_upload_arome,
                     required_events=["AROME_BIN_READY"],
                     completion_event="AROME_UPLOAD_DONE",
-                    priority=3
+                    priority=1,
+                    is_upload=True
                 ))
             else:
                 self.events["AROME_UPLOAD_DONE"].set()
@@ -285,7 +295,8 @@ class DynamicPipelineOrchestrator:
                 action=self._action_bin_ifs_short,
                 required_events=["IFS_SHORT_PARSED"],
                 completion_event="IFS_SHORT_BIN_READY",
-                priority=4
+                priority=3,
+                is_upload=False
             ))
             if not self.no_upload:
                 self.tasks.append(PipelineTask(
@@ -293,7 +304,8 @@ class DynamicPipelineOrchestrator:
                     action=self._action_upload_ifs_short,
                     required_events=["IFS_SHORT_BIN_READY"],
                     completion_event="IFS_SHORT_UPLOAD_DONE",
-                    priority=5
+                    priority=2,
+                    is_upload=True
                 ))
             else:
                 self.events["IFS_SHORT_UPLOAD_DONE"].set()
@@ -322,7 +334,8 @@ class DynamicPipelineOrchestrator:
                 action=self._action_bin_extended,
                 required_events=req_ext,
                 completion_event="EXTENDED_BIN_READY",
-                priority=7
+                priority=4,
+                is_upload=False
             ))
             if not self.no_upload:
                 self.tasks.append(PipelineTask(
@@ -330,7 +343,8 @@ class DynamicPipelineOrchestrator:
                     action=self._action_upload_extended,
                     required_events=["EXTENDED_BIN_READY"],
                     completion_event="EXTENDED_UPLOAD_DONE",
-                    priority=8
+                    priority=3,
+                    is_upload=True
                 ))
             else:
                 self.events["EXTENDED_UPLOAD_DONE"].set()
@@ -352,7 +366,8 @@ class DynamicPipelineOrchestrator:
             action=self._action_cleanup,
             required_events=req_clean,
             completion_event="CLEANUP_DONE",
-            priority=99
+            priority=99,
+            is_upload=False
         ))
 
     # --- ACTIONS ATOMIQUES DU PIPELINE ---
@@ -652,25 +667,88 @@ class DynamicPipelineOrchestrator:
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
 
-            # 1. Téléchargement AROME en premier (S3 OVH / Open Data - très rapide ~15s)
+            # 1. Téléchargement AROME en premier (Déterministe S3 puis PE-AROME WCS en tâche de fond)
+            pearo_thread = None
             if not self.no_arome and not self.stop_event.is_set():
                 t0_arome = time.time()
                 print("\n" + "=" * 70, file=sys.__stdout__, flush=True)
                 print("⚡ [1/3] Téléchargement AROME S3 OVH vers RAM (Priorité #1, Zéro écriture SSD)...", file=sys.__stdout__, flush=True)
                 print("=" * 70, file=sys.__stdout__, flush=True)
-                from src.download_scripts.download_arome import run_arome_download
+                from src.download_scripts.download_arome import (
+                    detect_latest_deterministic_s3_run,
+                    download_deterministic_sp1,
+                    download_pearo_ensemble_precip,
+                    resolve_api_key,
+                    PEARO_MAX_HOURS
+                )
 
-                run_arome_download(
+                det_run, det_runs_list = detect_latest_deterministic_s3_run(logger=logger)
+                target_run = det_run
+                if self.run_time is not None:
+                    t_str = str(self.run_time).lower().strip().rstrip('z')
+                    if 't' in t_str:
+                        target_run = str(self.run_time).replace('.', ':')
+                    elif t_str.isdigit():
+                        run_h = int(t_str)
+                        matching = [r for r in det_runs_list if f"T{run_h:02d}:" in r]
+                        target_run = matching[-1] if matching else f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}T{run_h:02d}:00:00Z"
+                    else:
+                        matching = [r for r in det_runs_list if t_str in r.lower()]
+                        target_run = matching[-1] if matching else str(self.run_time)
+
+                run_dt = datetime.strptime(target_run.replace('.', ':'), "%Y-%m-%dT%H:%M:%SZ")
+                run_hour = run_dt.hour
+                if run_hour in (6, 18):
+                    arome_phys_max = 42
+                elif run_hour == 12:
+                    arome_phys_max = 48
+                else:
+                    arome_phys_max = 51
+
+                eff_max_hours = min(arome_phys_max, max(1, 51 - run_hour))
+
+                # 1a. Déterministe SP1/SP2 (S3 OVH Cloud - ultra-rapide ~15s)
+                download_deterministic_sp1(
                     output_dir=str(self.ram_arome_dir / "raw"),
-                    time_arg=self.run_time,
-                    max_hours=51,
+                    target_run=target_run,
+                    max_hours=eff_max_hours,
                     concurrency=self.threads,
                     logger=logger
                 )
                 if self.stop_event.is_set():
                     return
-                print(f"✓ [AROME] Téléchargement terminé en {time.time() - t0_arome:.1f}s -> Signal AROME_DOWNLOADED émis !", file=sys.__stdout__, flush=True)
-                self._set_event("AROME_DOWNLOADED")
+
+                resolved_key = resolve_api_key()
+
+                # 1b. PE-AROME WCS en tâche de fond : émet AROME_DOWNLOADED dès qu'elle est prête,
+                # permettant à Thread 1 d'enchaîner immédiatement sur le téléchargement IFS !
+                def _bg_pearo_worker():
+                    try:
+                        if resolved_key and not self.stop_event.is_set():
+                            wcs_delay = float(os.getenv("WCS_REQUEST_DELAY", "0.15"))
+                            download_pearo_ensemble_precip(
+                                output_dir=str(self.ram_arome_dir / "raw"),
+                                target_run=target_run,
+                                api_key=resolved_key,
+                                max_hours=min(eff_max_hours, PEARO_MAX_HOURS),
+                                concurrency=min(self.threads, 8),
+                                request_delay=wcs_delay,
+                                logger=logger
+                            )
+                    except Exception as err:
+                        if logger:
+                            logger.warning(f"Avertissement téléchargement PE-AROME : {err}")
+                    finally:
+                        if not self.stop_event.is_set():
+                            print(f"✓ [AROME] Téléchargement terminé en {time.time() - t0_arome:.1f}s -> Signal AROME_DOWNLOADED émis !", file=sys.__stdout__, flush=True)
+                            self._set_event("AROME_DOWNLOADED")
+
+                if resolved_key:
+                    pearo_thread = threading.Thread(target=_bg_pearo_worker, name="PearoDownloaderThread", daemon=True)
+                    pearo_thread.start()
+                else:
+                    print(f"✓ [AROME] Téléchargement déterministe terminé en {time.time() - t0_arome:.1f}s -> Signal AROME_DOWNLOADED émis !", file=sys.__stdout__, flush=True)
+                    self._set_event("AROME_DOWNLOADED")
 
             # 2. Téléchargement & Parsing Streaming IFS au fil de l'eau (Priorité #2)
             if not self.no_ifs and not self.stop_event.is_set():
@@ -808,6 +886,9 @@ class DynamicPipelineOrchestrator:
                 if not self.no_ifs:
                     self._compress_and_cleanup_ifs_medium()
 
+            if pearo_thread is not None and pearo_thread.is_alive():
+                pearo_thread.join(timeout=300)
+
             if not self.stop_event.is_set():
                 print("\n🎉 [THREAD 1 : TÉLÉCHARGEMENTS] Tous les téléchargements sont terminés à 100% !", file=sys.__stdout__, flush=True)
                 self._set_event("ALL_DOWNLOADS_DONE")
@@ -832,16 +913,16 @@ class DynamicPipelineOrchestrator:
                 if self.stop_event.is_set():
                     break
 
-                # 1. Vérifier si toutes les tâches sont finies
-                pending_or_running = [t for t in self.tasks if t.state in [TaskState.PENDING, TaskState.RUNNING]]
+                # 1. Vérifier si toutes les tâches de calcul sont finies
+                pending_or_running = [t for t in self.tasks if not t.is_upload and t.state in [TaskState.PENDING, TaskState.RUNNING]]
                 if not pending_or_running:
                     print("\n🎉 [THREAD 2 : TRAITEMENT] Toutes les tâches de calcul et d'export sont terminées !")
                     break
 
-                # 2. Identifier les tâches prêtes (dont toutes les dépendances sont validées)
+                # 2. Identifier les tâches de calcul prêtes (dont toutes les dépendances sont validées)
                 ready_tasks = []
                 for t in self.tasks:
-                    if t.state == TaskState.PENDING:
+                    if not t.is_upload and t.state == TaskState.PENDING:
                         deps_ok = all(self.events[req].is_set() for req in t.required_events)
                         if deps_ok:
                             ready_tasks.append(t)
@@ -877,6 +958,58 @@ class DynamicPipelineOrchestrator:
                     task_to_run.error = ex
                     self.fatal_error = ex
                     self._trigger_emergency_stop(f"Erreur d'exécution sur '{task_to_run.name}' : {ex}")
+                    break
+
+    # --- THREAD 3 : GESTIONNAIRE D'UPLOAD (CLOUDFLARE R2 EN ARRIÈRE-PLAN DÉDIÉ) ---
+    def _upload_consumer_worker(self):
+        if self.no_upload:
+            return
+
+        print("\n📤 [THREAD 3 : TÉLÉVERSEMENT R2] Démarrage du gestionnaire de transfert Cloudflare R2...", flush=True)
+
+        while not self.stop_event.is_set():
+            task_to_run: Optional[PipelineTask] = None
+
+            with self.condition:
+                if self.stop_event.is_set():
+                    break
+
+                # 1. Vérifier si toutes les tâches d'upload sont finies
+                pending_or_running = [t for t in self.tasks if t.is_upload and t.state in [TaskState.PENDING, TaskState.RUNNING]]
+                if not pending_or_running:
+                    print("\n🎉 [THREAD 3 : TÉLÉVERSEMENT R2] Tous les téléversements Cloudflare R2 sont terminés !", flush=True)
+                    break
+
+                # 2. Identifier les tâches d'upload prêtes
+                ready_tasks = [
+                    t for t in self.tasks
+                    if t.is_upload and t.state == TaskState.PENDING and all(self.events[req].is_set() for req in t.required_events)
+                ]
+
+                if ready_tasks:
+                    ready_tasks.sort(key=lambda x: x.priority)
+                    task_to_run = ready_tasks[0]
+                    task_to_run.state = TaskState.RUNNING
+                else:
+                    self.condition.wait(timeout=1.0)
+                    continue
+
+            # 3. Exécution hors du verrou
+            if task_to_run and not self.stop_event.is_set():
+                print(f"\n▶️ [THREAD 3 : TÉLÉVERSEMENT R2] Démarrage de '{task_to_run.name}'...", flush=True)
+                task_to_run.start_time = time.time()
+                try:
+                    task_to_run.action()
+                    task_to_run.end_time = time.time()
+                    task_to_run.state = TaskState.COMPLETED
+                    print(f"✓ [{task_to_run.name}] Terminé avec succès en {task_to_run.duration}s !", flush=True)
+                    self._set_event(task_to_run.completion_event)
+                except Exception as ex:
+                    task_to_run.end_time = time.time()
+                    task_to_run.state = TaskState.FAILED
+                    task_to_run.error = ex
+                    self.fatal_error = ex
+                    self._trigger_emergency_stop(f"Erreur d'upload sur '{task_to_run.name}' : {ex}")
                     break
 
     def run(self):
@@ -932,15 +1065,17 @@ class DynamicPipelineOrchestrator:
             l.propagate = False
 
         try:
-            # Lancement des deux threads concurrents en mode daemon (pour coupure immédiate en cas de crash)
+            # Lancement des trois flux concurrents en mode daemon (pour coupure immédiate en cas de crash)
             t_download = threading.Thread(target=self._download_producer_worker, name="DownloaderThread", daemon=True)
             t_process = threading.Thread(target=self._processing_consumer_worker, name="ProcessorThread", daemon=True)
+            t_upload = threading.Thread(target=self._upload_consumer_worker, name="UploadWorkerThread", daemon=True)
 
             t_download.start()
             t_process.start()
+            t_upload.start()
 
-            # Attente réactive des deux flux avec coupure instantanée si stop_event est activé
-            while t_download.is_alive() or t_process.is_alive():
+            # Attente réactive des trois flux avec coupure instantanée si stop_event est activé
+            while t_download.is_alive() or t_process.is_alive() or t_upload.is_alive():
                 if self.stop_event.is_set():
                     time.sleep(0.3)
                     break

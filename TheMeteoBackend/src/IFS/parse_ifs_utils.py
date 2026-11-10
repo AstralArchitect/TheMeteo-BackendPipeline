@@ -1037,6 +1037,19 @@ def scan_offsets_in_range(
     return offsets
 
 
+_SHARED_GRIB_POOL: Optional[ThreadPoolExecutor] = None
+_SHARED_GRIB_LOCK = threading.Lock()
+
+
+def get_shared_grib_pool(max_workers: int) -> ThreadPoolExecutor:
+    """Fournit un pool persistant de threads pour le décodage GRIB afin d'éviter le surcoût de spawn/teardown."""
+    global _SHARED_GRIB_POOL
+    with _SHARED_GRIB_LOCK:
+        if _SHARED_GRIB_POOL is None:
+            _SHARED_GRIB_POOL = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="GribDecoderPool")
+        return _SHARED_GRIB_POOL
+
+
 def decode_grib_messages_parallel(
     grib_path: Union[str, Path],
     message_offsets: List[Tuple[int, int]],
@@ -1046,8 +1059,8 @@ def decode_grib_messages_parallel(
     max_workers: Optional[int] = None
 ) -> Dict[str, np.ndarray]:
     """
-    Décode une liste de messages GRIB en parallèle à l'aide d'un ThreadPoolExecutor et de mémoire mappée (mmap).
-    Remplissage direct des tranches [50, n_lat, n_lon] sans copies intermédiaires superflues.
+    Décode une liste de messages GRIB en parallèle à l'aide d'un ThreadPoolExecutor persistant et de mémoire mappée (mmap).
+    Remplissage direct des tranches [50, n_lat, n_lon] sans copies intermédiaires superflues (in-place & zero-copy).
     """
     import eccodes
     if max_workers is None:
@@ -1062,7 +1075,11 @@ def decode_grib_messages_parallel(
             def _worker(item: Tuple[int, int]):
                 pos, length = item
                 try:
-                    gid = eccodes.codes_new_from_message(mm[pos : pos + length])
+                    mv = memoryview(mm)[pos : pos + length]
+                    try:
+                        gid = eccodes.codes_new_from_message(mv)
+                    except (TypeError, ValueError):
+                        gid = eccodes.codes_new_from_message(bytes(mv))
                 except Exception:
                     return
                 if gid is None:
@@ -1102,7 +1119,7 @@ def decode_grib_messages_parallel(
 
                         vals = eccodes.codes_get_values(gid)
                         if sname == 't':
-                            vals = vals - 273.15  # K -> °C
+                            vals -= 273.15  # K -> °C (in-place)
                         if m_idx == 0:
                             var_buffers[key][0] = vals.reshape(n_lat, n_lon).astype(np.float16)
 
@@ -1117,13 +1134,13 @@ def decode_grib_messages_parallel(
 
                         vals = eccodes.codes_get_values(gid)
                         if sname in ['2t', '2d']:
-                            vals = vals - 273.15
+                            vals -= 273.15
                         elif sname == 'msl':
-                            vals = vals / 100.0
+                            vals /= 100.0
                         elif sname in ['tp', 'sf']:
-                            vals = vals * 1000.0
+                            vals *= 1000.0
                         elif sname == 'tcc':
-                            vals = vals * 100.0
+                            vals *= 100.0
 
                         target_m = 0 if eff_members == 1 else m_idx
                         if m_idx < eff_members:
@@ -1132,8 +1149,8 @@ def decode_grib_messages_parallel(
                     eccodes.codes_release(gid)
 
             if len(message_offsets) > 1 and max_workers > 1:
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    list(pool.map(_worker, message_offsets))
+                pool = get_shared_grib_pool(max_workers)
+                list(pool.map(_worker, message_offsets))
             else:
                 for item in message_offsets:
                     _worker(item)
@@ -1366,14 +1383,9 @@ def parse_ifs_stream(
     else:
         ifs_med_dir = Path(ifs_med_dir)
 
-    # 1. Attente de la libération CPU par AROME (gestion du retard au démarrage)
-    if start_event is not None and not start_event.is_set():
-        print("⏳ [IFS Stream Parser] En attente de la libération CPU par AROME (retard au démarrage)...", flush=True)
-        while not start_event.is_set():
-            if stop_event is not None and stop_event.is_set():
-                return None, None
-            start_event.wait(timeout=1.0)
-        print("🚀 [IFS Stream Parser] AROME libéré ! Démarrage du décodage IFS au fil de l'eau...", flush=True)
+    # 1. Traitement streaming réactif : les échéances H+000..H+033 sont de légers fichiers déterministes
+    # (0.5s/pas, très peu de CPU/RAM). On autorise leur décodage immédiat et on ne bloque sur AROME_PARSED
+    # qu'à partir de H+036 (où les fichiers d'ensemble 50 membres nécessitent 100% du CPU).
 
     # 2. Détection du run et de la date de base à partir du premier step disponible (H+00)
     step0_path = coordinator.get_step(0)
@@ -1470,6 +1482,21 @@ def parse_ifs_stream(
     print(f"⚙️ [IFS Stream] Traitement séquentiel de {total_steps} échéances [H+{all_steps[0]:03d}h..H+{all_steps[-1]:03d}h] (Tampon RAM Moyen Terme -> {output_bin_med.name})...", flush=True)
 
     for step in all_steps:
+        # Barrière CPU : avant de traiter les pas d'ensemble lourds (>= H+036, 50 membres),
+        # on attend impérativement qu'AROME ait libéré le CPU
+        if step >= 36 and start_event is not None and not start_event.is_set():
+            print(f"⏳ [IFS Stream Parser] En attente de la libération CPU par AROME avant H+{step:03d} (mode ensemble 50 membres)...", flush=True)
+            while not start_event.is_set():
+                if stop_event is not None and stop_event.is_set():
+                    if short_memmap is not None:
+                        del short_memmap
+                    cum_tp_cache.clear()
+                    coordinator.cleanup()
+                    stream_writer.flush_and_close(discard_only=True)
+                    return None, None
+                start_event.wait(timeout=0.5)
+            print(f"🚀 [IFS Stream Parser] AROME libéré ! Décodage des fichiers d'ensemble IFS au fil de l'eau dès H+{step:03d}...", flush=True)
+
         if stop_event is not None and stop_event.is_set():
             if short_memmap is not None:
                 del short_memmap

@@ -342,7 +342,7 @@ def trigger_global_cooldown(wait_seconds: float, reason: str = "", logger: Optio
                 )
 
 
-def wait_for_wcs_rate_limit(delay: float = 0.5):
+def wait_for_wcs_rate_limit(delay: float = 0.15):
     """
     Garantit un délai strict (ex: 0.5s) entre chaque requête HTTP envoyée à l'API WCS Météo-France,
     et bloque automatiquement tous les threads si un cooldown global (429) est en cours.
@@ -793,7 +793,7 @@ def download_pearo_ensemble_precip(
     steps: Optional[List[int]] = None,
     max_hours: int = PEARO_MAX_HOURS,
     concurrency: int = 4,
-    request_delay: float = 0.5,
+    request_delay: float = 0.15,
     max_retries: int = 5,
     pearo_run_mode: str = "previous",
     logger: Optional[logging.Logger] = None
@@ -938,7 +938,7 @@ def run_arome_download(
     pearo_members: Optional[List[int]] = None,
     pearo_steps: Optional[List[int]] = None,
     pearo_run_mode: str = "previous",
-    delay: float = 0.5,
+    delay: float = float(os.getenv("WCS_REQUEST_DELAY", "0.15")),
     max_retries: int = 5,
     logger=None
 ) -> Dict[str, Any]:
@@ -972,12 +972,16 @@ def run_arome_download(
             matching = [r for r in det_runs_list if t_str in r.lower()]
             target_run = matching[-1] if matching else str(time_arg)
 
-    # Horizon maximal physique d'AROME selon l'heure du run
+    # Horizon maximal physique d'AROME selon l'heure du run (42h à 06z/18z, 48h à 12z, 51h à 00z)
     run_dt = datetime.strptime(target_run.replace('.', ':'), "%Y-%m-%dT%H:%M:%SZ")
     run_hour = run_dt.hour
 
-    # Limite physique AROME : 51h à 00z, 48h à 12z, 42h à 06z/18z
-    arome_phys_max = 51
+    if run_hour in (6, 18):
+        arome_phys_max = 42
+    elif run_hour == 12:
+        arome_phys_max = 48
+    else:
+        arome_phys_max = 51
 
     # L'échéance demandée prend le max possible d'AROME pour s'approcher de J+2 12:00 UTC
     eff_max_hours = min(arome_phys_max, max(1, max_hours - run_hour))
@@ -987,24 +991,27 @@ def run_arome_download(
         f"Portée physique AROME : H+{arome_phys_max:02d} | Horizon demandé : H+{eff_max_hours:02d} ({eff_max_hours+1} pas max)"
     )
 
-    # 2. Téléchargement Déterministe SP1 (Open Data S3)
-    det_result = download_deterministic_sp1(
-        output_dir=output_dir,
-        target_run=target_run,
-        max_hours=eff_max_hours,
-        concurrency=concurrency,
-        logger=logger
-    )
+    resolved_key = resolve_api_key(api_key, api_key_file) if not skip_pearo else None
 
-    # 3. Téléchargement PE-AROME Ensemble WCS (Précipitations pures)
+    # 2 & 3. Téléchargements concurrents Déterministe SP1/SP2 (S3) + PE-AROME (WCS)
+    det_result = None
     pearo_result = None
-    if not skip_pearo:
-        resolved_key = resolve_api_key(api_key, api_key_file)
-        if resolved_key:
-            logger.info("\n" + "=" * 70)
-            logger.info("🌧️  [2/2] Téléchargement PE-AROME Ensemble WCS (Précipitations)...")
-            logger.info("=" * 70)
-            pearo_result = download_pearo_ensemble_precip(
+
+    if resolved_key and not skip_pearo:
+        logger.info("\n" + "=" * 70)
+        logger.info("⚡ [1/2] & [2/2] Téléchargement concurrent Déterministe S3 + PE-AROME WCS...")
+        logger.info("=" * 70)
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="AromeMaster") as pool:
+            fut_det = pool.submit(
+                download_deterministic_sp1,
+                output_dir=output_dir,
+                target_run=target_run,
+                max_hours=eff_max_hours,
+                concurrency=concurrency,
+                logger=logger
+            )
+            fut_pearo = pool.submit(
+                download_pearo_ensemble_precip,
                 output_dir=output_dir,
                 target_run=target_run,
                 api_key=resolved_key,
@@ -1017,7 +1024,17 @@ def run_arome_download(
                 pearo_run_mode=pearo_run_mode,
                 logger=logger
             )
-        else:
+            det_result = fut_det.result()
+            pearo_result = fut_pearo.result()
+    else:
+        det_result = download_deterministic_sp1(
+            output_dir=output_dir,
+            target_run=target_run,
+            max_hours=eff_max_hours,
+            concurrency=concurrency,
+            logger=logger
+        )
+        if not skip_pearo:
             logger.info("ℹ️ Aucune clé API Météo-France disponible (METEOFRANCE_API_KEY). Téléchargement PE-AROME omis (mode déterministe autonome).")
 
     elapsed_sec = time.time() - start_time

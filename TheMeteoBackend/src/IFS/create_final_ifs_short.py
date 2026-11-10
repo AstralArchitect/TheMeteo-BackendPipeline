@@ -18,6 +18,7 @@ import time
 import json
 import struct
 import multiprocessing as mp
+import threading
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 import numpy as np
@@ -741,15 +742,23 @@ def create_final_ifs_short_bin(
     del chunk_mat_72, chunk_bin_out, latest_raw
     gc.collect()
 
-    # 5. Sauvegarde ultra-rapide de l'historique compact (zstd level=1, ~2s)
-    save_short_term_history(
-        model_name="ifs_short",
-        mat_72=hist_compact,
-        timestamps_72=timestamps_hist,
-        cutoff_ts=base_window_ts_utc,
-        time_axis=0,
-        max_history_hours=MAX_HIST_KEEP
-    )
+    # 5. Sauvegarde ultra-rapide de l'historique compact en tâche de fond (zstd multithreadé, sans bloquer le binaire)
+    def _bg_save_ifs_hist(arr):
+        try:
+            save_short_term_history(
+                model_name="ifs_short",
+                mat_72=arr,
+                timestamps_72=timestamps_hist,
+                cutoff_ts=base_window_ts_utc,
+                time_axis=0,
+                max_history_hours=MAX_HIST_KEEP
+            )
+        finally:
+            del arr
+            gc.collect()
+
+    t_hist = threading.Thread(target=_bg_save_ifs_hist, args=(hist_compact,), name="IFSShortHistSaverThread", daemon=True)
+    t_hist.start()
     del hist_compact
     gc.collect()
 

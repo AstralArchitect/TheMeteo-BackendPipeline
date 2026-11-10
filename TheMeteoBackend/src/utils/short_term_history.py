@@ -530,7 +530,7 @@ def save_short_term_history(
         stream = NonContiguousNpyStream(mat_72, valid_indices, time_axis=time_axis, batch_lats=32, compact=True)
         meta_bytes = json.dumps(meta_dict, indent=2, ensure_ascii=False).encode("utf-8")
 
-        threads_count = min(4, os.cpu_count() or 4)
+        threads_count = min(12, os.cpu_count() or 4)
         cctx = zstd.ZstdCompressor(level=1, threads=threads_count)
         with open(tmp_archive_path, "wb", buffering=8 * 1024 * 1024) as f_out:
             with cctx.stream_writer(f_out, closefd=False) as zwriter:
