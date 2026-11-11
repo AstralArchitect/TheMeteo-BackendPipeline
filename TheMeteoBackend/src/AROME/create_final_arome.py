@@ -18,9 +18,13 @@ import time
 import json
 import struct
 import multiprocessing as mp
+import threading
+from typing import Optional, Dict, Any, List, Tuple
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 import numpy as np
+
+_AROME_HIST_THREAD: Optional[threading.Thread] = None
 
 try:
     from src.utils.short_term_history import (
@@ -715,15 +719,17 @@ def assemble_72h_matrix(
                     if np.any(bad_still):
                         mat_72['pressure'][:, :, h] = np.where(bad_still, 1013.25, mat_72['pressure'][:, :, h])
 
-    # 7. Sauvegarde de l'historique court terme AROME mis à jour (élimination stricte < H00z - 12h)
+    # 7. Sauvegarde de l'historique court terme AROME en tâche de fond (zstd multithreadé, sans bloquer le binaire)
     timestamps_72 = [base_window_ts_utc + (h * 3600) for h in range(TARGET_WINDOW_HOURS)]
-    save_short_term_history(
-        model_name="arome",
-        mat_72=mat_72,
-        timestamps_72=timestamps_72,
-        cutoff_ts=base_window_ts_utc,
-        time_axis=2
+    global _AROME_HIST_THREAD
+    _AROME_HIST_THREAD = threading.Thread(
+        target=save_short_term_history,
+        args=("arome", mat_72, timestamps_72, base_window_ts_utc),
+        kwargs={"time_axis": 2},
+        name="AromeHistSaverThread",
+        daemon=True
     )
+    _AROME_HIST_THREAD.start()
 
     reference_00z_ts = int(day0_midnight_utc.timestamp())
     if in_memory_data is not None or temp_72_path is None:
@@ -961,6 +967,11 @@ def create_final_arome_bin(
     except Exception as e:
         print(f"  ⚠️ Avertissement lors de la validation Protobuf : {e}")
     print("-" * 88 + "\n")
+
+    # Synchronisation de la sauvegarde d'historique en tâche de fond avant clôture
+    global _AROME_HIST_THREAD
+    if _AROME_HIST_THREAD is not None and _AROME_HIST_THREAD.is_alive():
+        _AROME_HIST_THREAD.join(timeout=30)
 
     elapsed = time.time() - t_start
     print("=" * 88)

@@ -121,8 +121,8 @@ def upload_file_to_r2(
     s3_key: str,
     content_type: str = "application/octet-stream",
     cache_control: str = "public, max-age=300, stale-while-revalidate=60",
-    multipart_chunksize_mb: int = 128,
-    max_concurrency: int = 10
+    multipart_chunksize_mb: int = 64,
+    max_concurrency: int = 6
 ):
     """Téléverse un fichier avec gestion multipart et affichage de progression."""
     from boto3.s3.transfer import TransferConfig
@@ -176,8 +176,8 @@ def run_r2_upload(
 
     bucket_name = os.getenv("R2_BUCKET_NAME", "themeteo-data")
     public_domain = os.getenv("R2_PUBLIC_DOMAIN", "").rstrip("/")
-    max_concurrency = int(os.getenv("R2_MAX_CONCURRENCY", "10"))
-    chunksize_mb = int(os.getenv("R2_MULTIPART_CHUNKSIZE_MB", "128"))
+    max_concurrency = int(os.getenv("R2_MAX_CONCURRENCY", "6"))
+    chunksize_mb = int(os.getenv("R2_MULTIPART_CHUNKSIZE_MB", "64"))
 
     print("=" * 88)
     print("🚀 THEMETEO — TÉLÉVERSEMENT VERS CLOUDFLARE R2")
