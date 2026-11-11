@@ -447,7 +447,7 @@ if HAS_NUMBA:
     @nb.njit(inline='always')
     def write_long_term_scenario_numba(buf, y, off, scen):
         buf[y, off] = 0x22
-        buf[y, off + 1] = 0x8F
+        buf[y, off + 1] = 0x80
         buf[y, off + 2] = 0x01
         off += 3
         
@@ -463,7 +463,7 @@ if HAS_NUMBA:
         off += 2
         
         buf[y, off] = 0x1A
-        buf[y, off + 1] = 0x48
+        buf[y, off + 1] = 0x40
         off += 2
         
         if is_valid:
@@ -475,14 +475,13 @@ if HAS_NUMBA:
             for k in range(4): off = _write_f16_le(buf, y, off, scen.wind_gust_speed[k])
             for k in range(4): off = _write_f16_le(buf, y, off, scen.wind_gust_speed_p90[k])
             for k in range(4): off = _write_f16_le(buf, y, off, round_precip_numba(scen.precipitation[k]))
-            for k in range(4): off = _write_f16_le(buf, y, off, scen.visibility[k])
         else:
-            for _ in range(72):
+            for _ in range(64):
                 buf[y, off] = 0
                 off += 1
                 
         buf[y, off] = 0x22
-        buf[y, off + 1] = 0x3C
+        buf[y, off + 1] = 0x30
         off += 2
         
         if is_valid:
@@ -508,20 +507,19 @@ if HAS_NUMBA:
             off += 4
             for k in range(4): buf[y, off + k] = to_press_u8(scen.pressure_p90[k])
             off += 4
-            for k in range(4): buf[y, off + k] = to_i8(scen.relative_humidity_p10[k])
-            off += 4
-            for k in range(4): buf[y, off + k] = to_i8(scen.relative_humidity[k])
-            off += 4
-            for k in range(4): buf[y, off + k] = to_i8(scen.relative_humidity_p90[k])
-            off += 4
             for k in range(4): buf[y, off + k] = to_i8(scen.precipitation_probability[k])
             off += 4
             for k in range(4): buf[y, off + k] = to_i8(scen.total_cloud_cover[k])
             off += 4
         else:
-            for _ in range(60):
+            for _ in range(48):
                 buf[y, off] = 0
                 off += 1
+
+        buf[y, off] = 0x2D
+        off += 1
+        precip_s = float(scen.precipitation_sum) if is_valid else 0.0
+        off = _write_f32_le(buf, y, off, precip_s)
                 
         return off
 
@@ -565,6 +563,13 @@ if HAS_NUMBA:
                     s = med_arr[s_idx, y, x]
                     h_off = hour_offsets[s_idx]
                     off = write_medium_step_numba(out, y, off, s, h_off)
+
+                # Tag 6: medium_term_daily_precipitation (repeated float, packed -> 30 octets)
+                out[y, off] = 0x32
+                out[y, off + 1] = 0x1C
+                for b in range(28):
+                    out[y, off + 2 + b] = 0
+                off += 30
                     
                 # Long term days (Tag 5 repeated)
                 if has_aifs:
@@ -577,7 +582,7 @@ if HAS_NUMBA:
                         is_entire = bool(max_step <= 360)
                         
                         out[y, off] = 0x2A
-                        out[y, off + 1] = 0xC0
+                        out[y, off + 1] = 0x93
                         out[y, off + 2] = 0x03
                         off += 3
                         

@@ -41,9 +41,9 @@ TOTAL_POINTS = N_LAT_IFS * N_LON_IFS  # 1 038 240
 HEADER_SIZE = 16  # 0x0D + lat_f32 (4) + 0x15 + lon_f32 (4) + 0x18 + ts_varint (5)
 
 # Tailles des sections Protobuf (fixes et déterministes)
-AIFS_DAY_SIZE = 466   # Taille exacte d'un jour AIFS (3 scénarios x 151o + en-tête jour 13o)
+AIFS_DAY_SIZE = 406   # Taille exacte d'un jour AIFS (3 scénarios x 131o + en-tête jour 13o)
 AIFS_TOTAL_DAYS = 7
-AIFS_TOTAL_SIZE = AIFS_DAY_SIZE * AIFS_TOTAL_DAYS  # 3 262 octets
+AIFS_TOTAL_SIZE = AIFS_DAY_SIZE * AIFS_TOTAL_DAYS  # 2 842 octets
 
 
 def encode_zigzag32(n: int) -> int:
@@ -166,13 +166,13 @@ if HAS_NUMBA:
         bytes_i8_raw,
         precip_sum_raw
     ):
-        """Injecte les 466 octets du jour AIFS pour les 1440 points d'une latitude y en parallèle."""
+        """Injecte les 406 octets du jour AIFS pour les 1440 points d'une latitude y en parallèle."""
         y_base_idx = y * nx
         for x in nb.prange(nx):
             pt_idx = y_base_idx + x
             dest = pt_idx * pt_size + aifs_day_rel_offset
 
-            # 11 octets fixes du jour (Tag 5 + len 463 + Tag 1 day_num + Tag 2 day_ts_utc)
+            # 11 octets fixes du jour (Tag 5 + len 403 + Tag 1 day_num + Tag 2 day_ts_utc)
             for b in range(11):
                 mmap_buf[dest + b] = day_prefix_arr[b]
 
@@ -180,12 +180,12 @@ if HAS_NUMBA:
             mmap_buf[dest + 11] = 0x18
             mmap_buf[dest + 12] = is_entire_u8[x]
 
-            # 3 scénarios de 151 octets chacun (453 octets)
+            # 3 scénarios de 131 octets chacun (393 octets)
             for sc in range(3):
-                sc_off = dest + 13 + sc * 151
-                # Tag 4 + len 148 (0x94, 0x01)
+                sc_off = dest + 13 + sc * 131
+                # Tag 4 + len 128 (0x80, 0x01)
                 mmap_buf[sc_off] = 0x22
-                mmap_buf[sc_off + 1] = 0x94
+                mmap_buf[sc_off + 1] = 0x80
                 mmap_buf[sc_off + 2] = 0x01
 
                 # Tag 1: probability (float32, 5 octets)
@@ -197,22 +197,22 @@ if HAS_NUMBA:
                 mmap_buf[sc_off + 8] = 0x10
                 mmap_buf[sc_off + 9] = valid_u8[x, sc]
 
-                # Tag 3: packed_floats_f16 (72 octets + 2 octets tag/len = 74 octets)
+                # Tag 3: packed_floats_f16 (64 octets + 2 octets tag/len = 66 octets)
                 mmap_buf[sc_off + 10] = 0x1A
-                mmap_buf[sc_off + 11] = 0x48
-                for b in range(72):
+                mmap_buf[sc_off + 11] = 0x40
+                for b in range(64):
                     mmap_buf[sc_off + 12 + b] = floats_f16_raw[x, sc, b]
 
-                # Tag 4: packed_bytes_i8 (60 octets + 2 octets tag/len = 62 octets)
-                mmap_buf[sc_off + 84] = 0x22
-                mmap_buf[sc_off + 85] = 0x3C
-                for b in range(60):
-                    mmap_buf[sc_off + 86 + b] = bytes_i8_raw[x, sc, b]
+                # Tag 4: packed_bytes_i8 (48 octets + 2 octets tag/len = 50 octets)
+                mmap_buf[sc_off + 76] = 0x22
+                mmap_buf[sc_off + 77] = 0x30
+                for b in range(48):
+                    mmap_buf[sc_off + 78 + b] = bytes_i8_raw[x, sc, b]
 
                 # Tag 5: precipitation_sum (float32, 5 octets: 1 byte tag 0x2D + 4 bytes float32)
-                mmap_buf[sc_off + 146] = 0x2D
+                mmap_buf[sc_off + 126] = 0x2D
                 for b in range(4):
-                    mmap_buf[sc_off + 147 + b] = precip_sum_raw[x, sc, b]
+                    mmap_buf[sc_off + 127 + b] = precip_sum_raw[x, sc, b]
 else:
     def _inject_medium_step_kernel(
         mmap_buf,
@@ -303,22 +303,22 @@ else:
             mmap_buf[dest + 11] = 0x18
             mmap_buf[dest + 12] = is_entire_u8[x]
             for sc in range(3):
-                sc_off = dest + 13 + sc * 151
+                sc_off = dest + 13 + sc * 131
                 mmap_buf[sc_off] = 0x22
-                mmap_buf[sc_off + 1] = 0x94
+                mmap_buf[sc_off + 1] = 0x80
                 mmap_buf[sc_off + 2] = 0x01
                 mmap_buf[sc_off + 3] = 0x0D
                 mmap_buf[sc_off + 4 : sc_off + 8] = probs_raw[x, sc]
                 mmap_buf[sc_off + 8] = 0x10
                 mmap_buf[sc_off + 9] = valid_u8[x, sc]
                 mmap_buf[sc_off + 10] = 0x1A
-                mmap_buf[sc_off + 11] = 0x48
-                mmap_buf[sc_off + 12 : sc_off + 84] = floats_f16_raw[x, sc]
-                mmap_buf[sc_off + 84] = 0x22
-                mmap_buf[sc_off + 85] = 0x3C
-                mmap_buf[sc_off + 86 : sc_off + 146] = bytes_i8_raw[x, sc]
-                mmap_buf[sc_off + 146] = 0x2D
-                mmap_buf[sc_off + 147 : sc_off + 151] = precip_sum_raw[x, sc]
+                mmap_buf[sc_off + 11] = 0x40
+                mmap_buf[sc_off + 12 : sc_off + 76] = floats_f16_raw[x, sc]
+                mmap_buf[sc_off + 76] = 0x22
+                mmap_buf[sc_off + 77] = 0x30
+                mmap_buf[sc_off + 78 : sc_off + 126] = bytes_i8_raw[x, sc]
+                mmap_buf[sc_off + 126] = 0x2D
+                mmap_buf[sc_off + 127 : sc_off + 131] = precip_sum_raw[x, sc]
 
 
 # ==============================================================================
@@ -340,7 +340,7 @@ def _drop_os_page_cache(fd: int, offset: int = 0, length: int = 0):
 def ensure_extended_bin_file_initialized(
     output_bin_path: Union[str, Path],
     reference_00z_ts: int,
-    point_byte_size: int = 5863
+    point_byte_size: int = 5443
 ) -> Path:
     """
     Vérifie que 'global_extended_forecast.bin' existe à la bonne taille avec ses en-têtes initialisés.
@@ -409,7 +409,7 @@ def ensure_extended_bin_file_initialized(
 def open_or_init_extended_bin_mmap(
     output_bin_path: Union[str, Path],
     reference_00z_ts: int,
-    point_byte_size: int = 5863
+    point_byte_size: int = 5443
 ) -> np.memmap:
     """
     Ouvre (ou pré-alloue et initialise les en-têtes si absent) le fichier binaire étendu
@@ -442,12 +442,12 @@ def inject_aifs_lat_day_into_file(
     floats_f32: np.ndarray,
     bytes_i8_u8: np.ndarray,
     precip_sum_f32: np.ndarray,
-    point_byte_size: int = 5863,
+    point_byte_size: int = 5443,
     aifs_rel_offset: int = 2601
 ):
     """
-    Injecte directement les 466 octets Protobuf des 1440 points d'une latitude y
-    pour le jour d_idx (J+8..J+14) par lecture/modification/écriture séquentielle de la ligne (8.40 Mo),
+    Injecte directement les 406 octets Protobuf des 1440 points d'une latitude y
+    pour le jour d_idx (J+8..J+14) par lecture/modification/écriture séquentielle de la ligne,
     sans mmap global de 6.05 Go ni fichier .npy intermédiaire.
     """
     row_byte_len = N_LON_IFS * int(point_byte_size)
@@ -490,11 +490,11 @@ def inject_aifs_lat_day_into_mmap(
     floats_f32: np.ndarray,
     bytes_i8_u8: np.ndarray,
     precip_sum_f32: np.ndarray,
-    point_byte_size: int = 5863,
+    point_byte_size: int = 5443,
     aifs_rel_offset: int = 2601
 ):
     """
-    Injecte directement les 466 octets Protobuf de chaque point (y, x) d'une latitude y
+    Injecte directement les 406 octets Protobuf de chaque point (y, x) d'une latitude y
     pour le jour d_idx (J+8..J+14) à son offset exact dans 'global_extended_forecast.bin'.
     Aucun fichier .npy intermédiaire n'est utilisé.
     """
@@ -502,12 +502,12 @@ def inject_aifs_lat_day_into_mmap(
     if len(ts_varint) < 5:
         ts_varint = ts_varint + bytes(5 - len(ts_varint))
 
-    # 11 octets fixes du jour : 0x2A, 0xCF, 0x03 (Tag 5 + len 463) + 0x08, day_num (Tag 1) + 0x10 + 5B varint (Tag 2)
-    day_prefix = bytes([0x2A, 0xCF, 0x03, 0x08, day_num & 0x7F, 0x10]) + ts_varint[:5]
+    # 11 octets fixes du jour : 0x2A, 0x93, 0x03 (Tag 5 + len 403) + 0x08, day_num (Tag 1) + 0x10 + 5B varint (Tag 2)
+    day_prefix = bytes([0x2A, 0x93, 0x03, 0x08, day_num & 0x7F, 0x10]) + ts_varint[:5]
     day_prefix_arr = np.frombuffer(day_prefix, dtype=np.uint8)
 
     probs_raw = np.ascontiguousarray(probs_f32, dtype='<f4').view(np.uint8).reshape((N_LON_IFS, 3, 4))
-    floats_f16_raw = np.ascontiguousarray(floats_f32, dtype='<e').view(np.uint8).reshape((N_LON_IFS, 3, 72))
+    floats_f16_raw = np.ascontiguousarray(floats_f32, dtype='<e').view(np.uint8).reshape((N_LON_IFS, 3, 64))
     precip_sum_raw = np.ascontiguousarray(precip_sum_f32, dtype='<f4').view(np.uint8).reshape((N_LON_IFS, 3, 4))
     aifs_day_rel_offset = aifs_rel_offset + d_idx * AIFS_DAY_SIZE
 
@@ -617,7 +617,7 @@ class ExtendedStreamWriter:
         self.aifs_rel_offset = self.medium_total_size
 
         if self.has_aifs:
-            self.point_byte_size = self.medium_total_size + AIFS_TOTAL_SIZE  # 2 601 + 3 262 = 5 863 octets
+            self.point_byte_size = self.medium_total_size + AIFS_TOTAL_SIZE  # 2 601 + 2 842 = 5 443 octets
         else:
             self.point_byte_size = self.medium_total_size  # 2 601 octets
 
@@ -862,7 +862,7 @@ class ExtendedStreamWriter:
         aifs_npy_path: Union[str, Path],
         reference_00z_ts: int,
         run_hour: int,
-        point_byte_size: int = 5863,
+        point_byte_size: int = 5443,
         aifs_rel_offset: int = 2601,
         num_proc: Optional[int] = None
     ):

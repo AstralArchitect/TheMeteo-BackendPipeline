@@ -60,9 +60,6 @@ except ImportError:
             ('apparent_temperature_p10', np.float32, (4,)),
             ('apparent_temperature', np.float32, (4,)),
             ('apparent_temperature_p90', np.float32, (4,)),
-            ('relative_humidity_p10', np.float32, (4,)),
-            ('relative_humidity', np.float32, (4,)),
-            ('relative_humidity_p90', np.float32, (4,)),
             ('pressure_p10', np.float32, (4,)),
             ('pressure', np.float32, (4,)),
             ('pressure_p90', np.float32, (4,)),
@@ -75,7 +72,6 @@ except ImportError:
             ('wind_gust_speed_p90', np.float32, (4,)),
             ('precipitation', np.float32, (4,)),
             ('precipitation_probability', np.float32, (4,)),
-            ('visibility', np.float32, (4,)),
             ('total_cloud_cover', np.float32, (4,)),
             ('wmo_code', np.int32, (4,)),
             ('precipitation_sum', np.float32),
@@ -192,7 +188,7 @@ def serialize_medium_step_fast(s: np.ndarray, hour_offset: int) -> bytes:
 AIFS_FLOAT_VARS = [
     'wind_speed_p10', 'wind_speed', 'wind_speed_p90', 'wind_direction',
     'wind_gust_speed_p10', 'wind_gust_speed', 'wind_gust_speed_p90',
-    'precipitation', 'visibility'
+    'precipitation'
 ]
 
 AIFS_TEMP_VARS = [
@@ -205,13 +201,12 @@ AIFS_PRESS_VARS = [
 ]
 
 AIFS_PCT_VARS = [
-    'relative_humidity_p10', 'relative_humidity', 'relative_humidity_p90',
     'precipitation_probability', 'total_cloud_cover'
 ]
 
 
 def serialize_long_term_scenario_fast(scen: np.ndarray) -> bytes:
-    """Sérialise un LongTermScenario (9 floats f16 x 4 pas + 15 variables quantisées i8 x 4 pas) à taille 100% constante."""
+    """Sérialise un LongTermScenario (8 floats f16 x 4 pas + 12 variables quantisées i8 x 4 pas) à taille 100% constante."""
     prob = float(scen['probability']) if 'probability' in scen.dtype.names else 0.0
     is_valid = bool(prob > 0.0)
 
@@ -221,7 +216,7 @@ def serialize_long_term_scenario_fast(scen: np.ndarray) -> bytes:
     # Tag 2: is_valid (bool) -> 0x10 + (0x01 if is_valid else 0x00)
     body.extend(b"\x10\x01" if is_valid else b"\x10\x00")
 
-    # Tag 3: packed_floats_f16 (bytes, 9 vars x 4 pas = 36 floats16 = 72 octets) -> (3<<3)|2 = 0x1A, len = 72 (0x48)
+    # Tag 3: packed_floats_f16 (bytes, 8 vars x 4 pas = 32 floats16 = 64 octets) -> (3<<3)|2 = 0x1A, len = 64 (0x40)
     if is_valid:
         f_vecs = []
         for vname in AIFS_FLOAT_VARS:
@@ -235,14 +230,14 @@ def serialize_long_term_scenario_fast(scen: np.ndarray) -> bytes:
                 f_vecs.append(np.zeros(4, dtype='<e'))
         packed_f16 = np.concatenate(f_vecs).tobytes()
     else:
-        packed_f16 = np.zeros(36, dtype='<e').tobytes()
-    body.extend(b"\x1a\x48" + packed_f16)
+        packed_f16 = np.zeros(32, dtype='<e').tobytes()
+    body.extend(b"\x1a\x40" + packed_f16)
 
-    # Tag 4: packed_bytes_i8 (bytes, 15 vars x 4 pas = 60 octets) -> (4<<3)|2 = 0x22, len = 60 (0x3C)
+    # Tag 4: packed_bytes_i8 (bytes, 12 vars x 4 pas = 48 octets) -> (4<<3)|2 = 0x22, len = 48 (0x30)
     #  0: wmo_code (4 octets uint8, 0..99, 255 si indisponible)
     #  1..6: 6 températures (24 octets int8 signé, pas de 1°C, -128..+127°C)
     #  7..9: 3 pressions (12 octets uint8 non signé, P - 850, 850..1105 hPa)
-    # 10..14: 5 pourcentages (20 octets int8, 0..100%, -1 si NaN)
+    # 10..11: 2 pourcentages (8 octets int8, 0..100%, -1 si NaN) : pop, total_cloud_cover
     if is_valid:
         b_vecs = []
 
@@ -281,7 +276,7 @@ def serialize_long_term_scenario_fast(scen: np.ndarray) -> bytes:
             else:
                 b_vecs.append(np.zeros(4, dtype=np.uint8))
 
-        # 10..14: pourcentages (5 x 4 = 20 int8)
+        # 10..11: pourcentages (2 x 4 = 8 int8)
         for vname in AIFS_PCT_VARS:
             if vname in scen.dtype.names:
                 arr = np.asarray(scen[vname])
@@ -293,9 +288,9 @@ def serialize_long_term_scenario_fast(scen: np.ndarray) -> bytes:
 
         packed_i8 = b"".join(v.tobytes() for v in b_vecs)
     else:
-        packed_i8 = bytes(60)
+        packed_i8 = bytes(48)
 
-    body.extend(b"\x22\x3c" + packed_i8)
+    body.extend(b"\x22\x30" + packed_i8)
 
     # Tag 5: precipitation_sum (float) -> 0x2D
     precip_sum = float(scen['precipitation_sum']) if ('precipitation_sum' in scen.dtype.names and is_valid) else 0.0
@@ -671,7 +666,7 @@ def create_final_extended_bin(
                     print(f"🧹 [AIFS Long Terme] Matrice {Path(aifs_npy_path).name} supprimée immédiatement de la RAM tmpfs.", flush=True)
                 except Exception:
                     pass
-        elif point_byte_size >= 5863:
+        elif point_byte_size >= 5443:
             with open(output_bin, "rb") as f_chk:
                 f_chk.seek(2601)
                 tag_b = f_chk.read(1)
@@ -843,8 +838,8 @@ def _export_meta_and_validate(
     total_points = N_LAT_IFS * N_LON_IFS
     export_metadata = {
         "format": "themeteo_binary_v1",
-        "version": 2,
-        "format_version": 2,
+        "version": 3,
+        "format_version": 3,
         "aifs_steps_per_day": 4,
         "model": "extended_forecast",
         "domain": "global",

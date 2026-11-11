@@ -12,7 +12,7 @@ Architecture Optimisée (Zéro fichier .npy intermédiaire, Zéro découpage sur
        - Séparation stricte des membres pluvieux (mm/h >= 0.1) dans un scénario dédié.
        - Clustering hiérarchique de Ward (fast_ward) sur les membres secs du point seul.
   5. Injection directe par offsets déterministes dans 'global_extended_forecast.bin' :
-       - Offset exact = (y * 1440 + x) * 5863 + 2601 + d_idx * 466.
+       - Offset exact = (y * 1440 + x) * 5443 + 2601 + d_idx * 406.
        - Élimine 100% des fichiers .npy intermédiaires (~14.4 Go d'écritures tmpfs supprimés).
   6. Libération immédiate de la RAM des échéances qui ne sont plus utilisées par les journées suivantes.
 """
@@ -62,9 +62,6 @@ SCENARIO_DTYPE = np.dtype([
     ('apparent_temperature_p10', np.float32, (N_STEPS_DAY,)),
     ('apparent_temperature', np.float32, (N_STEPS_DAY,)),
     ('apparent_temperature_p90', np.float32, (N_STEPS_DAY,)),
-    ('relative_humidity_p10', np.float32, (N_STEPS_DAY,)),
-    ('relative_humidity', np.float32, (N_STEPS_DAY,)),
-    ('relative_humidity_p90', np.float32, (N_STEPS_DAY,)),
     ('pressure_p10', np.float32, (N_STEPS_DAY,)),
     ('pressure', np.float32, (N_STEPS_DAY,)),
     ('pressure_p90', np.float32, (N_STEPS_DAY,)),
@@ -77,7 +74,6 @@ SCENARIO_DTYPE = np.dtype([
     ('wind_gust_speed_p90', np.float32, (N_STEPS_DAY,)),
     ('precipitation', np.float32, (N_STEPS_DAY,)),
     ('precipitation_probability', np.float32, (N_STEPS_DAY,)),
-    ('visibility', np.float32, (N_STEPS_DAY,)),
     ('total_cloud_cover', np.float32, (N_STEPS_DAY,)),
     ('wmo_code', np.int32, (N_STEPS_DAY,)),
     ('precipitation_sum', np.float32),
@@ -314,7 +310,6 @@ if HAS_NUMBA:
             # Tableaux locaux du point x uniquement : (4 pas, 50 membres)
             t_c = np.empty((4, 50), dtype=np.float32)
             at = np.empty((4, 50), dtype=np.float32)
-            rh = np.empty((4, 50), dtype=np.float32)
             msl = np.empty((4, 50), dtype=np.float32)
             wspd = np.empty((4, 50), dtype=np.float32)
             gust = np.empty((4, 50), dtype=np.float32)
@@ -322,7 +317,6 @@ if HAS_NUMBA:
             v = np.empty((4, 50), dtype=np.float32)
             tp = np.empty((4, 50), dtype=np.float32)
             tcc = np.empty((4, 50), dtype=np.float32)
-            vis = np.empty((4, 50), dtype=np.float32)
             feats = np.empty((50, 12), dtype=np.float32)
 
             for t in range(4):
@@ -355,21 +349,8 @@ if HAS_NUMBA:
                     e_vap = (rh_val / 100.0) * 6.105 * np.exp((17.27 * tc_val) / (237.7 + tc_val))
                     at_val = tc_val + 0.33 * e_vap - 0.70 * w_val - 4.0
 
-                    rh_clamp = rh_val if rh_val >= 50.0 else 50.0
-                    tp_clamp = tp_val if tp_val <= 50.0 else 50.0
-                    if tp_clamp < 0.0:
-                        tp_clamp = 0.0
-                    vis_rh = 50000.0 * np.exp(-0.035 * rh_clamp)
-                    vis_p = 30000.0 / (1.0 + 2.5 * tp_clamp)
-                    vis_val = vis_rh if vis_rh < vis_p else vis_p
-                    if vis_val < 50.0:
-                        vis_val = 50.0
-                    elif vis_val > 50000.0:
-                        vis_val = 50000.0
-
                     t_c[t, m] = tc_val
                     at[t, m] = at_val
-                    rh[t, m] = rh_val
                     msl[t, m] = msl_val
                     wspd[t, m] = w_val
                     gust[t, m] = g_val
@@ -377,7 +358,6 @@ if HAS_NUMBA:
                     v[t, m] = v_val
                     tp[t, m] = tp_val
                     tcc[t, m] = tcc_val
-                    vis[t, m] = vis_val
 
                     feats[m, t] = tc_val
                     feats[m, 4 + t] = msl_val
@@ -493,9 +473,9 @@ if HAS_NUMBA:
                 out_probs[x, sc] = 0.0
                 out_valid[x, sc] = 0
                 out_precip_sum[x, sc] = 0.0
-                for f_i in range(36):
+                for f_i in range(32):
                     out_floats[x, sc, f_i] = 0.0
-                for b_i in range(60):
+                for b_i in range(48):
                     out_bytes[x, sc, b_i] = 0
 
             # Calcul des centiles et encodage pour chaque scénario actif
@@ -541,13 +521,11 @@ if HAS_NUMBA:
 
                 buf_t = np.empty(M, dtype=np.float32)
                 buf_at = np.empty(M, dtype=np.float32)
-                buf_rh = np.empty(M, dtype=np.float32)
                 buf_p = np.empty(M, dtype=np.float32)
                 buf_w = np.empty(M, dtype=np.float32)
                 buf_g = np.empty(M, dtype=np.float32)
                 buf_u = np.empty(M, dtype=np.float32)
                 buf_v = np.empty(M, dtype=np.float32)
-                buf_vis = np.empty(M, dtype=np.float32)
                 buf_tcc = np.empty(M, dtype=np.float32)
                 buf_tp = np.empty(M, dtype=np.float32)
 
@@ -556,35 +534,29 @@ if HAS_NUMBA:
                         m_idx = group_members[g_id, k]
                         buf_t[k] = t_c[t, m_idx]
                         buf_at[k] = at[t, m_idx]
-                        buf_rh[k] = rh[t, m_idx]
                         buf_p[k] = msl[t, m_idx]
                         buf_w[k] = wspd[t, m_idx]
                         buf_g[k] = gust[t, m_idx]
                         buf_u[k] = u[t, m_idx]
                         buf_v[k] = v[t, m_idx]
-                        buf_vis[k] = vis[t, m_idx]
                         buf_tcc[k] = tcc[t, m_idx]
                         buf_tp[k] = tp[t, m_idx]
 
                     buf_t.sort()
                     buf_at.sort()
-                    buf_rh.sort()
                     buf_p.sort()
                     buf_w.sort()
                     buf_g.sort()
                     buf_u.sort()
                     buf_v.sort()
-                    buf_vis.sort()
                     buf_tcc.sort()
 
                     t_p10, t_p50, t_p90 = buf_t[i10], buf_t[i50], buf_t[i90]
                     at_p10, at_p50, at_p90 = buf_at[i10], buf_at[i50], buf_at[i90]
-                    rh_p10, rh_p50, rh_p90 = buf_rh[i10], buf_rh[i50], buf_rh[i90]
                     p_p10, p_p50, p_p90 = buf_p[i10], buf_p[i50], buf_p[i90]
                     w_p10, w_p50, w_p90 = buf_w[i10], buf_w[i50], buf_w[i90]
                     g_p10, g_p50, g_p90 = buf_g[i10], buf_g[i50], buf_g[i90]
                     u_p50, v_p50 = buf_u[i50], buf_v[i50]
-                    vis_p50 = buf_vis[i50]
                     tcc_p50 = buf_tcc[i50]
 
                     wdir = (np.degrees(np.arctan2(-u_p50, -v_p50)) + 360.0) % 360.0
@@ -613,9 +585,9 @@ if HAS_NUMBA:
                     # Règle globale : si précipitation > 2.0 mm, arrondi à l'unité
                     precip_encoded = np.round(precip_val) if precip_val > 2.0 else precip_val
 
-                    # 9 variables Float16 x 4 pas = 36 floats :
+                    # 8 variables Float16 x 4 pas = 32 floats :
                     # [wind_speed_p10, wind_speed, wind_speed_p90, wind_direction,
-                    #  wind_gust_speed_p10, wind_gust_speed, wind_gust_speed_p90, precipitation, visibility]
+                    #  wind_gust_speed_p10, wind_gust_speed, wind_gust_speed_p90, precipitation]
                     out_floats[x, sc_out, 0 + t] = w_p10
                     out_floats[x, sc_out, 4 + t] = w_p50
                     out_floats[x, sc_out, 8 + t] = w_p90
@@ -624,13 +596,12 @@ if HAS_NUMBA:
                     out_floats[x, sc_out, 20 + t] = g_p50
                     out_floats[x, sc_out, 24 + t] = g_p90
                     out_floats[x, sc_out, 28 + t] = precip_encoded
-                    out_floats[x, sc_out, 32 + t] = vis_p50
 
-                    # 15 variables quantisées Int8/UInt8 x 4 pas = 60 octets :
+                    # 12 variables quantisées Int8/UInt8 x 4 pas = 48 octets :
                     # 0: wmo_code (0..3)
                     # 1..6: temperature_p10, temperature, temperature_p90, apparent_temperature_p10, apparent_temperature, apparent_temperature_p90 (4..27)
                     # 7..9: pressure_p10, pressure, pressure_p90 (28..39)
-                    # 10..14: relative_humidity_p10, relative_humidity, relative_humidity_p90, precipitation_probability, total_cloud_cover (40..59)
+                    # 10..11: precipitation_probability, total_cloud_cover (40..47)
                     out_bytes[x, sc_out, 0 + t] = wmo_u8
                     out_bytes[x, sc_out, 4 + t] = _clamp_temp_i8(t_p10)
                     out_bytes[x, sc_out, 8 + t] = _clamp_temp_i8(t_p50)
@@ -641,11 +612,8 @@ if HAS_NUMBA:
                     out_bytes[x, sc_out, 28 + t] = _clamp_press_u8(p_p10)
                     out_bytes[x, sc_out, 32 + t] = _clamp_press_u8(p_p50)
                     out_bytes[x, sc_out, 36 + t] = _clamp_press_u8(p_p90)
-                    out_bytes[x, sc_out, 40 + t] = _clamp_pct_i8(rh_p10)
-                    out_bytes[x, sc_out, 44 + t] = _clamp_pct_i8(rh_p50)
-                    out_bytes[x, sc_out, 48 + t] = _clamp_pct_i8(rh_p90)
-                    out_bytes[x, sc_out, 52 + t] = _clamp_pct_i8(pop_val)
-                    out_bytes[x, sc_out, 56 + t] = _clamp_pct_i8(tcc_p50)
+                    out_bytes[x, sc_out, 40 + t] = _clamp_pct_i8(pop_val)
+                    out_bytes[x, sc_out, 44 + t] = _clamp_pct_i8(tcc_p50)
 else:
     fast_ward = None
     _compute_aifs_lat_points_numba = None
@@ -840,13 +808,13 @@ def _process_and_inject_day_by_latitude(
     out_floats: np.ndarray,
     out_bytes: np.ndarray,
     out_precip_sum: np.ndarray,
-    point_byte_size: int = 5863,
+    point_byte_size: int = 5443,
     aifs_rel_offset: int = 2601
 ):
     """
     Pour chaque latitude y (0..720), assemble les 8 pas horaires de la journée d_idx,
-    calcule chaque point (y, x) individuellement et écrit directement ses 466 octets
-    à son offset déterministe dans 'global_extended_forecast.bin' par ligne séquentielle (8.40 Mo),
+    calcule chaque point (y, x) individuellement et écrit directement ses 406 octets
+    à son offset déterministe dans 'global_extended_forecast.bin' par ligne séquentielle,
     sans mmap de 6.05 Go ni fichier .npy intermédiaire.
     """
     from src.IFS.extended_stream_writer import inject_aifs_lat_day_into_file, _drop_os_page_cache
@@ -1000,18 +968,18 @@ def parse_aifs_stream(
     ensure_extended_bin_file_initialized(
         output_bin_path=output_bin_path,
         reference_00z_ts=reference_00z_ts,
-        point_byte_size=5863
+        point_byte_size=5443
     )
 
     # Pré-allocation des tampons réutilisables pour 1 latitude (~24 Mo total en L3/RAM, 0 mmap global)
-    row_bin_buf = np.empty(N_LON * 5863, dtype=np.uint8)
+    row_bin_buf = np.empty(N_LON * 5443, dtype=np.uint8)
     lons = np.linspace(-180.0, 179.75, N_LON, dtype=np.float32)
     shift_arr = np.clip(np.round(lons / 90.0).astype(np.int32), -2, 2)
     lat_buf_8 = np.empty((8, N_VARS, N_MEMBERS, N_LON), dtype=np.float32)
     out_probs = np.empty((N_LON, MAX_SCENARIOS), dtype=np.float32)
     out_valid = np.empty((N_LON, MAX_SCENARIOS), dtype=np.uint8)
-    out_floats = np.empty((N_LON, MAX_SCENARIOS, 36), dtype=np.float32)
-    out_bytes = np.empty((N_LON, MAX_SCENARIOS, 60), dtype=np.uint8)
+    out_floats = np.empty((N_LON, MAX_SCENARIOS, 32), dtype=np.float32)
+    out_bytes = np.empty((N_LON, MAX_SCENARIOS, 48), dtype=np.uint8)
     out_precip_sum = np.empty((N_LON, MAX_SCENARIOS), dtype=np.float32)
 
     decoded_steps: Dict[int, np.ndarray] = {}
@@ -1115,7 +1083,7 @@ def parse_aifs_stream(
                 out_floats=out_floats,
                 out_bytes=out_bytes,
                 out_precip_sum=out_precip_sum,
-                point_byte_size=5863,
+                point_byte_size=5443,
                 aifs_rel_offset=2601
             )
             t_calc = time.time() - t_calc0
@@ -1157,8 +1125,8 @@ def parse_aifs_stream(
     run_meta = run_dir / "aifs_metadata.json"
     metadata_dict = {
         "model": "aifs_long_term",
-        "version": 2,
-        "format_version": 2,
+        "version": 3,
+        "format_version": 3,
         "aifs_steps_per_day": 4,
         "runtime": runtime_str,
         "base_time": dt_base.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1328,17 +1296,17 @@ def run_global_forecast_generation(
     ensure_extended_bin_file_initialized(
         output_bin_path=output_bin_path,
         reference_00z_ts=reference_00z_ts,
-        point_byte_size=5863
+        point_byte_size=5443
     )
 
-    row_bin_buf = np.empty(N_LON * 5863, dtype=np.uint8)
+    row_bin_buf = np.empty(N_LON * 5443, dtype=np.uint8)
     lons = np.linspace(-180.0, 179.75, N_LON, dtype=np.float32)
     shift_arr = np.clip(np.round(lons / 90.0).astype(np.int32), -2, 2)
     lat_buf_8 = np.empty((8, N_VARS, N_MEMBERS, N_LON), dtype=np.float32)
     out_probs = np.empty((N_LON, MAX_SCENARIOS), dtype=np.float32)
     out_valid = np.empty((N_LON, MAX_SCENARIOS), dtype=np.uint8)
-    out_floats = np.empty((N_LON, MAX_SCENARIOS, 36), dtype=np.float32)
-    out_bytes = np.empty((N_LON, MAX_SCENARIOS, 60), dtype=np.uint8)
+    out_floats = np.empty((N_LON, MAX_SCENARIOS, 32), dtype=np.float32)
+    out_bytes = np.empty((N_LON, MAX_SCENARIOS, 48), dtype=np.uint8)
     out_precip_sum = np.empty((N_LON, MAX_SCENARIOS), dtype=np.float32)
 
     min_aifs_step = max(0, 180 - run_hour)
@@ -1420,7 +1388,7 @@ def run_global_forecast_generation(
                 out_floats=out_floats,
                 out_bytes=out_bytes,
                 out_precip_sum=out_precip_sum,
-                point_byte_size=5863,
+                point_byte_size=5443,
                 aifs_rel_offset=2601
             )
             t_calc = time.time() - t_calc0
@@ -1455,8 +1423,8 @@ def run_global_forecast_generation(
     run_meta = run_dir / "aifs_metadata.json"
     metadata_dict = {
         "model": "aifs_long_term",
-        "version": 2,
-        "format_version": 2,
+        "version": 3,
+        "format_version": 3,
         "aifs_steps_per_day": 4,
         "runtime": runtime_str,
         "base_time": dt_base.strftime("%Y-%m-%d %H:%M:%S"),

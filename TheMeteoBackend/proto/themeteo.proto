@@ -99,7 +99,7 @@ message LongTermScenario {
     float probability = 1;                  // Probabilité du scénario (0 à 100%)
     bool is_valid = 2;                      // Scénario actif et peuplé
 
-    // Tampon de 9 variables x 4 pas temporels Float16 (36 floats = 72 octets) :
+    // Tampon de 8 variables x 4 pas temporels Float16 (32 floats = 64 octets) :
     //  0: wind_speed_p10 (4 floats)
     //  1: wind_speed (4 floats Médiane P50)
     //  2: wind_speed_p90 (4 floats)
@@ -108,10 +108,9 @@ message LongTermScenario {
     //  5: wind_gust_speed (4 floats Médiane P50)
     //  6: wind_gust_speed_p90 (4 floats)
     //  7: precipitation (4 floats en mm/6h - si > 2mm, toujours arrondie à l'unité)
-    //  8: visibility (4 floats)
     bytes packed_floats_f16 = 3;
 
-    // Tampon de 15 variables x 4 pas temporels (60 octets) :
+    // Tampon de 12 variables x 4 pas temporels (48 octets) :
     //  0: wmo_code (4 octets uint8 : 0 à 99, 255 si indisponible)
     //  1: temperature_p10 (4 octets int8 signé : pas de 1°C [-128..+127°C])
     //  2: temperature (4 octets int8 signé : pas de 1°C Médiane P50)
@@ -122,11 +121,8 @@ message LongTermScenario {
     //  7: pressure_p10 (4 octets uint8 non signé : P = 850 + val hPa [850..1105 hPa])
     //  8: pressure (4 octets uint8 non signé : P = 850 + val hPa Médiane P50)
     //  9: pressure_p90 (4 octets uint8 non signé : P = 850 + val hPa)
-    // 10: relative_humidity_p10 (4 octets int8 : 0-100%)
-    // 11: relative_humidity (4 octets int8 : 0-100% Médiane P50)
-    // 12: relative_humidity_p90 (4 octets int8 : 0-100%)
-    // 13: precipitation_probability (4 octets int8 : 0-100%)
-    // 14: total_cloud_cover (4 octets int8 : 0-100% Médiane P50)
+    // 10: precipitation_probability (4 octets int8 : 0-100%)
+    // 11: total_cloud_cover (4 octets int8 : 0-100% Médiane P50)
     bytes packed_bytes_i8 = 4;
 
     float precipitation_sum = 5;            // Somme médiane des précipitations sur la journée (mm)
