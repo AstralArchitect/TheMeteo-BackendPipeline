@@ -1216,8 +1216,9 @@ def detect_latest_complete_ifs_run(
     source: str = "azure",
     logger=None,
     timeout_per_probe: float = 7.0,
-    max_total_sec: float = 20.0
-) -> Tuple[int, str]:
+    max_total_sec: float = 20.0,
+    fallback_to_schedule: bool = False
+) -> Tuple[Optional[int], Optional[str]]:
     """
     Sonde dynamiquement les miroirs ECMWF (priorité aux miroirs Cloud rapides Azure/AWS/Google)
     pour identifier avec certitude le run le plus récent 100% COMPLET et disponible sur les serveurs.
@@ -1319,7 +1320,12 @@ def detect_latest_complete_ifs_run(
     finally:
         socket.setdefaulttimeout(old_socket_timeout)
 
-    # Fallback horloge si toutes les sondes réseau ont échoué ou si timeout global
+    if not fallback_to_schedule:
+        if logger:
+            logger.debug(f"Aucun run ECMWF validé sur les miroirs dans la fenêtre de {max_total_sec}s.")
+        return None, None
+
+    # Fallback horloge si explicitement autorisé (ex: mode CLI interactif forcé)
     utc_hm = (now_utc.hour, now_utc.minute)
     if utc_hm >= (19, 38):
         run_h = 12

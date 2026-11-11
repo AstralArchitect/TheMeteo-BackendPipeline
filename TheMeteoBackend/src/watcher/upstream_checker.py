@@ -131,38 +131,24 @@ def check_ecmwf_upstream(timeout: float = 18.0) -> Tuple[Optional[str], Optional
     Sonde ECMWF Open Data pour détecter le dernier run complet disponible pour IFS et AIFS.
     Retourne : (latest_ifs_iso_str, latest_aifs_iso_str, status_message)
     au format ISO 8601 universel 'YYYY-MM-DDTHH:00:00Z'.
-    Protégé par une priorité aux miroirs Cloud (Azure/AWS) et un timeout strict anti-blocage.
+    Protégé par une priorité aux miroirs Cloud (Azure/AWS/Google) et un timeout strict anti-blocage.
+    Ne renvoie JAMAIS de faux positif basé sur l'horloge : si les données réelles ne sont pas
+    physiquement publiées et validées sur les serveurs, le pipeline ne doit pas se déclencher.
     """
     try:
         from src.download_scripts.download_ifs import detect_latest_complete_ifs_run
         run_h, run_d = detect_latest_complete_ifs_run(
             source="azure",
             timeout_per_probe=6.0,
-            max_total_sec=timeout
+            max_total_sec=timeout,
+            fallback_to_schedule=False
         )
+        if run_h is None or run_d is None:
+            return None, None, "Sonde ECMWF : aucun run complet confirmé sur les miroirs Cloud (en attente)"
         run_iso = f"{run_d}T{run_h:02d}:00:00Z"
         return run_iso, run_iso, f"ECMWF IFS/AIFS {run_h:02d}z ({run_d}) disponible"
-    except Exception:
-        # Horaires réels ECMWF Open Data (fin de diffusion officielle + 5 min marge réseau)
-        # 12z (0-360h) : fin 19h34 UTC -> disponible ~19h38 UTC
-        # 06z (0-144h) : fin 12h27 UTC -> disponible ~12h32 UTC
-        # 00z (0-360h) : fin 07h34 UTC -> disponible ~07h38 UTC
-        # 18z (0-144h) : fin 00h27 UTC -> disponible ~00h32 UTC
-        now_utc = datetime.now(timezone.utc)
-        utc_hm = (now_utc.hour, now_utc.minute)
-        if utc_hm >= (19, 38):
-            run_h, run_d = 12, now_utc.strftime("%Y-%m-%d")
-        elif utc_hm >= (12, 32):
-            run_h, run_d = 6, now_utc.strftime("%Y-%m-%d")
-        elif utc_hm >= (7, 38):
-            run_h, run_d = 0, now_utc.strftime("%Y-%m-%d")
-        elif utc_hm >= (0, 32):
-            run_h, run_d = 18, (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
-        else:
-            run_h, run_d = 12, (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
-
-        run_iso = f"{run_d}T{run_h:02d}:00:00Z"
-        return run_iso, run_iso, f"ECMWF (estimation horaire: {run_h:02d}z le {run_d})"
+    except Exception as e:
+        return None, None, f"Sonde ECMWF en attente ou indisponible ({e})"
 
 
 def get_operational_schedule_status() -> Dict[str, Any]:

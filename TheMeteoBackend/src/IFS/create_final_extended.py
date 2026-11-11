@@ -25,6 +25,7 @@ import struct
 import multiprocessing as mp
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
+from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 project_root = Path(__file__).resolve().parent.parent.parent

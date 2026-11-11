@@ -378,6 +378,56 @@ if HAS_NUMBA:
                 return np.int16(2)
             return np.int16(3)
 
+    @nb.njit(fastmath=True, inline='always')
+    def _partition(arr, low, high):
+        pivot = arr[high]
+        i = low
+        for j in range(low, high):
+            if arr[j] <= pivot:
+                arr[i], arr[j] = arr[j], arr[i]
+                i += 1
+        arr[i], arr[high] = arr[high], arr[i]
+        return i
+
+    @nb.njit(fastmath=True, inline='always')
+    def _quickselect_kth(arr, k):
+        low = 0
+        high = len(arr) - 1
+        while low < high:
+            p = _partition(arr, low, high)
+            if p == k:
+                return arr[k]
+            elif p < k:
+                low = p + 1
+            else:
+                high = p - 1
+        return arr[k]
+
+    @nb.njit(fastmath=True, inline='always')
+    def _select_10_50_90(arr, i10, i50, i90):
+        _quickselect_kth(arr, i50)
+        low = 0
+        high = i50 - 1
+        while low < high:
+            p = _partition(arr, low, high)
+            if p == i10:
+                break
+            elif p < i10:
+                low = p + 1
+            else:
+                high = p - 1
+        low = i50 + 1
+        high = len(arr) - 1
+        while low < high:
+            p = _partition(arr, low, high)
+            if p == i90:
+                break
+            elif p < i90:
+                low = p + 1
+            else:
+                high = p - 1
+        return arr[i10], arr[i50], arr[i90]
+
     @nb.njit(parallel=True, fastmath=True)
     def _build_ifs_medium_step_numba(
         t2m_u16: np.ndarray,
@@ -472,28 +522,30 @@ if HAS_NUMBA:
                 b_sf = r_sf[x]
                 b_tcc = r_tcc[x]
 
-                b_t.sort()
-                b_rh.sort()
-                b_p.sort()
-                b_ws.sort()
-                b_u.sort()
-                b_v.sort()
+                t_10, t_50, t_90 = _select_10_50_90(b_t, i10, i50, i90)
+                rh_10, rh_50, rh_90 = _select_10_50_90(b_rh, i10, i50, i90)
+                p_10, p_50, p_90 = _select_10_50_90(b_p, i10, i50, i90)
+                ws_10, ws_50, ws_90 = _select_10_50_90(b_ws, i10, i50, i90)
                 if has_fg:
-                    b_fg.sort()
-                b_tp.sort()
-                if has_sf:
-                    b_sf.sort()
-                b_tcc.sort()
+                    fg_10, fg_50, fg_90 = _select_10_50_90(b_fg, i10, i50, i90)
+                else:
+                    fg_10, fg_50, fg_90 = 0.0, 0.0, 0.0
+                tcc_10, tcc_50, tcc_90 = _select_10_50_90(b_tcc, i10, i50, i90)
 
-                t_10, t_50, t_90 = b_t[i10], b_t[i50], b_t[i90]
-                rh_10, rh_50, rh_90 = b_rh[i10], b_rh[i50], b_rh[i90]
-                p_10, p_50, p_90 = b_p[i10], b_p[i50], b_p[i90]
-                ws_10, ws_50, ws_90 = b_ws[i10], b_ws[i50], b_ws[i90]
-                fg_10, fg_50, fg_90 = (b_fg[i10], b_fg[i50], b_fg[i90]) if has_fg else (0.0, 0.0, 0.0)
-                tcc_10, tcc_50, tcc_90 = b_tcc[i10], b_tcc[i50], b_tcc[i90]
+                _quickselect_kth(b_u, mid_hi)
+                if even_med:
+                    _quickselect_kth(b_u, mid_lo)
+                    u_med = 0.5 * (b_u[mid_lo] + b_u[mid_hi])
+                else:
+                    u_med = b_u[mid_hi]
 
-                u_med = 0.5 * (b_u[mid_lo] + b_u[mid_hi]) if even_med else b_u[mid_hi]
-                v_med = 0.5 * (b_v[mid_lo] + b_v[mid_hi]) if even_med else b_v[mid_hi]
+                _quickselect_kth(b_v, mid_hi)
+                if even_med:
+                    _quickselect_kth(b_v, mid_lo)
+                    v_med = 0.5 * (b_v[mid_lo] + b_v[mid_hi])
+                else:
+                    v_med = b_v[mid_hi]
+
                 wdir = (270.0 - np.degrees(np.arctan2(v_med, u_med))) % 360.0
 
                 at_50 = _steadman_at(t_50, rh_50, ws_50)
@@ -502,9 +554,8 @@ if HAS_NUMBA:
 
                 pop = (float(rain_counts[x]) / float(n_mem)) * 100.0
 
-                if pop >= 30.0:
-                    # Médiane conditionnelle des membres pluvieux (>= 0.1mm)
-                    # b_tp est déjà trié, les n_rain membres pluvieux sont à la fin : b_tp[n_mem - n_rain : n_mem]
+                b_tp.sort()
+                if pop >= 15.0 and rain_counts[x] > 0:
                     n_rain = rain_counts[x]
                     start_rain = n_mem - n_rain
                     mid_rain = start_rain + (n_rain // 2)
@@ -512,7 +563,7 @@ if HAS_NUMBA:
                         tp_cond = b_tp[mid_rain]
                     else:
                         tp_cond = 0.5 * (b_tp[mid_rain - 1] + b_tp[mid_rain])
-                    tp_50 = np.round(tp_cond) if tp_cond > 2.0 else tp_cond
+                    tp_50 = tp_cond
                 else:
                     tp_50 = 0.0
 
@@ -520,7 +571,12 @@ if HAS_NUMBA:
                 tp_90 = np.round(b_tp[i90]) if b_tp[i90] > 2.0 else b_tp[i90]
 
                 if has_sf:
-                    sf_raw = 0.5 * (b_sf[mid_lo] + b_sf[mid_hi]) if even_med else b_sf[mid_hi]
+                    _quickselect_kth(b_sf, mid_hi)
+                    if even_med:
+                        _quickselect_kth(b_sf, mid_lo)
+                        sf_raw = 0.5 * (b_sf[mid_lo] + b_sf[mid_hi])
+                    else:
+                        sf_raw = b_sf[mid_hi]
                     sf_50 = np.round(sf_raw) if sf_raw > 2.0 else sf_raw
                 else:
                     sf_50 = 0.0
@@ -910,10 +966,10 @@ def build_step_array(
             if 'total_cloud_cover_p50' in names:
                 step_arr['total_cloud_cover_p50'] = tcc_val
 
-    # 8. Probabilité de pluie (%) : d'ensemble en Moyen Terme, déterministe pure en Court Terme
+        # 8. Probabilité de pluie (%) : d'ensemble en Moyen Terme (seuil >= 0.1 mm/3h), déterministe pure en Court Terme
     if 'tp' in var_buffers and 'probability_of_precip' in names:
         if is_medium:
-            step_arr['probability_of_precip'] = np.mean(var_buffers['tp'] > 0.1, axis=0, dtype=np.float32) * 100.0
+            step_arr['probability_of_precip'] = np.mean((var_buffers['tp'] * 3.0) > 0.1, axis=0, dtype=np.float32) * 100.0
         else:
             tp0 = var_buffers['tp'][0] if var_buffers['tp'].ndim == 3 else var_buffers['tp']
             rh0 = step_arr['relative_humidity']
@@ -933,11 +989,11 @@ def build_step_array(
             for y_i in range(tp_buf.shape[1]):
                 for x_i in range(tp_buf.shape[2]):
                     nr = n_rain_grid[y_i, x_i]
-                    if pop_grid[y_i, x_i] >= 30.0 and nr > 0:
+                    if pop_grid[y_i, x_i] >= 15.0 and nr > 0:
                         start_r = tp_buf.shape[0] - nr
                         mid_r = start_r + (nr // 2)
                         val_c = tp_buf[mid_r, y_i, x_i] if (nr % 2) == 1 else 0.5 * (tp_buf[mid_r - 1, y_i, x_i] + tp_buf[mid_r, y_i, x_i])
-                        tp_med[y_i, x_i] = np.round(val_c) if val_c > 2.0 else val_c
+                        tp_med[y_i, x_i] = val_c
                     else:
                         tp_med[y_i, x_i] = 0.0
 
@@ -1049,6 +1105,9 @@ def get_shared_grib_pool(max_workers: int) -> ThreadPoolExecutor:
     """Fournit un pool persistant de threads pour le décodage GRIB afin d'éviter le surcoût de spawn/teardown."""
     global _SHARED_GRIB_POOL
     with _SHARED_GRIB_LOCK:
+        if _SHARED_GRIB_POOL is not None and getattr(_SHARED_GRIB_POOL, '_max_workers', None) != max_workers:
+            _SHARED_GRIB_POOL.shutdown(wait=False)
+            _SHARED_GRIB_POOL = None
         if _SHARED_GRIB_POOL is None:
             _SHARED_GRIB_POOL = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="GribDecoderPool")
         return _SHARED_GRIB_POOL
@@ -1096,21 +1155,32 @@ def decode_grib_messages_parallel(
                     elif sname in ['10fg3', '10fg6']:
                         sname = '10fg'
 
-                    type_of_level = eccodes.codes_get(gid, 'typeOfLevel') if eccodes.codes_is_defined(gid, 'typeOfLevel') else ''
-                    level = eccodes.codes_get(gid, 'level') if eccodes.codes_is_defined(gid, 'level') else None
-
-                    is_needed_pl = (
-                        type_of_level in ('isobaricInhPa', 'pl') and
-                        ((sname == 't' and level in (925, 850, 700, 500)) or (sname == 'w' and level in (700, 500)))
-                    )
-
-                    key = f"{sname}_{level}" if is_needed_pl else sname
+                    is_needed_pl = False
+                    key = sname
+                    if sname in ('t', 'w'):
+                        type_of_level = eccodes.codes_get(gid, 'typeOfLevel') if eccodes.codes_is_defined(gid, 'typeOfLevel') else ''
+                        level = eccodes.codes_get(gid, 'level') if eccodes.codes_is_defined(gid, 'level') else None
+                        if (
+                            type_of_level in ('isobaricInhPa', 'pl') and
+                            ((sname == 't' and level in (925, 850, 700, 500)) or (sname == 'w' and level in (700, 500)))
+                        ):
+                            is_needed_pl = True
+                            key = f"{sname}_{level}"
 
                     if filter_vars is not None and key not in filter_vars and sname not in filter_vars:
                         return
 
-                    data_type = eccodes.codes_get(gid, 'dataType') if eccodes.codes_is_defined(gid, 'dataType') else 'pf'
-                    num = eccodes.codes_get(gid, 'number') if eccodes.codes_is_defined(gid, 'number') else 1
+                    num = 1
+                    try:
+                        num = eccodes.codes_get(gid, 'number')
+                    except Exception:
+                        pass
+                    data_type = 'pf'
+                    if num == 0:
+                        try:
+                            data_type = eccodes.codes_get(gid, 'dataType')
+                        except Exception:
+                            pass
                     m_idx = 0 if (data_type in ('cf', 'fc') or num == 0) else max(0, min(49, num - 1))
                     buf_members = 1 if len(message_offsets) <= 30 else 50
 
@@ -1121,7 +1191,7 @@ def decode_grib_messages_parallel(
                                 if key not in var_buffers:
                                     var_buffers[key] = np.empty((1, n_lat, n_lon), dtype=np.float16)
 
-                        vals = eccodes.codes_get_values(gid)
+                        vals = eccodes.codes_get_float_array(gid, 'values')
                         if sname == 't':
                             vals -= 273.15  # K -> °C (in-place)
                         if m_idx == 0:
@@ -1136,7 +1206,7 @@ def decode_grib_messages_parallel(
                                 if sname not in var_buffers:
                                     var_buffers[sname] = np.empty((eff_members, n_lat, n_lon), dtype=var_dtype)
 
-                        vals = eccodes.codes_get_values(gid)
+                        vals = eccodes.codes_get_float_array(gid, 'values')
                         if sname in ['2t', '2d']:
                             vals -= 273.15
                         elif sname == 'msl':
@@ -1460,22 +1530,6 @@ def parse_ifs_stream(
         has_aifs=has_aifs
     )
 
-    # 4b. Précipitations journalières Moyen Terme (J+2 à J+8 = 7 jours, médiane conditionnelle PoP >= 30%)
-    daily_precip_7days = np.zeros((7, 721, 1440), dtype=np.float32)
-    day_step_bounds = []
-    needed_cum_steps = set()
-    for d_idx, d_num in enumerate(range(2, 9)):
-        h_start = d_num * 24
-        h_end = (d_num + 1) * 24
-        s_start = h_start - run_hour
-        s_end = min(max_med_step, h_end - run_hour)
-        day_step_bounds.append((d_idx, d_num, s_start, s_end))
-        needed_cum_steps.add(s_start)
-        needed_cum_steps.add(s_end)
-
-    cum_tp_cache: Dict[int, np.ndarray] = {}
-    days_computed = set()
-
     # 5. Boucle de consommation streaming
     prev_step_val = None
     prev_raw_cum = None
@@ -1494,7 +1548,6 @@ def parse_ifs_stream(
                 if stop_event is not None and stop_event.is_set():
                     if short_memmap is not None:
                         del short_memmap
-                    cum_tp_cache.clear()
                     coordinator.cleanup()
                     stream_writer.flush_and_close(discard_only=True)
                     return None, None
@@ -1504,7 +1557,6 @@ def parse_ifs_stream(
         if stop_event is not None and stop_event.is_set():
             if short_memmap is not None:
                 del short_memmap
-            cum_tp_cache.clear()
             coordinator.cleanup()
             stream_writer.flush_and_close(discard_only=True)
             return None, None
@@ -1522,33 +1574,6 @@ def parse_ifs_stream(
             )
             prev_raw_cum = raw_cum
             prev_step_val = step
-
-            # Capture du cumul brut TP (50 membres) aux bornes journalières J+2..J+8
-            if raw_cum and 'tp' in raw_cum and step in needed_cum_steps:
-                cum_tp_cache[step] = raw_cum['tp'].copy()
-
-                for d_idx, d_num, s_start, s_end in day_step_bounds:
-                    if d_idx not in days_computed and s_start in cum_tp_cache and s_end in cum_tp_cache:
-                        delta_tp = cum_tp_cache[s_end] - cum_tp_cache[s_start]
-                        duration = max(1.0, float(s_end - s_start))
-                        scale = 24.0 / duration
-                        _compute_median_daily_precip_kernel(
-                            delta_tp,
-                            scale,
-                            daily_precip_7days[d_idx]
-                        )
-                        days_computed.add(d_idx)
-                        del delta_tp
-                        print(f"  ✓ [Moyen Terme J+{d_num}] Précipitations journalières calculées (médiane 24h sur H+{s_start:03d}..H+{s_end:03d}).", flush=True)
-
-                steps_still_needed = set()
-                for d_idx, d_num, s_start, s_end in day_step_bounds:
-                    if d_idx not in days_computed:
-                        steps_still_needed.add(s_start)
-                        steps_still_needed.add(s_end)
-                for cached_s in list(cum_tp_cache.keys()):
-                    if cached_s not in steps_still_needed:
-                        del cum_tp_cache[cached_s]
 
             # Traitement Court Terme (0..60h) et Moyen Terme (36..204h)
             if step in short_step_to_slot and step in med_step_to_slot:
@@ -1656,12 +1681,6 @@ def parse_ifs_stream(
         del prev_pivot_arr
     if prev_raw_cum is not None:
         del prev_raw_cum
-    cum_tp_cache.clear()
-
-    # Injection des 7 jours de précipitations journalières Moyen Terme dans le binaire RAM
-    stream_writer.write_medium_daily_precipitations(daily_precip_7days)
-    del daily_precip_7days
-
     stream_writer.flush_and_close()
 
     valid_times_med = [(dt_base + timedelta(hours=s)).strftime("%Y-%m-%d %H:%M:%S") for s in target_medium_steps]

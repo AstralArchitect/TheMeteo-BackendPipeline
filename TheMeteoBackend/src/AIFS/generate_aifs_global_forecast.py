@@ -301,7 +301,8 @@ if HAS_NUMBA:
         sigma_min = np.array([
             1.0, 1.0, 1.0, 1.0,
             2.0, 2.0, 2.0, 2.0,
-            15.0, 15.0, 15.0, 15.0
+            15.0, 15.0, 15.0, 15.0,
+            0.3, 0.3, 0.3, 0.3
         ], dtype=np.float32)
 
         for x in nb.prange(nx):
@@ -317,7 +318,7 @@ if HAS_NUMBA:
             v = np.empty((4, 50), dtype=np.float32)
             tp = np.empty((4, 50), dtype=np.float32)
             tcc = np.empty((4, 50), dtype=np.float32)
-            feats = np.empty((50, 12), dtype=np.float32)
+            feats = np.empty((50, 16), dtype=np.float32)
 
             for t in range(4):
                 s_idx = sl_start + t
@@ -362,9 +363,10 @@ if HAS_NUMBA:
                     feats[m, t] = tc_val
                     feats[m, 4 + t] = msl_val
                     feats[m, 8 + t] = tcc_val
+                    feats[m, 12 + t] = np.sqrt(tp_val) if tp_val > 0.0 else 0.0
 
-            # Normalisation des 12 features au point x
-            for d in range(12):
+            # Normalisation des 16 features au point x
+            for d in range(16):
                 mean_d = 0.0
                 for m in range(50):
                     mean_d += feats[m, d]
@@ -378,95 +380,38 @@ if HAS_NUMBA:
                 for m in range(50):
                     feats[m, d] = (feats[m, d] - mean_d) / scale_d
 
-            # Séparation membres pluvieux (mm/h >= 0.1) vs membres secs
-            rainy_members = np.empty(50, dtype=np.int32)
-            dry_members = np.empty(50, dtype=np.int32)
-            n_rain = 0
-            n_dry = 0
-            for m in range(50):
-                is_rain = False
-                for t in range(4):
-                    if tp[t, m] >= 0.1:
-                        is_rain = True
-                        break
-                if is_rain:
-                    rainy_members[n_rain] = m
-                    n_rain += 1
-                else:
-                    dry_members[n_dry] = m
-                    n_dry += 1
+            # Clustering hiérarchique de Ward direct sur l'ensemble des 50 membres (3 scénarios max)
+            clusters = fast_ward(feats, 3)
 
-            # Groupes de scénarios (max 3)
+            # Comptage des effectifs par cluster
+            c_counts = np.zeros(3, dtype=np.int32)
+            for m in range(50):
+                cid = clusters[m]
+                if 0 <= cid < 3:
+                    c_counts[cid] += 1
+
+            # Regroupement et tri décroissant des clusters par taille
             group_members = np.zeros((3, 50), dtype=np.int32)
             group_sizes = np.zeros(3, dtype=np.int32)
-            group_is_rainy = np.zeros(3, dtype=np.bool_)
             n_groups = 0
 
-            if n_rain > 0:
-                for i in range(n_rain):
-                    group_members[0, i] = rainy_members[i]
-                group_sizes[0] = n_rain
-                group_is_rainy[0] = True
-                n_groups = 1
-
-            if n_dry > 0:
-                max_dry_scens = 3 - n_groups
-                if max_dry_scens == 1 or n_dry <= max_dry_scens:
-                    if n_dry <= max_dry_scens:
-                        for i in range(n_dry):
-                            group_members[n_groups, 0] = dry_members[i]
-                            group_sizes[n_groups] = 1
-                            group_is_rainy[n_groups] = False
-                            n_groups += 1
-                    else:
-                        for i in range(n_dry):
-                            group_members[n_groups, i] = dry_members[i]
-                        group_sizes[n_groups] = n_dry
-                        group_is_rainy[n_groups] = False
-                        n_groups += 1
-                else:
-                    feats_dry = np.empty((n_dry, 12), dtype=np.float32)
-                    for i in range(n_dry):
-                        m_id = dry_members[i]
-                        for d in range(12):
-                            feats_dry[i, d] = feats[m_id, d]
-                    clusters = fast_ward(feats_dry, max_dry_scens)
-
-                    # Comptage des effectifs par cluster
-                    c_counts = np.zeros(max_dry_scens, dtype=np.int32)
-                    for i in range(n_dry):
-                        cid = clusters[i]
-                        if 0 <= cid < max_dry_scens:
-                            c_counts[cid] += 1
-
-                    # Tri décroissant des clusters secs
-                    for _ in range(max_dry_scens):
-                        best_c = -1
-                        best_cnt = 0
-                        for c in range(max_dry_scens):
-                            if c_counts[c] > best_cnt:
-                                best_cnt = c_counts[c]
-                                best_c = c
-                        if best_c == -1 or best_cnt == 0:
-                            break
-                        c_counts[best_c] = -1
-                        pos = 0
-                        for i in range(n_dry):
-                            if clusters[i] == best_c:
-                                group_members[n_groups, pos] = dry_members[i]
-                                pos += 1
-                        group_sizes[n_groups] = pos
-                        group_is_rainy[n_groups] = False
-                        n_groups += 1
-
-            # Tri des n_groups scénarios par taille décroissante
-            order = np.arange(n_groups, dtype=np.int32)
-            for i in range(n_groups):
-                for j in range(i + 1, n_groups):
-                    if group_sizes[order[j]] > group_sizes[order[i]]:
-                        tmp_o = order[i]
-                        order[i] = order[j]
-                        order[j] = tmp_o
+            for _ in range(3):
+                best_c = -1
+                best_cnt = 0
+                for c in range(3):
+                    if c_counts[c] > best_cnt:
+                        best_cnt = c_counts[c]
+                        best_c = c
+                if best_c == -1 or best_cnt == 0:
+                    break
+                c_counts[best_c] = -1
+                pos = 0
+                for m in range(50):
+                    if clusters[m] == best_c:
+                        group_members[n_groups, pos] = m
+                        pos += 1
+                group_sizes[n_groups] = pos
+                n_groups += 1
 
             # Initialisation à 0 des sorties pour le point x
             for sc in range(3):
@@ -478,36 +423,14 @@ if HAS_NUMBA:
                 for b_i in range(48):
                     out_bytes[x, sc, b_i] = 0
 
-            # Calcul des centiles et encodage pour chaque scénario actif
+            # Calcul des centiles et encodage pour chaque scénario actif (ordonné par probabilité décroissante)
             for sc_out in range(n_groups):
-                g_id = order[sc_out]
-                M = group_sizes[g_id]
+                M = group_sizes[sc_out]
                 if M <= 0:
                     continue
-                is_rainy = group_is_rainy[g_id]
                 prob = (float(M) / 50.0) * 100.0
                 out_probs[x, sc_out] = prob
                 out_valid[x, sc_out] = 1
-
-                # Calcul de la somme médiane des précipitations sur la journée
-                if is_rainy:
-                    buf_daily_tp = np.empty(M, dtype=np.float32)
-                    mean_daily = 0.0
-                    for k in range(M):
-                        m_idx = group_members[g_id, k]
-                        # Cumul 24h : somme des 4 pas de 6h (tp déjà en mm/6h)
-                        daily_acc = tp[0, m_idx] + tp[1, m_idx] + tp[2, m_idx] + tp[3, m_idx]
-                        buf_daily_tp[k] = daily_acc
-                        mean_daily += daily_acc
-                    mean_daily /= float(M)
-                    buf_daily_tp.sort()
-                    med_daily = buf_daily_tp[int(0.50 * (M - 1))]
-                    final_sum = med_daily if med_daily > 0.0 else mean_daily
-                    if final_sum < 0.0:
-                        final_sum = 0.0
-                    out_precip_sum[x, sc_out] = np.round(final_sum * 10.0) / 10.0
-                else:
-                    out_precip_sum[x, sc_out] = 0.0
 
                 i10 = int(0.10 * (M - 1))
                 if i10 < 0:
@@ -519,6 +442,115 @@ if HAS_NUMBA:
                 if i90 > M - 1:
                     i90 = M - 1
 
+                # 1. PMM Intra-Scénario sur les précipitations des 4 pas solaires de 6h
+                buf_daily_tp = np.empty(M, dtype=np.float32)
+                buf_daily_n = np.empty(M, dtype=np.int32)
+                for k in range(M):
+                    m_idx = group_members[sc_out, k]
+                    acc_tp = tp[0, m_idx] + tp[1, m_idx] + tp[2, m_idx] + tp[3, m_idx]
+                    buf_daily_tp[k] = acc_tp
+                    n_wet_k = 0
+                    for t in range(4):
+                        if tp[t, m_idx] >= 0.1:
+                            n_wet_k += 1
+                    buf_daily_n[k] = n_wet_k
+
+                buf_daily_tp.sort()
+                buf_daily_n.sort()
+                q_target = buf_daily_tp[i50]
+                med_n_wet = buf_daily_n[i50]
+
+                final_sum = np.round(q_target * 10.0) / 10.0
+                if final_sum < 0.05:
+                    final_sum = 0.0
+                out_precip_sum[x, sc_out] = final_sum
+
+                # Calcul de PoP et de la médiane conditionnelle pour chaque pas solaire de 6h
+                step_pop = np.empty(4, dtype=np.float32)
+                step_cond_med = np.empty(4, dtype=np.float32)
+                step_precip = np.zeros(4, dtype=np.float32)
+
+                for t in range(4):
+                    n_rain_t = 0
+                    buf_step_tp = np.empty(M, dtype=np.float32)
+                    for k in range(M):
+                        m_idx = group_members[sc_out, k]
+                        v_tp = tp[t, m_idx]
+                        if v_tp >= 0.1:
+                            buf_step_tp[n_rain_t] = v_tp
+                            n_rain_t += 1
+                    step_pop[t] = (float(n_rain_t) / float(M)) * 100.0
+                    if n_rain_t > 0:
+                        buf_step_tp[:n_rain_t].sort()
+                        mid_r = (n_rain_t - 1) // 2
+                        step_cond_med[t] = buf_step_tp[mid_r]
+                    else:
+                        step_cond_med[t] = 0.0
+
+                if final_sum >= 0.05:
+                    target_wet_steps = max(1, min(4, med_n_wet))
+
+                    # Classement des 4 pas solaires par score (PoP décroissant, puis médiane conditionnelle)
+                    step_scores = np.empty(4, dtype=np.float32)
+                    for t in range(4):
+                        step_scores[t] = step_pop[t] * 1000.0 + step_cond_med[t]
+
+                    step_order = np.array([0, 1, 2, 3], dtype=np.int32)
+                    for i in range(4):
+                        for j in range(i + 1, 4):
+                            if step_scores[step_order[j]] > step_scores[step_order[i]]:
+                                tmp_s = step_order[i]
+                                step_order[i] = step_order[j]
+                                step_order[j] = tmp_s
+
+                    # Activation des target_wet_steps meilleurs pas, plus tout pas ayant PoP >= 50%
+                    step_active = np.zeros(4, dtype=np.bool_)
+                    for i in range(target_wet_steps):
+                        step_active[step_order[i]] = True
+                    for t in range(4):
+                        if step_pop[t] >= 50.0:
+                            step_active[t] = True
+
+                    # Calcul des poids de distribution
+                    step_weight = np.zeros(4, dtype=np.float32)
+                    w_tot = 0.0
+                    n_active = 0
+                    for t in range(4):
+                        if step_active[t]:
+                            w = step_cond_med[t] if step_cond_med[t] > 0.0 else (step_pop[t] / 100.0)
+                            if w <= 0.0:
+                                w = 1.0
+                            step_weight[t] = w
+                            w_tot += w
+                            n_active += 1
+
+                    if w_tot <= 0.0 or n_active == 0:
+                        share = np.round((final_sum / max(1.0, float(n_active))) * 10.0) / 10.0
+                        for t in range(4):
+                            if step_active[t]:
+                                step_precip[t] = share
+                    else:
+                        for t in range(4):
+                            if step_active[t]:
+                                step_precip[t] = np.round((final_sum * (step_weight[t] / w_tot)) * 10.0) / 10.0
+
+                    # Ajustement du reliquat d'arrondi sur le pas actif au poids maximal pour conservation stricte
+                    alloc_sum = 0.0
+                    for t in range(4):
+                        alloc_sum += step_precip[t]
+                    diff = np.round((final_sum - alloc_sum) * 10.0) / 10.0
+                    if diff != 0.0:
+                        best_t = -1
+                        best_w = -1.0
+                        for t in range(4):
+                            if step_active[t] and step_weight[t] > best_w:
+                                best_w = step_weight[t]
+                                best_t = t
+                        if best_t >= 0:
+                            new_val = step_precip[best_t] + diff
+                            step_precip[best_t] = np.round(new_val * 10.0) / 10.0 if new_val > 0.0 else 0.0
+
+                # 2. Centiles des variables synoptiques et encodage des 4 pas solaires
                 buf_t = np.empty(M, dtype=np.float32)
                 buf_at = np.empty(M, dtype=np.float32)
                 buf_p = np.empty(M, dtype=np.float32)
@@ -527,11 +559,10 @@ if HAS_NUMBA:
                 buf_u = np.empty(M, dtype=np.float32)
                 buf_v = np.empty(M, dtype=np.float32)
                 buf_tcc = np.empty(M, dtype=np.float32)
-                buf_tp = np.empty(M, dtype=np.float32)
 
                 for t in range(4):
                     for k in range(M):
-                        m_idx = group_members[g_id, k]
+                        m_idx = group_members[sc_out, k]
                         buf_t[k] = t_c[t, m_idx]
                         buf_at[k] = at[t, m_idx]
                         buf_p[k] = msl[t, m_idx]
@@ -540,7 +571,6 @@ if HAS_NUMBA:
                         buf_u[k] = u[t, m_idx]
                         buf_v[k] = v[t, m_idx]
                         buf_tcc[k] = tcc[t, m_idx]
-                        buf_tp[k] = tp[t, m_idx]
 
                     buf_t.sort()
                     buf_at.sort()
@@ -561,29 +591,9 @@ if HAS_NUMBA:
 
                     wdir = (np.degrees(np.arctan2(-u_p50, -v_p50)) + 360.0) % 360.0
 
-                    if is_rainy:
-                        mean_tp = 0.0
-                        any_rain_01 = False
-                        for k in range(M):
-                            mean_tp += buf_tp[k]
-                            if buf_tp[k] >= 0.1:
-                                any_rain_01 = True
-                        mean_tp /= float(M)
-                        buf_tp.sort()
-                        med_tp = buf_tp[i50]
-                        precip_val = med_tp if med_tp > 0.0 else mean_tp
-                        has_rain_step = (precip_val >= 0.05) or any_rain_01
-                        if has_rain_step and precip_val < 0.05:
-                            precip_val = 0.05
-                        pop_val = 100.0 if has_rain_step else 0.0
-                    else:
-                        precip_val = 0.0
-                        pop_val = 0.0
-
-                    wmo_u8 = _compute_wmo_scalar(t_p50, g_p50, precip_val, pop_val, tcc_p50)
-
-                    # Règle globale : si précipitation > 2.0 mm, arrondi à l'unité
-                    precip_encoded = np.round(precip_val) if precip_val > 2.0 else precip_val
+                    p_val = step_precip[t]
+                    pop_val = step_pop[t]
+                    wmo_u8 = _compute_wmo_scalar(t_p50, g_p50, p_val, pop_val, tcc_p50)
 
                     # 8 variables Float16 x 4 pas = 32 floats :
                     # [wind_speed_p10, wind_speed, wind_speed_p90, wind_direction,
@@ -595,7 +605,7 @@ if HAS_NUMBA:
                     out_floats[x, sc_out, 16 + t] = g_p10
                     out_floats[x, sc_out, 20 + t] = g_p50
                     out_floats[x, sc_out, 24 + t] = g_p90
-                    out_floats[x, sc_out, 28 + t] = precip_encoded
+                    out_floats[x, sc_out, 28 + t] = p_val
 
                     # 12 variables quantisées Int8/UInt8 x 4 pas = 48 octets :
                     # 0: wmo_code (0..3)
@@ -889,8 +899,8 @@ def _warmup_numba_kernels():
         dummy_shift = np.zeros(4, dtype=np.int32)
         dummy_probs = np.zeros((4, 3), dtype=np.float32)
         dummy_valid = np.zeros((4, 3), dtype=np.uint8)
-        dummy_floats = np.zeros((4, 3, 36), dtype=np.float32)
-        dummy_bytes = np.zeros((4, 3, 60), dtype=np.uint8)
+        dummy_floats = np.zeros((4, 3, 32), dtype=np.float32)
+        dummy_bytes = np.zeros((4, 3, 48), dtype=np.uint8)
         dummy_precip_sum = np.zeros((4, 3), dtype=np.float32)
         _compute_aifs_lat_points_numba(
             dummy_lat, dummy_shift, dummy_probs, dummy_valid, dummy_floats, dummy_bytes, dummy_precip_sum

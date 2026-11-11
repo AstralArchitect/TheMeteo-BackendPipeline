@@ -109,6 +109,27 @@ class ThreadLocalStream:
             pass
 
 
+def is_server_or_ssh_environment() -> bool:
+    """
+    Détecte automatiquement si le processus s'exécute sur un serveur ou dans une session distante (SSH) :
+      1. Session SSH active (SSH_CONNECTION, SSH_CLIENT, SSH_TTY)
+      2. Variable d'environnement explicite (THEMETEO_DEDICATED=1 ou THEMETEO_SERVER=1)
+      3. Nom de machine serveur (ex: 'serveur-...', '...-server', 'vps-...', etc.)
+    """
+    import socket
+    if any(os.environ.get(k) for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+        return True
+    if os.environ.get("THEMETEO_DEDICATED") in ("1", "true", "True") or os.environ.get("THEMETEO_SERVER") in ("1", "true", "True"):
+        return True
+    try:
+        host = socket.gethostname().lower()
+        if any(keyword in host for keyword in ("serveur", "server", "vps", "cloud", "dedicated")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 class DynamicPipelineOrchestrator:
     def __init__(
         self,
@@ -124,7 +145,8 @@ class DynamicPipelineOrchestrator:
         max_age_hours: float = 60.0,
         debug: bool = False,
         dedicated_server: bool = False,
-        keep_bin: bool = False
+        keep_bin: bool = False,
+        force: bool = False
     ):
         self.output_dir = Path(output_dir)
         self.log_file = self.output_dir / "downloader.log"
@@ -139,8 +161,9 @@ class DynamicPipelineOrchestrator:
         self.dry_run_upload = dry_run_upload
         self.max_age_hours = max_age_hours
         self.debug = debug
-        self.dedicated_server = dedicated_server
+        self.dedicated_server = bool(dedicated_server or is_server_or_ssh_environment())
         self.keep_bin = keep_bin
+        self.force = force
 
         from src.utils.ram_storage import get_ram_base_dir
         self.ram_dir = get_ram_base_dir()
@@ -469,6 +492,46 @@ class DynamicPipelineOrchestrator:
             # Libération immédiate de la mémoire RAM
             self._cleanup_arome_ram()
 
+    def _skip_arome_pipeline(self, reason: str = ""):
+        if reason:
+            print(f"\n💤 [AROME] {reason}", file=sys.__stdout__, flush=True)
+        for t in self.tasks:
+            if "AROME" in t.name or "arome" in t.name.lower():
+                t.state = TaskState.SKIPPED
+                t.start_time = time.time()
+                t.end_time = t.start_time
+        self._set_event("AROME_DOWNLOADED")
+        self._set_event("AROME_PARSED")
+        self._set_event("AROME_BIN_READY")
+        self._set_event("AROME_UPLOAD_DONE")
+
+    def _skip_ifs_pipeline(self, reason: str = ""):
+        if reason:
+            print(f"\n💤 [IFS] {reason}", file=sys.__stdout__, flush=True)
+        for t in self.tasks:
+            if "IFS Short" in t.name or "ifs_short" in t.name.lower():
+                t.state = TaskState.SKIPPED
+                t.start_time = time.time()
+                t.end_time = t.start_time
+        self._set_event("IFS_DOWNLOADED")
+        self._set_event("IFS_SHORT_PARSED")
+        self._set_event("IFS_SHORT_BIN_READY")
+        self._set_event("IFS_SHORT_UPLOAD_DONE")
+        self._set_event("IFS_MED_PARSED")
+
+    def _skip_extended_pipeline(self, reason: str = ""):
+        if reason:
+            print(f"\n💤 [Étendu] {reason}", file=sys.__stdout__, flush=True)
+        for t in self.tasks:
+            if "Étendu" in t.name or "extended" in t.name.lower():
+                t.state = TaskState.SKIPPED
+                t.start_time = time.time()
+                t.end_time = t.start_time
+        self._set_event("AIFS_DOWNLOADED")
+        self._set_event("AIFS_PARSED")
+        self._set_event("EXTENDED_BIN_READY")
+        self._set_event("EXTENDED_UPLOAD_DONE")
+
     def _cleanup_ifs_short_ram(self):
         """Libère immédiatement 100% de la RAM allouée pour le court terme IFS."""
         from src.utils.ram_storage import cleanup_ram_path
@@ -696,59 +759,67 @@ class DynamicPipelineOrchestrator:
                         matching = [r for r in det_runs_list if t_str in r.lower()]
                         target_run = matching[-1] if matching else str(self.run_time)
 
-                run_dt = datetime.strptime(target_run.replace('.', ':'), "%Y-%m-%dT%H:%M:%SZ")
-                run_hour = run_dt.hour
-                if run_hour in (6, 18):
-                    arome_phys_max = 42
-                elif run_hour == 12:
-                    arome_phys_max = 48
+                from src.watcher.upstream_checker import get_latest_local_state, is_strictly_newer_run
+                state_file = self.output_dir / ".pipeline_state.json"
+                local_st = get_latest_local_state(state_file)
+                latest_arome_local = local_st.get("arome_latest_run")
+
+                if not self.force and latest_arome_local and not is_strictly_newer_run(target_run, latest_arome_local):
+                    self._skip_arome_pipeline(f"Le run détecté ({target_run}) a DÉJÀ été traité et validé localement ({latest_arome_local}). Skip.")
                 else:
-                    arome_phys_max = 51
+                    run_dt = datetime.strptime(target_run.replace('.', ':'), "%Y-%m-%dT%H:%M:%SZ")
+                    run_hour = run_dt.hour
+                    if run_hour in (6, 18):
+                        arome_phys_max = 42
+                    elif run_hour == 12:
+                        arome_phys_max = 48
+                    else:
+                        arome_phys_max = 51
 
-                eff_max_hours = min(arome_phys_max, max(1, 51 - run_hour))
+                    eff_max_hours = min(arome_phys_max, max(1, 51 - run_hour))
 
-                # 1a. Déterministe SP1/SP2 (S3 OVH Cloud - ultra-rapide ~15s)
-                download_deterministic_sp1(
-                    output_dir=str(self.ram_arome_dir / "raw"),
-                    target_run=target_run,
-                    max_hours=eff_max_hours,
-                    concurrency=self.threads,
-                    logger=logger
-                )
-                if self.stop_event.is_set():
-                    return
+                    # 1a. Déterministe SP1/SP2 (S3 OVH Cloud - ultra-rapide ~15s)
+                    download_deterministic_sp1(
+                        output_dir=str(self.ram_arome_dir / "raw"),
+                        target_run=target_run,
+                        max_hours=eff_max_hours,
+                        concurrency=self.threads,
+                        logger=logger
+                    )
+                    if self.stop_event.is_set():
+                        return
 
-                resolved_key = resolve_api_key()
+                    resolved_key = resolve_api_key()
 
-                # 1b. PE-AROME WCS en tâche de fond : émet AROME_DOWNLOADED dès qu'elle est prête,
-                # permettant à Thread 1 d'enchaîner immédiatement sur le téléchargement IFS !
-                def _bg_pearo_worker():
-                    try:
-                        if resolved_key and not self.stop_event.is_set():
-                            wcs_delay = float(os.getenv("WCS_REQUEST_DELAY", "0.15"))
-                            download_pearo_ensemble_precip(
-                                output_dir=str(self.ram_arome_dir / "raw"),
-                                target_run=target_run,
-                                api_key=resolved_key,
-                                max_hours=min(eff_max_hours, PEARO_MAX_HOURS),
-                                concurrency=min(self.threads, 8),
-                                request_delay=wcs_delay,
-                                logger=logger
-                            )
-                    except Exception as err:
-                        if logger:
-                            logger.warning(f"Avertissement téléchargement PE-AROME : {err}")
-                    finally:
-                        if not self.stop_event.is_set():
-                            print(f"✓ [AROME] Téléchargement terminé en {time.time() - t0_arome:.1f}s -> Signal AROME_DOWNLOADED émis !", file=sys.__stdout__, flush=True)
-                            self._set_event("AROME_DOWNLOADED")
+                    # 1b. PE-AROME WCS en tâche de fond : émet AROME_DOWNLOADED dès qu'elle est prête,
+                    # permettant à Thread 1 d'enchaîner immédiatement sur le téléchargement IFS !
+                    def _bg_pearo_worker():
+                        try:
+                            if resolved_key and not self.stop_event.is_set():
+                                wcs_delay = float(os.getenv("WCS_REQUEST_DELAY", "0.15"))
+                                download_pearo_ensemble_precip(
+                                    output_dir=str(self.ram_arome_dir / "raw"),
+                                    target_run=target_run,
+                                    api_key=resolved_key,
+                                    max_hours=min(eff_max_hours, PEARO_MAX_HOURS),
+                                    concurrency=min(self.threads, 8),
+                                    request_delay=wcs_delay,
+                                    logger=logger
+                                )
+                        except Exception as err:
+                            if logger:
+                                logger.warning(f"Avertissement téléchargement PE-AROME : {err}")
+                        finally:
+                            if not self.stop_event.is_set():
+                                print(f"✓ [AROME] Téléchargement terminé en {time.time() - t0_arome:.1f}s -> Signal AROME_DOWNLOADED émis !", file=sys.__stdout__, flush=True)
+                                self._set_event("AROME_DOWNLOADED")
 
-                if resolved_key:
-                    pearo_thread = threading.Thread(target=_bg_pearo_worker, name="PearoDownloaderThread", daemon=True)
-                    pearo_thread.start()
-                else:
-                    print(f"✓ [AROME] Téléchargement déterministe terminé en {time.time() - t0_arome:.1f}s -> Signal AROME_DOWNLOADED émis !", file=sys.__stdout__, flush=True)
-                    self._set_event("AROME_DOWNLOADED")
+                    if resolved_key:
+                        pearo_thread = threading.Thread(target=_bg_pearo_worker, name="PearoDownloaderThread", daemon=True)
+                        pearo_thread.start()
+                    else:
+                        print(f"✓ [AROME] Téléchargement déterministe terminé en {time.time() - t0_arome:.1f}s -> Signal AROME_DOWNLOADED émis !", file=sys.__stdout__, flush=True)
+                        self._set_event("AROME_DOWNLOADED")
 
             # 2. Téléchargement & Parsing Streaming IFS au fil de l'eau (Priorité #2)
             if not self.no_ifs and not self.stop_event.is_set():
@@ -759,61 +830,83 @@ class DynamicPipelineOrchestrator:
         
                 from src.download_scripts.download_ifs import download_ifs_worker, detect_latest_complete_ifs_run
                 from src.IFS.parse_ifs_utils import IFSStreamCoordinator, parse_ifs_stream
+                from src.watcher.upstream_checker import get_latest_local_state, is_strictly_newer_run
                 
                 eff_time = self.run_time
+                eff_date = None
                 if eff_time is None:
-                    eff_time, _ = detect_latest_complete_ifs_run(source=self.source, logger=logger)
-
-                ifs_tmp_dir = self._get_fast_stream_tmp_dir("themeteo_ifs_stream")
-                coordinator = IFSStreamCoordinator(tmp_dir=ifs_tmp_dir)
-
-                try:
-                    # Démarrage du thread de parsing streaming IFS
-                    # Il observe 'AROME_PARSED' et attend la libération CPU si AROME est en cours (retard au démarrage)
-                    arome_parsed_event = self.events.get("AROME_PARSED") if not self.no_arome else None
-
-                    def _run_stream_parser():
-                        try:
-                            parse_ifs_stream(
-                                coordinator=coordinator,
-                                ifs_short_dir=self.ram_ifs_short_dir,
-                                ifs_med_dir=self.ram_ifs_med_dir,
-                                start_event=arome_parsed_event,
-                                resume_medium_event=self.resume_ifs_medium_event,
-                                stop_event=self.stop_event,
-                                on_short_term_done=self._on_ifs_short_done,
-                                on_medium_term_done=self._on_ifs_med_done,
-                                logger=logger
-                            )
-                        except Exception as ex:
-                            self.fatal_error = ex
-                            self._trigger_emergency_stop(f"Erreur durant le parsing streaming IFS : {ex}")
-
-                    parser_thread = threading.Thread(target=_run_stream_parser, name="IFSStreamParserThread", daemon=True)
-                    parser_thread.start()
-
-                    download_ifs_worker(
-                        output_dir=str(self.output_dir),
-                        run_time=eff_time,
+                    eff_time, eff_date = detect_latest_complete_ifs_run(
                         source=self.source,
-                        threads=self.threads,
-                        debug=self.debug,
-                        coordinator=coordinator
+                        logger=logger,
+                        fallback_to_schedule=False
                     )
-                    if self.stop_event.is_set():
-                        return
-                    print(f"✓ [IFS] Téléchargement de toutes les échéances terminé en {time.time() - t0_ifs:.1f}s !", file=sys.__stdout__, flush=True)
-                    self._set_event("IFS_DOWNLOADED")
 
-                    # Attente stricte de la fin complète du parsing streaming IFS (libération 100% CPU/RAM) avant AIFS
-                    parser_thread.join(timeout=300)
-                    if self.stop_event.is_set():
-                        return
-                finally:
-                    coordinator.cleanup()
+                state_file = self.output_dir / ".pipeline_state.json"
+                local_st = get_latest_local_state(state_file)
+                latest_ifs_local = local_st.get("ifs_latest_run") or local_st.get("ifs_short_latest_run")
+
+                if eff_time is None:
+                    self._skip_ifs_pipeline("Aucun run complet confirmé disponible sur les serveurs ECMWF (en attente). Skip.")
+                    self._skip_extended_pipeline("En attente d'un nouveau run IFS.")
+                else:
+                    if not eff_date:
+                        eff_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    detected_ifs_iso = f"{eff_date}T{eff_time:02d}:00:00Z"
+
+                    if not self.force and latest_ifs_local and not is_strictly_newer_run(detected_ifs_iso, latest_ifs_local):
+                        self._skip_ifs_pipeline(f"Le run détecté ({detected_ifs_iso}) a DÉJÀ été traité et validé localement ({latest_ifs_local}). Skip.")
+                        self._skip_extended_pipeline(f"Prévision étendue déjà à jour ({latest_ifs_local}). Skip.")
+                    else:
+                        ifs_tmp_dir = self._get_fast_stream_tmp_dir("themeteo_ifs_stream")
+                        coordinator = IFSStreamCoordinator(tmp_dir=ifs_tmp_dir)
+
+                        try:
+                            # Démarrage du thread de parsing streaming IFS
+                            # Il observe 'AROME_PARSED' et attend la libération CPU si AROME est en cours (retard au démarrage)
+                            arome_parsed_event = self.events.get("AROME_PARSED") if not self.no_arome else None
+
+                            def _run_stream_parser():
+                                try:
+                                    parse_ifs_stream(
+                                        coordinator=coordinator,
+                                        ifs_short_dir=self.ram_ifs_short_dir,
+                                        ifs_med_dir=self.ram_ifs_med_dir,
+                                        start_event=arome_parsed_event,
+                                        resume_medium_event=self.resume_ifs_medium_event,
+                                        stop_event=self.stop_event,
+                                        on_short_term_done=self._on_ifs_short_done,
+                                        on_medium_term_done=self._on_ifs_med_done,
+                                        logger=logger
+                                    )
+                                except Exception as ex:
+                                    self.fatal_error = ex
+                                    self._trigger_emergency_stop(f"Erreur durant le parsing streaming IFS : {ex}")
+
+                            parser_thread = threading.Thread(target=_run_stream_parser, name="IFSStreamParserThread", daemon=True)
+                            parser_thread.start()
+
+                            download_ifs_worker(
+                                output_dir=str(self.output_dir),
+                                run_time=eff_time,
+                                source=self.source,
+                                threads=self.threads,
+                                debug=self.debug,
+                                coordinator=coordinator
+                            )
+                            if self.stop_event.is_set():
+                                return
+                            print(f"✓ [IFS] Téléchargement de toutes les échéances terminé en {time.time() - t0_ifs:.1f}s !", file=sys.__stdout__, flush=True)
+                            self._set_event("IFS_DOWNLOADED")
+
+                            # Attente stricte de la fin complète du parsing streaming IFS (libération 100% CPU/RAM) avant AIFS
+                            parser_thread.join(timeout=300)
+                            if self.stop_event.is_set():
+                                return
+                        finally:
+                            coordinator.cleanup()
 
             # 3. Téléchargement & Parsing Streaming AIFS Long Terme au fil de l'eau (Priorité #3, 0 .npy)
-            if not self.no_aifs and not self.stop_event.is_set():
+            if not self.no_aifs and not self.stop_event.is_set() and not self.events["AIFS_PARSED"].is_set():
                 t0_aifs = time.time()
                 print("\n" + "=" * 70, file=sys.__stdout__, flush=True)
                 print("⚡ [3/3] Téléchargement & Parsing Streaming AIFS au fil de l'eau (Priorité #3, Zéro .npy, Offsets Directs)...", file=sys.__stdout__, flush=True)
@@ -823,65 +916,85 @@ class DynamicPipelineOrchestrator:
                 from src.IFS.parse_ifs_utils import IFSStreamCoordinator
                 from src.AIFS.parse_aifs import parse_aifs_stream
                 from src.utils.ram_storage import get_ram_base_dir
+                from src.watcher.upstream_checker import get_latest_local_state, is_strictly_newer_run
 
                 eff_time = self.run_time
+                eff_date = None
                 if eff_time is None:
-                    eff_time, _ = detect_latest_complete_ifs_run(source=self.source, logger=logger)
-
-                aifs_target_dir = str(get_ram_base_dir())
-                aifs_tmp_dir = self._get_fast_stream_tmp_dir("themeteo_aifs_stream")
-                aifs_coordinator = IFSStreamCoordinator(tmp_dir=aifs_tmp_dir)
-
-                # Nettoyage concurrent des résidus IFS Moyen Terme pendant le démarrage d'AIFS
-                compress_thread = threading.Thread(
-                    target=self._compress_and_cleanup_ifs_medium,
-                    name="CleanupIFSMedThread",
-                    daemon=True
-                )
-                compress_thread.start()
-
-                try:
-                    def _run_aifs_stream_parser():
-                        try:
-                            parse_aifs_stream(
-                                coordinator=aifs_coordinator,
-                                output_bin_path=self.ram_bin_extended,
-                                aifs_dir=self.ram_aifs_dir,
-                                stop_event=self.stop_event,
-                                on_aifs_done=self._on_aifs_done,
-                                logger=logger
-                            )
-                        except Exception as ex:
-                            self.fatal_error = ex
-                            self._trigger_emergency_stop(f"Erreur durant le parsing streaming AIFS : {ex}")
-
-                    aifs_parser_thread = threading.Thread(
-                        target=_run_aifs_stream_parser,
-                        name="AIFSStreamParserThread",
-                        daemon=True
-                    )
-                    aifs_parser_thread.start()
-
-                    download_aifs_worker(
-                        output_dir=aifs_target_dir,
-                        run_time=eff_time,
+                    eff_time, eff_date = detect_latest_complete_ifs_run(
                         source=self.source,
-                        threads=self.threads,
-                        debug=self.debug,
-                        coordinator=aifs_coordinator
+                        logger=logger,
+                        fallback_to_schedule=False
                     )
-                    if self.stop_event.is_set():
-                        return
 
-                    print(f"✓ [AIFS] Téléchargement de toutes les échéances terminé en {time.time() - t0_aifs:.1f}s !", file=sys.__stdout__, flush=True)
-                    self._set_event("AIFS_DOWNLOADED")
+                state_file = self.output_dir / ".pipeline_state.json"
+                local_st = get_latest_local_state(state_file)
+                latest_aifs_local = local_st.get("aifs_latest_run") or local_st.get("ifs_latest_run")
 
-                    aifs_parser_thread.join(timeout=300)
-                    compress_thread.join(timeout=60)
-                    if self.stop_event.is_set():
-                        return
-                finally:
-                    aifs_coordinator.cleanup()
+                if eff_time is None:
+                    self._skip_extended_pipeline("Aucun run AIFS complet confirmé disponible sur les serveurs ECMWF (en attente). Skip.")
+                else:
+                    if not eff_date:
+                        eff_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    detected_aifs_iso = f"{eff_date}T{eff_time:02d}:00:00Z"
+
+                    if not self.force and latest_aifs_local and not is_strictly_newer_run(detected_aifs_iso, latest_aifs_local):
+                        self._skip_extended_pipeline(f"Le run AIFS détecté ({detected_aifs_iso}) a DÉJÀ été traité localement ({latest_aifs_local}). Skip.")
+                    else:
+                        aifs_target_dir = str(get_ram_base_dir())
+                        aifs_tmp_dir = self._get_fast_stream_tmp_dir("themeteo_aifs_stream")
+                        aifs_coordinator = IFSStreamCoordinator(tmp_dir=aifs_tmp_dir)
+
+                        # Nettoyage concurrent des résidus IFS Moyen Terme pendant le démarrage d'AIFS
+                        compress_thread = threading.Thread(
+                            target=self._compress_and_cleanup_ifs_medium,
+                            name="CleanupIFSMedThread",
+                            daemon=True
+                        )
+                        compress_thread.start()
+
+                        try:
+                            def _run_aifs_stream_parser():
+                                try:
+                                    parse_aifs_stream(
+                                        coordinator=aifs_coordinator,
+                                        output_bin_path=self.ram_bin_extended,
+                                        aifs_dir=self.ram_aifs_dir,
+                                        stop_event=self.stop_event,
+                                        on_aifs_done=self._on_aifs_done,
+                                        logger=logger
+                                    )
+                                except Exception as ex:
+                                    self.fatal_error = ex
+                                    self._trigger_emergency_stop(f"Erreur durant le parsing streaming AIFS : {ex}")
+
+                            aifs_parser_thread = threading.Thread(
+                                target=_run_aifs_stream_parser,
+                                name="AIFSStreamParserThread",
+                                daemon=True
+                            )
+                            aifs_parser_thread.start()
+
+                            download_aifs_worker(
+                                output_dir=aifs_target_dir,
+                                run_time=eff_time,
+                                source=self.source,
+                                threads=self.threads,
+                                debug=self.debug,
+                                coordinator=aifs_coordinator
+                            )
+                            if self.stop_event.is_set():
+                                return
+
+                            print(f"✓ [AIFS] Téléchargement de toutes les échéances terminé en {time.time() - t0_aifs:.1f}s !", file=sys.__stdout__, flush=True)
+                            self._set_event("AIFS_DOWNLOADED")
+
+                            aifs_parser_thread.join(timeout=300)
+                            compress_thread.join(timeout=60)
+                            if self.stop_event.is_set():
+                                return
+                        finally:
+                            aifs_coordinator.cleanup()
             else:
                 if not self.no_ifs:
                     self._compress_and_cleanup_ifs_medium()
@@ -1034,7 +1147,14 @@ class DynamicPipelineOrchestrator:
                 pass
             cpu_policy_msg = "Traitement CPU partagé (CPU 0 exclu, SCHED_IDLE)"
         else:
-            cpu_policy_msg = "100% CPU autorisés (Serveur dédié : Cœur 0 inclus, priorité normale)"
+            try:
+                if hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
+                    total_cpus = os.cpu_count() or 4
+                    os.sched_setaffinity(0, set(range(total_cpus)))
+            except Exception:
+                pass
+            os.environ["THEMETEO_MAX_WORKERS"] = str(os.cpu_count() or 4)
+            cpu_policy_msg = "100% CPU autorisés (Serveur dédié / SSH : Cœur 0 inclus, priorité normale)"
 
         print("=" * 88)
         print("🚀 ORCHESTRATEUR INTELLIGENT THEMETEO — DÉCOUPLAGE DOWNLOAD & PROCESS")
@@ -1095,7 +1215,12 @@ class DynamicPipelineOrchestrator:
         print(f"📊 BILAN D'EXÉCUTION DU PIPELINE DÉCOUPLÉ (Temps Total : {total_elapsed:.1f}s)")
         print("=" * 88)
         for t in self.tasks:
-            st_icon = "✓" if t.state == TaskState.COMPLETED else "❌"
+            if t.state == TaskState.COMPLETED:
+                st_icon = "✓"
+            elif t.state == TaskState.SKIPPED:
+                st_icon = "💤"
+            else:
+                st_icon = "❌"
             print(f"  {st_icon} {t.name:<60} : {t.state.value:<10} ({t.duration:.1f}s)")
         print("=" * 88)
 
@@ -1149,6 +1274,11 @@ def main():
         dest="dedicated_server",
         help="Mode serveur dédié : utilise 100%% des cœurs CPU (y compris le cœur 0) et priorité normale"
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Forcer le re-téléchargement et le re-parsing même si le run est déjà validé localement"
+    )
     args = parser.parse_args()
 
     orchestrator = DynamicPipelineOrchestrator(
@@ -1164,7 +1294,8 @@ def main():
         max_age_hours=args.max_age_hours,
         debug=args.debug,
         dedicated_server=args.dedicated_server,
-        keep_bin=args.keep_bin
+        keep_bin=args.keep_bin,
+        force=args.force
     )
     orchestrator.run()
 

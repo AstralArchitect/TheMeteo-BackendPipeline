@@ -54,7 +54,7 @@ except Exception:
     pass
 
 from src.watcher.upstream_checker import should_trigger_pipeline, save_local_state, get_latest_local_state, get_operational_schedule_status
-from src.pipeline_orchestrator import DynamicPipelineOrchestrator
+from src.pipeline_orchestrator import DynamicPipelineOrchestrator, is_server_or_ssh_environment
 
 
 def apply_low_priority(logger=None):
@@ -280,6 +280,11 @@ class TheMeteoDaemon:
             "--source", self.source,
             "--threads", str(dl_threads)
         ]
+        if ifs_run and not no_ifs:
+            from src.watcher.upstream_checker import parse_run_datetime
+            dt_ifs = parse_run_datetime(ifs_run)
+            if dt_ifs is not None:
+                cmd.extend(["--time", str(dt_ifs.hour)])
         if no_arome:
             cmd.append("--no-arome")
         if no_ifs:
@@ -292,6 +297,8 @@ class TheMeteoDaemon:
             cmd.append("--dry-run-upload")
         if self.debug:
             cmd.append("--debug")
+        if is_server_or_ssh_environment():
+            cmd.append("--dedicated-server")
 
         try:
             import subprocess

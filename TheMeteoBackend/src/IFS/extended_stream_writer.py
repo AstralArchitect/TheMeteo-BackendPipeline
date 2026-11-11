@@ -630,6 +630,8 @@ class ExtendedStreamWriter:
         self.med_ram_buf: Optional[np.ndarray] = np.empty(TOTAL_POINTS * self.medium_total_size, dtype=np.uint8)
         self.mmap_buf = None
         self.pending_step: Optional[Tuple[int, int, np.ndarray]] = None
+        self.daily_precip_7days: Optional[np.ndarray] = np.zeros((7, TOTAL_POINTS), dtype=np.float32)
+        self.daily_precip_injected = False
         self._write_headers()
 
     def _write_headers(self):
@@ -779,6 +781,13 @@ class ExtendedStreamWriter:
             bytes_raw
         )
 
+        # Accumulation automatique des précipitations journalières (J+2 à J+8) pour le Tag 6 deprecated
+        if hasattr(self, 'daily_precip_7days') and self.daily_precip_7days is not None:
+            day_num = hour_offset // 24
+            if 2 <= day_num <= 8:
+                d_idx = day_num - 2
+                self.daily_precip_7days[d_idx] += floats_arr[..., 7].ravel()
+
     def write_medium_daily_precipitations(self, daily_precip_7days: np.ndarray):
         """
         Encode et injecte les 7 valeurs journalières de précipitations Moyen Terme (J+2 à J+8)
@@ -804,6 +813,7 @@ class ExtendedStreamWriter:
             self.medium_steps_size,
             daily_raw
         )
+        self.daily_precip_injected = True
         print("  ✓ 7 jours de précipitations journalières Moyen Terme injectés en RAM !", flush=True)
 
     def inject_aifs_scenarios(self, aifs_arr: np.ndarray):
@@ -932,6 +942,13 @@ class ExtendedStreamWriter:
                     pass
                 self._write_medium_step_internal(last_idx, last_h_off, last_arr)
                 self.pending_step = None
+
+            # Injection automatique des cumuls journaliers exacts (Tag 6 deprecated) si non encore injectés
+            if not self.daily_precip_injected and hasattr(self, 'daily_precip_7days') and self.daily_precip_7days is not None:
+                rounded_daily = np.round(self.daily_precip_7days * 10.0) / 10.0
+                self.write_medium_daily_precipitations(rounded_daily)
+                del self.daily_precip_7days
+                self.daily_precip_7days = None
 
             if not discard_only:
                 t0 = time.time()
