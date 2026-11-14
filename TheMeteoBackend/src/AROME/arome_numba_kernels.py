@@ -218,14 +218,27 @@ if HAS_NUMBA:
                 dew_point = (243.04 * alpha) / (17.625 - alpha)
                 dew_point_spread = max(0.0, t - dew_point)
 
-                # Brouillard
-                fog_near_sat = (h >= 95.0) and (dew_point_spread <= 0.9)
-                fog_cond = (lc >= 60.0) or ((h >= 95.0) and (lc >= 40.0))
-                fog_rad = fog_near_sat and fog_cond and (w >= 0.8) and (w <= 2.8) and (g <= 6.5)
-                fog_adv = (h >= 97.0) and (dew_point_spread <= 0.5) and (lc >= 85.0) and (w <= 5.0) and (g <= 8.5)
+                # Brouillard (WMO 45 / 48)
+                fog_near_sat = (h >= 96.0) and (dew_point_spread <= 0.6)
+                fog_cond = (lc >= 50.0) or ((h >= 98.0) and (lc >= 30.0))
+                fog_rad = (
+                    (fog_near_sat and fog_cond and (w >= 0.5) and (w <= 2.8) and (g <= 5.5))
+                    or ((h >= 98.0) and (dew_point_spread <= 0.4) and (lc >= 75.0) and (w < 0.5) and (g <= 4.0))
+                )
+                fog_adv = (h >= 97.5) and (dew_point_spread <= 0.4) and (lc >= 85.0) and (w <= 4.5) and (g <= 8.0)
 
                 if fog_rad or fog_adv:
                     out_wmo[y, x] = 48 if t <= 0.0 else 45
+                    continue
+
+                # Brume (WMO 10)
+                mist_near_sat = (h >= 92.0) and (dew_point_spread <= 1.3)
+                mist_cond = (lc >= 35.0) or ((h >= 95.0) and (dew_point_spread <= 0.8) and (lc >= 15.0))
+                mist_rad = mist_near_sat and mist_cond and (w <= 3.5) and (g <= 7.0)
+                mist_adv = (h >= 94.0) and (dew_point_spread <= 0.9) and (lc >= 70.0) and (w <= 5.5) and (g <= 9.5)
+
+                if mist_rad or mist_adv:
+                    out_wmo[y, x] = 10
                     continue
 
                 # Ciel sec standard
@@ -1057,34 +1070,45 @@ if HAS_NUMBA:
                         dew_point = (243.04 * alpha) / (17.625 - alpha)
                         dew_point_spread = max(0.0, t - dew_point)
 
-                        fog_near_sat = (h >= 95.0) and (dew_point_spread <= 0.9)
-                        fog_cond = (lc >= 60.0) or ((h >= 95.0) and (lc >= 40.0))
-                        fog_rad = fog_near_sat and fog_cond and (w >= 0.8) and (w <= 2.8) and (g <= 6.5)
-                        fog_adv = (h >= 97.0) and (dew_point_spread <= 0.5) and (lc >= 85.0) and (w <= 5.0) and (g <= 8.5)
+                        fog_near_sat = (h >= 96.0) and (dew_point_spread <= 0.6)
+                        fog_cond = (lc >= 50.0) or ((h >= 98.0) and (lc >= 30.0))
+                        fog_rad = (
+                            (fog_near_sat and fog_cond and (w >= 0.5) and (w <= 2.8) and (g <= 5.5))
+                            or ((h >= 98.0) and (dew_point_spread <= 0.4) and (lc >= 75.0) and (w < 0.5) and (g <= 4.0))
+                        )
+                        fog_adv = (h >= 97.5) and (dew_point_spread <= 0.4) and (lc >= 85.0) and (w <= 4.5) and (g <= 8.0)
 
                         if fog_rad or fog_adv:
                             wmo_code = 48 if t <= 0.0 else 45
                         else:
-                            if (lc < 20.0) and (mc < 20.0) and (hc < 30.0):
-                                wmo_code = 0
-                            elif (hc >= 50.0) and (lc < 15.0) and (mc < 15.0):
-                                wmo_code = 4
-                            elif (hc > lc) and (hc > mc) and (hc >= 15.0) and (lc < 5.0) and (mc < 5.0):
-                                wmo_code = 4
-                            else:
-                                opaque = max(lc, mc)
-                                if opaque <= 30.0:
-                                    wmo_code = 1
-                                elif opaque <= 70.0:
-                                    wmo_code = 2
-                                else:
-                                    wmo_code = 3
+                            mist_near_sat = (h >= 92.0) and (dew_point_spread <= 1.3)
+                            mist_cond = (lc >= 35.0) or ((h >= 95.0) and (dew_point_spread <= 0.8) and (lc >= 15.0))
+                            mist_rad = mist_near_sat and mist_cond and (w <= 3.5) and (g <= 7.0)
+                            mist_adv = (h >= 94.0) and (dew_point_spread <= 0.9) and (lc >= 70.0) and (w <= 5.5) and (g <= 9.5)
 
-                            if has_pop:
-                                if wmo_code == 0 and pop_val >= 60.0:
-                                    wmo_code = 2
-                                elif (wmo_code == 0 or wmo_code == 1) and pop_val >= 80.0:
-                                    wmo_code = 3
+                            if mist_rad or mist_adv:
+                                wmo_code = 10
+                            else:
+                                if (lc < 20.0) and (mc < 20.0) and (hc < 30.0):
+                                    wmo_code = 0
+                                elif (hc >= 50.0) and (lc < 15.0) and (mc < 15.0):
+                                    wmo_code = 4
+                                elif (hc > lc) and (hc > mc) and (hc >= 15.0) and (lc < 5.0) and (mc < 5.0):
+                                    wmo_code = 4
+                                else:
+                                    opaque = max(lc, mc)
+                                    if opaque <= 30.0:
+                                        wmo_code = 1
+                                    elif opaque <= 70.0:
+                                        wmo_code = 2
+                                    else:
+                                        wmo_code = 3
+
+                                if has_pop:
+                                    if wmo_code == 0 and pop_val >= 60.0:
+                                        wmo_code = 2
+                                    elif (wmo_code == 0 or wmo_code == 1) and pop_val >= 80.0:
+                                        wmo_code = 3
 
                 # Affectation finale du pixel dans les buffers cibles
                 out_wmo[y, x] = wmo_code

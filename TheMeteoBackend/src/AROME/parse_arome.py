@@ -829,19 +829,31 @@ def set_wmo(step_data, thunderstorm_prob_2d=None, pop_2d=None, nominal_precip_2d
     wmo_grid[dry_base_mask & (wmo_grid == -1)] = 3                           # Couvert / Très nuageux
 
     # ------------------------------------------------------------------
-    # 4. BROUILLARD (WMO 45 / 48) — 100% PHYSIQUE (THERMODYNAMIQUE + DYNAMIQUE)
+    # 4. BROUILLARD (WMO 45 / 48) & BRUME (WMO 10) — 100% PHYSIQUE
     # ------------------------------------------------------------------
-    # A) Quasi-saturation de surface : HR >= 95% et dépression T - Td <= 0.9°C
-    fog_near_saturation = (humidity >= 95.0) & (dew_point_spread <= 0.9)
+    # A) Quasi-saturation de surface : HR >= 96% et dépression T - Td <= 0.6°C
+    fog_near_saturation = (humidity >= 96.0) & (dew_point_spread <= 0.6)
     # B) Eau liquide condensée en basse couche (nuages bas au sol) :
-    #    Dans AROME, la présence de brouillard au sol s'accompagne d'une nébulosité basse forte
-    fog_condensation = (low_cloud >= 60.0) | ((humidity >= 95.0) & (low_cloud >= 40.0))
-    # C) Brouillard de rayonnement (vent très faible / calme, pas de turbulence destructrice) vent entre 3 et 10kph (0.8 à 2.8 m/s) et rafales < 6.5 m/s
-    fog_radiation = fog_near_saturation & fog_condensation & (wind_speed >= .8) & (wind_speed <= 2.8) & (gust_speed <= 6.5)
-    # D) Brouillard d'advection côtière (saturation extrême, tolérance d'un vent modéré)
-    fog_advection = (humidity >= 97.0) & (dew_point_spread <= 0.5) & (low_cloud >= 85.0) & (wind_speed <= 5.0) & (gust_speed <= 8.5)
+    #    Dans AROME, la présence de brouillard au sol s'accompagne d'une nébulosité basse marquée
+    fog_condensation = (low_cloud >= 50.0) | ((humidity >= 98.0) & (low_cloud >= 30.0))
+    # C) Brouillard de rayonnement (vent 0.5–2.8 m/s et rafales <= 5.5 m/s, ou calme < 0.5 m/s sous saturation extrême)
+    fog_radiation = (
+        (fog_near_saturation & fog_condensation & (wind_speed >= 0.5) & (wind_speed <= 2.8) & (gust_speed <= 5.5))
+        | ((humidity >= 98.0) & (dew_point_spread <= 0.4) & (low_cloud >= 75.0) & (wind_speed < 0.5) & (gust_speed <= 4.0))
+    )
+    # D) Brouillard d'advection côtière / stratus au sol (vent <= 4.5 m/s et rafales <= 8.0 m/s)
+    fog_advection = (humidity >= 97.5) & (dew_point_spread <= 0.4) & (low_cloud >= 85.0) & (wind_speed <= 4.5) & (gust_speed <= 8.0)
 
     fog_mask = dry_base_mask & (fog_radiation | fog_advection)
+
+    # E) Brume (WMO 10) : pré-condensation humide, dissipation ou brume calme (hors brouillard établi)
+    mist_near_saturation = (humidity >= 92.0) & (dew_point_spread <= 1.3)
+    mist_condensation = (low_cloud >= 35.0) | ((humidity >= 95.0) & (dew_point_spread <= 0.8) & (low_cloud >= 15.0))
+    mist_radiation = mist_near_saturation & mist_condensation & (wind_speed <= 3.5) & (gust_speed <= 7.0)
+    mist_advection = (humidity >= 94.0) & (dew_point_spread <= 0.9) & (low_cloud >= 70.0) & (wind_speed <= 5.5) & (gust_speed <= 9.5)
+
+    mist_mask = dry_base_mask & (~fog_mask) & (mist_radiation | mist_advection)
+    wmo_grid[mist_mask] = 10
 
     # Affectation : Brouillard givrant (WMO 48 si T <= 0°C) vs Brouillard standard (WMO 45 si T > 0°C)
     wmo_grid[fog_mask & (temp <= 0.0)] = 48
@@ -850,9 +862,9 @@ def set_wmo(step_data, thunderstorm_prob_2d=None, pop_2d=None, nominal_precip_2d
     # Cohérence PoP / Ciel : éviter ciel bleu pur (WMO 0) ou peu nuageux sous fort risque d'averse
     if pop_2d is not None:
         pop_arr = np.nan_to_num(pop_2d, nan=0.0)
-        high_pop_clear = dry_base_mask & (~fog_mask) & (wmo_grid == 0) & (pop_arr >= 60.0)
+        high_pop_clear = dry_base_mask & (~fog_mask) & (~mist_mask) & (wmo_grid == 0) & (pop_arr >= 60.0)
         wmo_grid[high_pop_clear] = 2  # Partiellement nuageux / Risque d'averse
-        very_high_pop_clear = dry_base_mask & (~fog_mask) & ((wmo_grid == 0) | (wmo_grid == 1)) & (pop_arr >= 80.0)
+        very_high_pop_clear = dry_base_mask & (~fog_mask) & (~mist_mask) & ((wmo_grid == 0) | (wmo_grid == 1)) & (pop_arr >= 80.0)
         wmo_grid[very_high_pop_clear] = 3  # Couvert / Menace d'averse
 
     # ------------------------------------------------------------------
