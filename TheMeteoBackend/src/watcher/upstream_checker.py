@@ -138,8 +138,8 @@ def check_ecmwf_upstream(timeout: float = 18.0) -> Tuple[Optional[str], Optional
     try:
         from src.download_scripts.download_ifs import detect_latest_complete_ifs_run
         run_h, run_d = detect_latest_complete_ifs_run(
-            source="azure",
-            timeout_per_probe=6.0,
+            source="aws",
+            timeout_per_probe=4.0,
             max_total_sec=timeout,
             fallback_to_schedule=False
         )

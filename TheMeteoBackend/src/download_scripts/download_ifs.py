@@ -1226,28 +1226,34 @@ def detect_latest_complete_ifs_run(
     ne puisse jamais bloquer le démon ou entrer en conflit avec la mise en veille matérielle.
     """
     import socket
+    import requests
     from datetime import datetime, timezone, timedelta
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
     start_ts = time.time()
     now_utc = datetime.now(timezone.utc)
-    
-    # 1. Candidats récents par ordre antéchronologique (dernières 24h)
+
+    # 1. 4 derniers runs synoptiques en ignorant ceux initialisés il y a moins de 5h00
+    #    (ECMWF publie 06z/18z à H+6h27 et 00z/12z à H+7h34)
     candidate_runs = []
     for d_offset in [0, 1]:
         d = now_utc - timedelta(days=d_offset)
         for h in [18, 12, 6, 0]:
             candidate_dt = datetime(d.year, d.month, d.day, h, 0, 0, tzinfo=timezone.utc)
-            if candidate_dt <= now_utc:
+            if (now_utc - candidate_dt).total_seconds() >= 5 * 3600:
                 candidate_runs.append((h, d.strftime("%Y-%m-%d")))
 
-    # On ne teste que les 3 runs les plus récents (suffisant pour trouver le dernier complet)
-    candidate_runs = candidate_runs[:3]
+    candidate_runs = candidate_runs[:4]
 
-    # Priorité absolue aux miroirs Cloud (Azure Blob, AWS S3, Google Cloud) :
-    # ils gèrent parfaitement les Range-Requests HTTP (< 50 Ko téléchargés en < 0.5s).
-    # Le serveur central de Bologne ('ecmwf') ne gère pas Range sur ce flux et tenterait
-    # de télécharger le fichier brut complet de plusieurs Go, provoquant un blocage réseau.
+    head_mirror_urls = {
+        "aws": lambda ymd, h, fn: f"https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/{ymd}/{h:02d}z/ifs/0p25/enfo/{fn}",
+        "google": lambda ymd, h, fn: f"https://storage.googleapis.com/ecmwf-open-data/{ymd}/{h:02d}z/ifs/0p25/enfo/{fn}",
+        "ecmwf": lambda ymd, h, fn: f"https://data.ecmwf.int/forecasts/{ymd}/{h:02d}z/ifs/0p25/enfo/{fn}",
+    }
+    head_order = ["aws", "google", "ecmwf"]
+    if source in head_mirror_urls:
+        head_order = [source] + [m for m in head_order if m != source]
+
     cloud_mirrors = ["azure", "aws", "google"]
     if source in cloud_mirrors:
         sources_to_try = [source] + [s for s in cloud_mirrors if s != source]
@@ -1257,23 +1263,79 @@ def detect_latest_complete_ifs_run(
     # Définition d'un timeout socket par défaut pour se prémunir des demi-connexions zombies
     old_socket_timeout = socket.getdefaulttimeout()
     socket.setdefaulttimeout(timeout_per_probe + 2.0)
+    session = requests.Session()
 
     try:
         for run_h, run_d in candidate_runs:
             if time.time() - start_ts >= max_total_sec:
                 break
 
-            test_step = 72 if run_h in [6, 18] else 204
+            ymd = run_d.replace("-", "")
+            test_step = 144 if run_h in (6, 18) else 204
+            grib_name = f"{ymd}{run_h:02d}0000-{test_step}h-enfo-ef.grib2"
+            idx_name = f"{ymd}{run_h:02d}0000-{test_step}h-enfo-ef.index"
+
+            saw_404 = False
+            head_timeout = min(3.0, float(timeout_per_probe))
+
+            # Sonde HTTP HEAD directe (< 200ms, 0 téléchargement) sur les miroirs publics directs
+            for m_name in head_order:
+                if time.time() - start_ts >= max_total_sec:
+                    break
+                grib_url = head_mirror_urls[m_name](ymd, run_h, grib_name)
+                idx_url = head_mirror_urls[m_name](ymd, run_h, idx_name)
+                try:
+                    resp = session.head(grib_url, timeout=head_timeout, allow_redirects=True)
+                    if resp.status_code == 200:
+                        cl_str = resp.headers.get("Content-Length")
+                        try:
+                            content_len = int(cl_str) if cl_str is not None else 0
+                        except ValueError:
+                            content_len = 0
+
+                        if content_len > 10_000_000:
+                            if logger:
+                                logger.info(
+                                    f"Dernier run ECMWF IFS 100% COMPLET validé (HEAD '{m_name}', "
+                                    f"{content_len / (1024 * 1024):.1f} Mo) : {run_h:02d}z ({run_d})"
+                                )
+                            return run_h, run_d
+
+                        idx_resp = session.head(idx_url, timeout=head_timeout, allow_redirects=True)
+                        if idx_resp.status_code == 200:
+                            if logger:
+                                logger.info(
+                                    f"Dernier run ECMWF IFS 100% COMPLET validé (HEAD '{m_name}' .index) : "
+                                    f"{run_h:02d}z ({run_d})"
+                                )
+                            return run_h, run_d
+                    elif resp.status_code == 404:
+                        saw_404 = True
+                        if logger:
+                            logger.debug(f"Sonde HEAD IFS {run_h:02d}z ({run_d}) sur '{m_name}' : HTTP 404")
+                    else:
+                        if logger:
+                            logger.debug(f"Sonde HEAD IFS {run_h:02d}z ({run_d}) sur '{m_name}' : HTTP {resp.status_code}")
+                except Exception as ex_head:
+                    if logger:
+                        logger.debug(f"Sonde HEAD IFS {run_h:02d}z ({run_d}) sur '{m_name}' : erreur réseau ({ex_head})")
+
+            # Si les miroirs ont répondu HTTP 404, ce run n'est pas encore publié -> candidat suivant
+            if saw_404:
+                continue
+
+            # Fallback Client.retrieve (1 seul membre cf) uniquement si toutes les requêtes HEAD ont échoué sur erreur réseau
             from src.utils.ram_storage import get_ram_path
-            test_file = str(get_ram_path(f"_probe_ifs_{os.getpid()}_{run_d}_{run_h:02d}_{test_step}.grib"))
 
             for s_src in sources_to_try:
                 if time.time() - start_ts >= max_total_sec:
                     break
 
-                def _fetch_sample():
+                test_file = str(get_ram_path(f"_probe_ifs_{os.getpid()}_{s_src}_{run_d}_{run_h:02d}_{test_step}.grib"))
+
+                def _fetch_sample(src=s_src, dt=run_d, hr=run_h, st=test_step, tf=test_file):
                     client = Client(
-                        source=s_src,
+                        source=src,
                         model="ifs",
                         resol="0p25",
                         maximum_retries=1,
@@ -1281,14 +1343,14 @@ def detect_latest_complete_ifs_run(
                         use_server_retry_after=False
                     )
                     client.retrieve(
-                        date=run_d,
-                        time=run_h,
-                        step=test_step,
-                        type="pf",
+                        date=dt,
+                        time=hr,
+                        step=st,
+                        type="cf",
                         param=["2t"],
-                        target=test_file
+                        target=tf
                     )
-                    return os.path.exists(test_file) and os.path.getsize(test_file) > 1000
+                    return os.path.exists(tf) and os.path.getsize(tf) > 1000
 
                 executor = ThreadPoolExecutor(max_workers=1)
                 try:
@@ -1318,6 +1380,7 @@ def detect_latest_complete_ifs_run(
                         except Exception:
                             pass
     finally:
+        session.close()
         socket.setdefaulttimeout(old_socket_timeout)
 
     if not fallback_to_schedule:

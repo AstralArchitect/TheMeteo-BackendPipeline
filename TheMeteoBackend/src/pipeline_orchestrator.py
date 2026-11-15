@@ -25,11 +25,11 @@ import argparse
 import logging
 import threading
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, List, Dict, Set, Optional, Any
+from typing import Callable, List, Dict, Set, Optional, Any, Union, Tuple
 
 project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
@@ -146,11 +146,14 @@ class DynamicPipelineOrchestrator:
         debug: bool = False,
         dedicated_server: bool = False,
         keep_bin: bool = False,
-        force: bool = False
+        force: bool = False,
+        ifs_run_time: Optional[Union[int, str]] = None
     ):
         self.output_dir = Path(output_dir)
         self.log_file = self.output_dir / "downloader.log"
         self.run_time = run_time
+        self.ifs_run_time = ifs_run_time
+        self._resolved_ifs_run: Optional[Tuple[int, str]] = None
         self.source = source
         self.threads = threads
         self.no_arome = bool(no_arome)
@@ -722,6 +725,60 @@ class DynamicPipelineOrchestrator:
         self._cleanup_arome_ram()
         purge_all_model_runs(data_dir=self.output_dir)
 
+    def _resolve_ifs_run(self, logger=None) -> Tuple[Optional[int], Optional[str]]:
+        """
+        Résout l'échéance cible ECMWF IFS/AIFS sous forme (eff_time, eff_date).
+        Priorité :
+          1. Cache déjà résolu à l'étape IFS (_resolved_ifs_run)
+          2. self.ifs_run_time (ou self.run_time) : chaîne ISO 8601 ou heure (0, 6, 12, 18)
+          3. Sonde amont detect_latest_complete_ifs_run(..., fallback_to_schedule=True)
+        """
+        if self._resolved_ifs_run is not None:
+            return self._resolved_ifs_run
+
+        raw_val = self.ifs_run_time if self.ifs_run_time is not None else self.run_time
+        eff_time: Optional[int] = None
+        eff_date: Optional[str] = None
+
+        if raw_val is not None:
+            raw_str = str(raw_val).strip()
+            from src.watcher.upstream_checker import parse_run_datetime
+            if "T" in raw_str or "-" in raw_str:
+                dt = parse_run_datetime(raw_str)
+                if dt is not None:
+                    dt_utc = dt.astimezone(timezone.utc)
+                    eff_time = dt_utc.hour
+                    eff_date = dt_utc.strftime("%Y-%m-%d")
+
+            if eff_time is None:
+                cleaned = raw_str.lower().rstrip("z")
+                if cleaned.isdigit():
+                    eff_time = int(cleaned) % 24
+                    now_utc = datetime.now(timezone.utc)
+                    cand_dt = now_utc.replace(hour=eff_time, minute=0, second=0, microsecond=0)
+                    if cand_dt > now_utc:
+                        cand_dt -= timedelta(days=1)
+                    eff_date = cand_dt.strftime("%Y-%m-%d")
+
+        if eff_time is None:
+            from src.download_scripts.download_ifs import detect_latest_complete_ifs_run
+            eff_time, eff_date = detect_latest_complete_ifs_run(
+                source=self.source,
+                logger=logger,
+                fallback_to_schedule=True
+            )
+
+        if eff_time is not None:
+            if not eff_date:
+                now_utc = datetime.now(timezone.utc)
+                cand_dt = now_utc.replace(hour=eff_time, minute=0, second=0, microsecond=0)
+                if cand_dt > now_utc:
+                    cand_dt -= timedelta(days=1)
+                eff_date = cand_dt.strftime("%Y-%m-%d")
+            self._resolved_ifs_run = (eff_time, eff_date)
+
+        return eff_time, eff_date
+
     # --- THREAD 1 : PRODUCTEUR (TÉLÉCHARGEMENT SÉQUENTIEL PRIORITAIRE) ---
     def _download_producer_worker(self):
         logger = logging.getLogger("orchestrator.downloader")
@@ -828,29 +885,20 @@ class DynamicPipelineOrchestrator:
                 print("⚡ [2/3] Téléchargement & Parsing Streaming IFS au fil de l'eau (Priorité #2, Zéro écriture SSD)...", file=sys.__stdout__, flush=True)
                 print("=" * 70, file=sys.__stdout__, flush=True)
         
-                from src.download_scripts.download_ifs import download_ifs_worker, detect_latest_complete_ifs_run
+                from src.download_scripts.download_ifs import download_ifs_worker
                 from src.IFS.parse_ifs_utils import IFSStreamCoordinator, parse_ifs_stream
                 from src.watcher.upstream_checker import get_latest_local_state, is_strictly_newer_run
-                
-                eff_time = self.run_time
-                eff_date = None
-                if eff_time is None:
-                    eff_time, eff_date = detect_latest_complete_ifs_run(
-                        source=self.source,
-                        logger=logger,
-                        fallback_to_schedule=False
-                    )
+
+                eff_time, eff_date = self._resolve_ifs_run(logger)
 
                 state_file = self.output_dir / ".pipeline_state.json"
                 local_st = get_latest_local_state(state_file)
-                latest_ifs_local = local_st.get("ifs_latest_run") or local_st.get("ifs_short_latest_run")
+                latest_ifs_local = local_st.get("ifs_latest_run")
 
                 if eff_time is None:
                     self._skip_ifs_pipeline("Aucun run complet confirmé disponible sur les serveurs ECMWF (en attente). Skip.")
                     self._skip_extended_pipeline("En attente d'un nouveau run IFS.")
                 else:
-                    if not eff_date:
-                        eff_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                     detected_ifs_iso = f"{eff_date}T{eff_time:02d}:00:00Z"
 
                     if not self.force and latest_ifs_local and not is_strictly_newer_run(detected_ifs_iso, latest_ifs_local):
@@ -912,20 +960,13 @@ class DynamicPipelineOrchestrator:
                 print("⚡ [3/3] Téléchargement & Parsing Streaming AIFS au fil de l'eau (Priorité #3, Zéro .npy, Offsets Directs)...", file=sys.__stdout__, flush=True)
                 print("=" * 70, file=sys.__stdout__, flush=True)
 
-                from src.download_scripts.download_ifs import download_aifs_worker, detect_latest_complete_ifs_run
+                from src.download_scripts.download_ifs import download_aifs_worker
                 from src.IFS.parse_ifs_utils import IFSStreamCoordinator
                 from src.AIFS.parse_aifs import parse_aifs_stream
                 from src.utils.ram_storage import get_ram_base_dir
                 from src.watcher.upstream_checker import get_latest_local_state, is_strictly_newer_run
 
-                eff_time = self.run_time
-                eff_date = None
-                if eff_time is None:
-                    eff_time, eff_date = detect_latest_complete_ifs_run(
-                        source=self.source,
-                        logger=logger,
-                        fallback_to_schedule=False
-                    )
+                eff_time, eff_date = self._resolve_ifs_run(logger)
 
                 state_file = self.output_dir / ".pipeline_state.json"
                 local_st = get_latest_local_state(state_file)
@@ -934,8 +975,6 @@ class DynamicPipelineOrchestrator:
                 if eff_time is None:
                     self._skip_extended_pipeline("Aucun run AIFS complet confirmé disponible sur les serveurs ECMWF (en attente). Skip.")
                 else:
-                    if not eff_date:
-                        eff_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                     detected_aifs_iso = f"{eff_date}T{eff_time:02d}:00:00Z"
 
                     if not self.force and latest_aifs_local and not is_strictly_newer_run(detected_aifs_iso, latest_aifs_local):
@@ -1256,6 +1295,7 @@ def main():
     parser = argparse.ArgumentParser(description="Orchestrateur intelligent de téléchargement et parsing TheMeteo")
     parser.add_argument("--output-dir", type=str, default="data", help="Répertoire de données (défaut: data)")
     parser.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18], help="Heure du run UTC (0, 6, 12, 18)")
+    parser.add_argument("--ifs-time", type=str, default=None, help="Run cible ECMWF IFS/AIFS (ISO 8601 ou heure UTC 0, 6, 12, 18)")
     parser.add_argument("--source", type=str, default="ecmwf", choices=["azure", "aws", "google", "ecmwf"], help="Miroir ECMWF (défaut: ecmwf - Data Center Bologne)")
     parser.add_argument("--threads", type=int, default=10, help="Threads de téléchargement par modèle (défaut: 10)")
     parser.add_argument("--no-arome", action="store_true", help="Désactiver AROME")
@@ -1295,7 +1335,8 @@ def main():
         debug=args.debug,
         dedicated_server=args.dedicated_server,
         keep_bin=args.keep_bin,
-        force=args.force
+        force=args.force,
+        ifs_run_time=args.ifs_time
     )
     orchestrator.run()
 

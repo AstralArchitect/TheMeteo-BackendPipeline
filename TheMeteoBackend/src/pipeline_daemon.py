@@ -281,10 +281,7 @@ class TheMeteoDaemon:
             "--threads", str(dl_threads)
         ]
         if ifs_run and not no_ifs:
-            from src.watcher.upstream_checker import parse_run_datetime
-            dt_ifs = parse_run_datetime(ifs_run)
-            if dt_ifs is not None:
-                cmd.extend(["--time", str(dt_ifs.hour)])
+            cmd.extend(["--ifs-time", str(ifs_run)])
         if no_arome:
             cmd.append("--no-arome")
         if no_ifs:
