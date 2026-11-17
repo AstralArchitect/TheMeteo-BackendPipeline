@@ -21,6 +21,27 @@ from typing import Dict, Any, Tuple, Optional
 DIR = Path(__file__).resolve().parent
 CONFIG_PATH = DIR / "rtcwake.conf"
 STATUS_PATH = DIR / "status.json"
+PROC_UPTIME_PATH = Path("/proc/uptime")
+PROC_STAT_PATH = Path("/proc/stat")
+SYS_CLASS_NET = Path("/sys/class/net")
+DEFAULT_BUSY_LOCK_PATH = "/tmp/themeteo_busy.lock"
+
+MIN_RTCWAKE_SLEEP_SEC = 240       # 4 min min avant tout appel rtcwake
+MIN_PRE_WAKE_MARGIN_SEC = 180     # 3 min min d'avance pour renégociation DHCPv4/DHCPv6/DNS sur eno1
+MIN_UPTIME_FLOOR_SEC = 180        # Plancher minimum (3 min) de délai de grâce au démarrage
+NET_QUIET_THRESHOLD_BPS = 8192.0  # 8 Ko/s
+CPU_QUIET_THRESHOLD_PCT = 15.0    # 15% CPU
+
+_LAST_SUSPEND_ATTEMPTED = True
+
+
+def _set_last_suspend_attempted(val: bool) -> None:
+    global _LAST_SUSPEND_ATTEMPTED
+    _LAST_SUSPEND_ATTEMPTED = val
+
+
+def _get_last_suspend_attempted() -> bool:
+    return _LAST_SUSPEND_ATTEMPTED
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,9 +79,13 @@ def load_config() -> Dict[str, Any]:
         "snooze_interval_sec": 1800,
         "min_sleep_sec": 600,
         "pre_wake_margin_sec": 300,
+        "min_uptime_sec": 300,
         "check_interval_sec": 5,
         "themeteo_state_path": "/home/matth/Documents/TheMeteo/TheMeteoBackend/data/.pipeline_state.json",
-        "sleep_mode": "auto"
+        "sleep_mode": "auto",
+        "busy_lock_path": DEFAULT_BUSY_LOCK_PATH,
+        "net_interface": "eno1",
+        "net_cpu_quiet_sec": 15,
     }
     if not CONFIG_PATH.exists():
         return cfg
@@ -78,12 +103,17 @@ def load_config() -> Dict[str, Any]:
                         "fast_idle_threshold_sec",
                         "pending_wait_timeout_sec",
                         "snooze_interval_sec",
-                        "min_sleep_sec",
-                        "pre_wake_margin_sec",
-                        "check_interval_sec"
+                        "check_interval_sec",
+                        "net_cpu_quiet_sec",
                     ):
                         cfg[k] = max(2, int(v))
-                    elif k in ("themeteo_state_path", "sleep_mode"):
+                    elif k == "min_sleep_sec":
+                        cfg[k] = max(MIN_RTCWAKE_SLEEP_SEC, int(v))
+                    elif k == "pre_wake_margin_sec":
+                        cfg[k] = max(MIN_PRE_WAKE_MARGIN_SEC, int(v))
+                    elif k == "min_uptime_sec":
+                        cfg[k] = max(MIN_UPTIME_FLOOR_SEC, int(v))
+                    elif k in ("themeteo_state_path", "sleep_mode", "busy_lock_path", "net_interface"):
                         cfg[k] = v
     except Exception as e:
         logger.warning(f"Erreur de lecture de {CONFIG_PATH} : {e}")
@@ -346,8 +376,279 @@ def is_themeteo_service_active() -> Tuple[bool, str]:
         return True, f"inconnu ({ex})"
 
 
-def is_themeteo_pipeline_active() -> Tuple[bool, str]:
-    """Vérifie si le pipeline de calcul/téléchargement TheMeteo est actuellement actif."""
+def _monotonic_clock() -> Tuple[float, float]:
+    """
+    Retourne (time.monotonic(), CLOCK_BOOTTIME).
+    Sur Linux, CLOCK_BOOTTIME inclut le temps passé en veille (s2idle/freeze/mem),
+    contrairement à CLOCK_MONOTONIC qui peut être figé pendant le gel du noyau.
+    """
+    t_mono = time.monotonic()
+    t_boot = time.clock_gettime(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else t_mono
+    return t_mono, t_boot
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Vérifie si un processus avec ce PID est actif sous Linux."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return os.path.exists(f"/proc/{pid}")
+
+
+def get_system_uptime_seconds() -> Optional[float]:
+    """Lit /proc/uptime et retourne la durée d'activité du système en secondes."""
+    try:
+        if PROC_UPTIME_PATH.exists():
+            raw = PROC_UPTIME_PATH.read_text(encoding="utf-8").strip()
+            if raw:
+                return float(raw.split()[0])
+    except Exception as ex:
+        logger.debug(f"Erreur lecture {PROC_UPTIME_PATH} : {ex}")
+    return None
+
+
+def get_backoff_delay_sec(echecs_consecutifs: int) -> int:
+    """
+    Retourne le délai de temporisation progressive (backoff) en secondes :
+    - 1er échec   : 5 min (300s)
+    - 2e échec    : 15 min (900s)
+    - 3e échec    : 30 min (1800s)
+    - >= 4 échecs : 2 heures (7200s, coupe-circuit)
+    """
+    if echecs_consecutifs <= 0:
+        return 0
+    if echecs_consecutifs == 1:
+        return 300
+    if echecs_consecutifs == 2:
+        return 900
+    if echecs_consecutifs == 3:
+        return 1800
+    return 7200
+
+
+def evaluate_suspend_result(
+    resumed: bool,
+    duree_reelle: float,
+    duree_demandee: float,
+    alert_30s_triggered: bool,
+    echecs_consecutifs: int
+) -> Tuple[int, int, str]:
+    """
+    Évalue l'issue d'un cycle de veille et met à jour echecs_consecutifs et la pause backoff.
+    Retourne : (nouveau_echecs_consecutifs, backoff_delay_sec, statut_code)
+    """
+    premature_wake = (duree_demandee > 120.0 and duree_reelle < 60.0)
+    if (not resumed) or alert_30s_triggered or premature_wake:
+        new_echecs = echecs_consecutifs + 1
+        return new_echecs, get_backoff_delay_sec(new_echecs), "failure"
+
+    if resumed and (not alert_30s_triggered) and duree_reelle >= 120.0:
+        return 0, 0, "reset"
+
+    return echecs_consecutifs, 0, "unchanged"
+
+
+def compute_wake_target_timestamp(
+    next_run_dt_utc: datetime,
+    pre_wake_margin_sec: int,
+    is_snooze: bool = False
+) -> Tuple[float, int]:
+    """
+    Calcule le timestamp UTC/local cible pour l'alarme RTC en garantissant
+    une marge d'avance >= 3 min (180s) afin de permettre à NetworkManager de
+    renégocier DHCPv4/DHCPv6 et DNS sur eno1 avant la collecte.
+    """
+    next_run_ts = next_run_dt_utc.replace(tzinfo=timezone.utc).timestamp()
+    wake_margin = MIN_PRE_WAKE_MARGIN_SEC if is_snooze else max(MIN_PRE_WAKE_MARGIN_SEC, int(pre_wake_margin_sec))
+    return next_run_ts - wake_margin, wake_margin
+
+
+def _flush_and_sync_disks() -> None:
+    """Force le vidage des tampons logs/Python (stdout/stderr) et appelle os.sync()."""
+    try:
+        for handler in logging.getLogger().handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
+        for handler in logger.handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        os.sync()
+    except Exception as ex:
+        logger.debug(f"Erreur lors de os.sync() : {ex}")
+
+
+def check_busy_lock(lock_path: Path = Path(DEFAULT_BUSY_LOCK_PATH)) -> Tuple[bool, Optional[int], str]:
+    """
+    Vérifie le fichier verrou partagé (/tmp/themeteo_busy.lock).
+    Nettoie automatiquement un verrou orphelin si le PID n'est plus vivant.
+    Retourne : (is_locked, owner_pid, message)
+    """
+    try:
+        if not lock_path.exists():
+            return False, None, ""
+        raw_lines = lock_path.read_text(encoding="utf-8").splitlines()
+        owner_pid = None
+        if raw_lines:
+            try:
+                owner_pid = int(raw_lines[0].strip())
+            except ValueError:
+                owner_pid = None
+
+        if owner_pid is not None and _is_pid_alive(owner_pid):
+            return True, owner_pid, f"verrou inter-processus actif ({lock_path} — PID {owner_pid})"
+
+        # Verrou orphelin (processus mort ou fichier invalide) : nettoyage propre
+        try:
+            lock_path.unlink(missing_ok=True)
+            logger.info(f"🧹 Verrou inter-processus orphelin nettoyé ({lock_path}, PID={owner_pid})")
+        except Exception as ex:
+            logger.debug(f"Impossible de nettoyer le verrou orphelin {lock_path} : {ex}")
+        return False, None, ""
+    except Exception as ex:
+        logger.debug(f"Erreur lecture verrou {lock_path} : {ex}")
+        return False, None, ""
+
+
+class SystemQuietMonitor:
+    """
+    Vérifie que la charge CPU globale et le trafic réseau sur eno1 restent calmes
+    pendant au moins net_cpu_quiet_sec (15s) avant d'autoriser la mise en veille.
+    """
+    def __init__(
+        self,
+        interface: str = "eno1",
+        quiet_required_sec: float = 15.0,
+        net_threshold_bps: float = NET_QUIET_THRESHOLD_BPS,
+        cpu_threshold_pct: float = CPU_QUIET_THRESHOLD_PCT
+    ):
+        self.interface = interface
+        self.quiet_required_sec = float(quiet_required_sec)
+        self.net_threshold_bps = float(net_threshold_bps)
+        self.cpu_threshold_pct = float(cpu_threshold_pct)
+        self._prev_mono: Optional[float] = None
+        self._prev_net_bytes: Optional[int] = None
+        self._prev_cpu_totals: Optional[Tuple[int, int]] = None
+        self.last_busy_mono: float = time.monotonic()
+        self.last_net_bps: float = 0.0
+        self.last_cpu_pct: float = 0.0
+
+    def reset(self, now_mono: Optional[float] = None) -> None:
+        self._prev_mono = None
+        self._prev_net_bytes = None
+        self._prev_cpu_totals = None
+        self.last_busy_mono = time.monotonic() if now_mono is None else now_mono
+        self.last_net_bps = 0.0
+        self.last_cpu_pct = 0.0
+
+    def _read_net_bytes(self) -> Optional[int]:
+        try:
+            iface_dir = SYS_CLASS_NET / self.interface / "statistics"
+            if iface_dir.exists():
+                rx = int((iface_dir / "rx_bytes").read_text(encoding="utf-8").strip())
+                tx = int((iface_dir / "tx_bytes").read_text(encoding="utf-8").strip())
+                return rx + tx
+
+            if SYS_CLASS_NET.exists():
+                total = 0
+                found = False
+                for p in SYS_CLASS_NET.iterdir():
+                    if p.name == "lo":
+                        continue
+                    stats = p / "statistics"
+                    if (stats / "rx_bytes").exists() and (stats / "tx_bytes").exists():
+                        rx = int((stats / "rx_bytes").read_text(encoding="utf-8").strip())
+                        tx = int((stats / "tx_bytes").read_text(encoding="utf-8").strip())
+                        total += rx + tx
+                        found = True
+                if found:
+                    return total
+        except Exception as ex:
+            logger.debug(f"Erreur lecture trafic réseau {self.interface} : {ex}")
+        return None
+
+    def _read_cpu_totals(self) -> Optional[Tuple[int, int]]:
+        try:
+            if PROC_STAT_PATH.exists():
+                for line in PROC_STAT_PATH.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("cpu "):
+                        vals = [int(x) for x in line.split()[1:]]
+                        if len(vals) >= 4:
+                            idle_all = vals[3] + (vals[4] if len(vals) > 4 else 0)
+                            return idle_all, sum(vals)
+        except Exception as ex:
+            logger.debug(f"Erreur lecture {PROC_STAT_PATH} : {ex}")
+        return None
+
+    def sample_and_check(self, now_mono: Optional[float] = None) -> Tuple[bool, float, str]:
+        now = time.monotonic() if now_mono is None else now_mono
+        cur_net = self._read_net_bytes()
+        cur_cpu = self._read_cpu_totals()
+
+        if self._prev_mono is not None and now > self._prev_mono:
+            dt = now - self._prev_mono
+            if cur_net is not None and self._prev_net_bytes is not None and cur_net >= self._prev_net_bytes:
+                self.last_net_bps = (cur_net - self._prev_net_bytes) / dt
+            if cur_cpu is not None and self._prev_cpu_totals is not None:
+                d_idle = cur_cpu[0] - self._prev_cpu_totals[0]
+                d_total = cur_cpu[1] - self._prev_cpu_totals[1]
+                if d_total > 0:
+                    self.last_cpu_pct = max(0.0, min(100.0, 100.0 * (1.0 - (d_idle / d_total))))
+
+            if self.last_net_bps > self.net_threshold_bps or self.last_cpu_pct > self.cpu_threshold_pct:
+                self.last_busy_mono = now
+
+        self._prev_mono = now
+        self._prev_net_bytes = cur_net
+        self._prev_cpu_totals = cur_cpu
+
+        quiet_elapsed = max(0.0, now - self.last_busy_mono)
+        is_quiet = quiet_elapsed >= self.quiet_required_sec
+        if not is_quiet:
+            rem = max(1, int(self.quiet_required_sec - quiet_elapsed))
+            msg = (
+                f"Activité CPU/réseau récente sur {self.interface} "
+                f"(CPU: {self.last_cpu_pct:.1f}%, Net: {self.last_net_bps / 1024:.1f} Ko/s — "
+                f"calme requis encore {rem}s/{int(self.quiet_required_sec)}s)"
+            )
+        else:
+            msg = (
+                f"Système calme depuis {int(quiet_elapsed)}s "
+                f"(CPU: {self.last_cpu_pct:.1f}%, Net {self.interface}: {self.last_net_bps / 1024:.1f} Ko/s)"
+            )
+        return is_quiet, quiet_elapsed, msg
+
+
+def is_themeteo_pipeline_active(lock_path: Path = Path(DEFAULT_BUSY_LOCK_PATH)) -> Tuple[bool, str]:
+    """
+    Vérifie si le pipeline de calcul/téléchargement TheMeteo est actuellement actif
+    (via le verrou inter-processus /tmp/themeteo_busy.lock et pgrep).
+    """
+    is_locked, _, lock_msg = check_busy_lock(lock_path)
+    if is_locked:
+        return True, lock_msg
+
     try:
         # Vérification des sous-processus orchestrateur, downloaders ou parsers
         res = subprocess.run([
@@ -608,7 +909,12 @@ def write_status(
     is_snooze: bool,
     wake_target_dt_local: datetime,
     can_sleep: bool,
-    sleep_block_reason: str
+    sleep_block_reason: str,
+    system_uptime_seconds: Optional[float] = None,
+    consecutive_failures: int = 0,
+    backoff_remaining_seconds: int = 0,
+    lock_file_active: bool = False,
+    net_cpu_quiet_seconds: float = 0.0
 ):
     """Écrit l'état complet dans status.json pour le CLI themeteo-rtcwake."""
     try:
@@ -635,11 +941,21 @@ def write_status(
             "wake_target_local": wake_target_dt_local.strftime("%Y-%m-%d %H:%M:%S"),
             "seconds_until_wake": max(0, int((wake_target_dt_local - now_dt).total_seconds())),
             "can_sleep_now": can_sleep,
-            "block_reason": sleep_block_reason
+            "block_reason": sleep_block_reason,
+            "system_uptime_seconds": round(system_uptime_seconds, 1) if system_uptime_seconds is not None else None,
+            "consecutive_failures": consecutive_failures,
+            "backoff_remaining_seconds": backoff_remaining_seconds,
+            "lock_file_active": lock_file_active,
+            "net_cpu_quiet_seconds": round(net_cpu_quiet_seconds, 1),
         }
         tmp_path = STATUS_PATH.with_suffix(".tmp")
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
         tmp_path.replace(STATUS_PATH)
         try:
             os.chmod(STATUS_PATH, 0o664)
@@ -652,19 +968,43 @@ def write_status(
 def execute_suspend(
     wake_target_ts: float,
     configured_sleep_mode: str = "auto",
-    env_mode: str = "desktop"
-) -> bool:
+    env_mode: str = "desktop",
+    busy_lock_path: str = DEFAULT_BUSY_LOCK_PATH
+) -> Tuple[bool, float, bool]:
     """
     Arme l'alarme matérielle RTC et suspend le système de manière adaptative :
-    - Si S3 (deep/mem) est supporté :
-        • Sur Desktop : arme RTC (-m no) puis appelle 'systemctl suspend' (fallback 'rtcwake -m mem').
-        • Sur Serveur : appelle directement 'sudo rtcwake -m mem -t <ts>'.
-    - Si S3 N'EST PAS supporté (ex: Soyo S4 Plus) :
-        • N'utilise PAS 'systemctl suspend' (qui ne fait pas de fallback S0ix).
-        • Utilise directement 'sudo rtcwake -m freeze -t <ts>' pour entrer en S0ix (s2idle).
+    - Applique les garde-fous pré-rtcwake (uptime minimal, durée minimale >= 4 min,
+      verrou inter-processus /tmp/themeteo_busy.lock, flush + os.sync()).
+    - Mesure la durée réelle du sommeil via horloge monotone (CLOCK_MONOTONIC / CLOCK_BOOTTIME).
+    - Retourne (resumed, duree_reelle, alert_30s_triggered).
     """
+    uptime_sec = get_system_uptime_seconds()
+    if uptime_sec is not None and uptime_sec < MIN_UPTIME_FLOOR_SEC:
+        logger.warning(
+            f"🛡️ Garde-fou uptime : démarrage récent ({int(uptime_sec)}s < {MIN_UPTIME_FLOOR_SEC}s) — mise en veille annulée."
+        )
+        _set_last_suspend_attempted(False)
+        return False, 0.0, False
+
+    remaining_sec = wake_target_ts - time.time()
+    if remaining_sec < MIN_RTCWAKE_SLEEP_SEC:
+        logger.info(
+            f"⏳ Durée de sommeil calculée ({int(remaining_sec)}s < {MIN_RTCWAKE_SLEEP_SEC}s) : attente Python sans appel rtcwake."
+        )
+        _set_last_suspend_attempted(False)
+        if remaining_sec > 0:
+            time.sleep(min(5.0, remaining_sec))
+        return False, 0.0, False
+
+    pipe_active, pipe_msg = is_themeteo_pipeline_active(Path(busy_lock_path))
+    if pipe_active:
+        logger.warning(f"⛔ Mise en veille annulée avant rtcwake : {pipe_msg}")
+        _set_last_suspend_attempted(False)
+        return False, 0.0, False
+
+    _set_last_suspend_attempted(True)
     eff_mode, sleep_label, is_s3 = detect_sleep_capability(configured_sleep_mode)
-    safe_target_ts = max(int(time.time()) + 60, int(wake_target_ts))
+    safe_target_ts = max(int(time.time()) + MIN_RTCWAKE_SLEEP_SEC, int(wake_target_ts))
     wake_dt_local = datetime.fromtimestamp(safe_target_ts)
 
     logger.info("=" * 72)
@@ -674,6 +1014,7 @@ def execute_suspend(
     logger.info(f"⏰ Heure de réveil RTC   : {wake_dt_local.strftime('%Y-%m-%d %H:%M:%S')} (dans ~{int(safe_target_ts - time.time()) // 60} min)")
     logger.info("=" * 72)
 
+    t_debut, t_debut_boot = _monotonic_clock()
     t_before = time.time()
     used_async_systemctl = False
 
@@ -682,68 +1023,92 @@ def execute_suspend(
         # (systemctl suspend n'est jamais appelé car il ne supporte pas le fallback S0ix sans S3)
         try:
             logger.info("⏳ Passage en veille S0ix (s2idle) via 'sudo rtcwake -m freeze'...")
+            _flush_and_sync_disks()
             cmd_freeze = ["sudo", "rtcwake", "-m", "freeze", "-t", str(safe_target_ts)]
             subprocess.run(cmd_freeze, check=True)
         except Exception as ex:
+            t_fin_mono, t_fin_boot = _monotonic_clock()
+            duree_err = max(0.0, max(t_fin_mono - t_debut, t_fin_boot - t_debut_boot))
             logger.error(f"❌ Échec de la mise en veille S0ix ('rtcwake -m freeze') : {ex}")
-            return False
+            return False, duree_err, False
     else:
         # Mode S3 (Suspend-to-RAM / deep) disponible
         if env_mode == "desktop":
             try:
+                _flush_and_sync_disks()
                 cmd_rtc = ["sudo", "rtcwake", "-m", "no", "-t", str(safe_target_ts)]
                 subprocess.run(cmd_rtc, check=True, timeout=5.0)
                 logger.info("✓ Alarme RTC matérielle programmée avec succès via /usr/sbin/rtcwake.")
                 time.sleep(0.5)
+                _flush_and_sync_disks()
                 subprocess.run(["systemctl", "suspend"], check=True)
                 used_async_systemctl = True
             except Exception as ex:
                 logger.warning(f"⚠️ 'systemctl suspend' a échoué ({ex}), bascule directe sur 'sudo rtcwake -m mem'...")
                 try:
+                    _flush_and_sync_disks()
                     subprocess.run(["sudo", "rtcwake", "-m", "mem", "-t", str(safe_target_ts)], check=True)
                     used_async_systemctl = False
                 except Exception as ex2:
+                    t_fin_mono, t_fin_boot = _monotonic_clock()
+                    duree_err = max(0.0, max(t_fin_mono - t_debut, t_fin_boot - t_debut_boot))
                     logger.error(f"❌ Échec de 'rtcwake -m mem' : {ex2}")
-                    return False
+                    return False, duree_err, False
         else:
             # Serveur dédié avec S3 disponible : appel synchrone direct sans dépendre de polkit desktop
             try:
                 logger.info("⏳ Passage en veille S3 (Serveur) via 'sudo rtcwake -m mem'...")
+                _flush_and_sync_disks()
                 subprocess.run(["sudo", "rtcwake", "-m", "mem", "-t", str(safe_target_ts)], check=True)
             except Exception as ex:
+                t_fin_mono, t_fin_boot = _monotonic_clock()
+                duree_err = max(0.0, max(t_fin_mono - t_debut, t_fin_boot - t_debut_boot))
                 logger.error(f"❌ Échec de la mise en veille S3 ('rtcwake -m mem') : {ex}")
-                return False
+                return False, duree_err, False
 
-    # Détection de la reprise :
+    # Détection de la reprise et mesure de la durée réelle AVANT toute pause post-réveil :
     # - Avec 'rtcwake -m freeze' ou 'rtcwake -m mem', l'appel est synchrone et bloque pendant tout le sommeil.
     # - Avec 'systemctl suspend', l'appel est asynchrone : on attend que l'horloge saute de > 5s.
     resumed = False
-    if (time.time() - t_before) > 3.0 and not used_async_systemctl:
-        resumed = True
+    alert_30s_triggered = False
+
+    if not used_async_systemctl:
+        t_fin_mono, t_fin_boot = _monotonic_clock()
+        duree_reelle = max(0.0, max(t_fin_mono - t_debut, t_fin_boot - t_debut_boot))
+        if duree_reelle > 3.0 or (time.time() - t_before) > 3.0:
+            resumed = True
+        else:
+            logger.warning(f"⚠️ Réveil immédiat ou mise en veille interrompue après {duree_reelle:.1f}s (rtcwake -m {eff_mode}).")
+            return False, duree_reelle, False
     else:
-        last_tick = time.time()
+        last_mono, last_boot = _monotonic_clock()
+        last_wall = time.time()
+        duree_reelle = 0.0
         for _ in range(30):
             time.sleep(1.0)
-            current_tick = time.time()
-            if (current_tick - last_tick) > 5.0:
+            cur_mono, cur_boot = _monotonic_clock()
+            cur_wall = time.time()
+            if (cur_boot - last_boot) > 5.0 or (cur_mono - last_mono) > 5.0 or (cur_wall - last_wall) > 5.0:
                 resumed = True
+                duree_reelle = max(0.0, max(cur_mono - t_debut, cur_boot - t_debut_boot))
                 break
-            last_tick = current_tick
+            last_mono, last_boot = cur_mono, cur_boot
+            last_wall = cur_wall
 
-    t_after = time.time()
-    elapsed = max(0, t_after - t_before)
-
-    if not resumed:
-        logger.warning("⚠️ La mise en veille n'a pas été détectée après 30s (interrompue ou réveil immédiat).")
-        return False
+        if not resumed:
+            cur_mono, cur_boot = _monotonic_clock()
+            duree_reelle = max(0.0, max(cur_mono - t_debut, cur_boot - t_debut_boot))
+            alert_30s_triggered = True
+            logger.warning("⚠️ La mise en veille n'a pas été détectée après 30s (interrompue ou réveil immédiat).")
+            return False, duree_reelle, True
 
     logger.info("=" * 72)
     logger.info(f"☀️ [THEMETEO-RTCWAKE] REPRISE / RÉVEIL DU SYSTÈME DÉTECTÉ ({sleep_label}) !")
-    logger.info(f"⏱️ Horloge locale au réveil : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (sommeil : ~{int(elapsed // 60)} min {int(elapsed % 60)}s)")
+    logger.info(f"⏱️ Horloge locale au réveil : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (sommeil réel : ~{int(duree_reelle // 60)} min {int(duree_reelle % 60)}s)")
     logger.info("⏳ Pause de 10s pour rétablissement du réseau et des interfaces...")
     logger.info("=" * 72)
     time.sleep(10.0)
-    return True
+    return True, duree_reelle, False
 
 
 def run_daemon():
@@ -752,10 +1117,11 @@ def run_daemon():
     init_idle, init_env_mode, init_has_sess, init_env_label = detect_environment_and_idle(time.time())
 
     logger.info("==============================================================================")
-    logger.info("🌙 THEMETEO RTCWAKE DAEMON DÉMARRÉ (V3 Adaptative Desktop/Serveur & S3/S0ix)")
+    logger.info("🌙 THEMETEO RTCWAKE DAEMON DÉMARRÉ (V4 Fiabilisée — Phoenix S0ix/S3)")
     logger.info(f"📁 Configuration      : {CONFIG_PATH}")
     logger.info(f"🖥️  Profil détecté     : {init_env_label}")
     logger.info(f"⚡ Capacité de veille : {sleep_hw_label} (S3 supporté: {'OUI' if s3_supported else 'NON -> S0ix'})")
+    logger.info(f"🛡️ Protections actives : uptime>={initial_cfg['min_uptime_sec']}s | verrou={initial_cfg['busy_lock_path']} | calme {initial_cfg['net_interface']}>={initial_cfg['net_cpu_quiet_sec']}s")
     logger.info("==============================================================================")
 
     running = True
@@ -777,14 +1143,26 @@ def run_daemon():
         tracker.human_present = True
         tracker.interacted_since_wake = True
 
+    quiet_monitor = SystemQuietMonitor(
+        interface=initial_cfg["net_interface"],
+        quiet_required_sec=initial_cfg["net_cpu_quiet_sec"]
+    )
+    echecs_consecutifs = 0
+    backoff_until_mono = 0.0
+
     while running:
         cfg = load_config()
         tracker.idle_threshold_sec = cfg["idle_threshold_sec"]
         tracker.fast_idle_threshold_sec = cfg["fast_idle_threshold_sec"]
-        state_file = Path(cfg["themeteo_state_path"])
+        quiet_monitor.interface = cfg["net_interface"]
+        quiet_monitor.quiet_required_sec = float(cfg["net_cpu_quiet_sec"])
 
-        # 0. Détection matérielle S3 vs S0ix
+        state_file = Path(cfg["themeteo_state_path"])
+        lock_path = Path(cfg["busy_lock_path"])
+
+        # 0. Détection matérielle S3 vs S0ix et mesure uptime démarrage
         eff_sleep_mode, sleep_hw_label, s3_supported = detect_sleep_capability(cfg["sleep_mode"])
+        uptime_sec = get_system_uptime_seconds()
 
         # 1. Vérification du service backend TheMeteo
         svc_active, svc_msg = is_themeteo_service_active()
@@ -797,10 +1175,12 @@ def run_daemon():
             env_label=env_label
         )
 
-        # 3. Vérification de l'activité du pipeline TheMeteo
-        pipeline_active, pipeline_msg = is_themeteo_pipeline_active()
+        # 3. Vérification verrou inter-processus, activité pipeline et calme CPU/réseau eno1
+        lock_active, _, _ = check_busy_lock(lock_path)
+        pipeline_active, pipeline_msg = is_themeteo_pipeline_active(lock_path)
+        is_quiet, quiet_elapsed, quiet_msg = quiet_monitor.sample_and_check()
 
-        # 4. Calcul du prochain run / créneau / snooze
+        # 4. Calcul du prochain run / créneau / snooze (avec marge réseau >= 3 min)
         next_run_dt_utc, next_run_label, is_pending, is_snooze = get_next_scheduled_run(
             state_file,
             pending_timeout_sec=cfg["pending_wait_timeout_sec"],
@@ -812,21 +1192,33 @@ def run_daemon():
             logger.warning(f"⚠️ themeteo.service est {svc_msg} : désactivation de l'attente bloquante.")
             is_pending = False
 
-        # Conversion en timestamp local pour rtcwake
-        next_run_ts = next_run_dt_utc.replace(tzinfo=timezone.utc).timestamp()
-        wake_margin = 0 if is_snooze else cfg["pre_wake_margin_sec"]
-        wake_target_ts = next_run_ts - wake_margin
+        wake_target_ts, _ = compute_wake_target_timestamp(
+            next_run_dt_utc,
+            pre_wake_margin_sec=cfg["pre_wake_margin_sec"],
+            is_snooze=is_snooze
+        )
         wake_target_dt_local = datetime.fromtimestamp(wake_target_ts)
 
         now_ts = time.time()
         time_until_wake = wake_target_ts - now_ts
+        min_required_sleep = max(MIN_RTCWAKE_SLEEP_SEC, cfg["min_sleep_sec"])
+        backoff_rem = max(0.0, backoff_until_mono - time.monotonic())
 
         # 5. Décision de mise en veille
         boost_active, boost_msg = is_frequencyconf_boost_active()
         can_sleep = False
         block_reason = ""
+        short_sleep_python_wait = False
 
-        if boost_active:
+        if uptime_sec is not None and uptime_sec < cfg["min_uptime_sec"]:
+            rem_up = max(1, int(cfg["min_uptime_sec"] - uptime_sec))
+            block_reason = f"Délai de grâce au démarrage (uptime: {int(uptime_sec)}s < {cfg['min_uptime_sec']}s — encore {rem_up}s)"
+        elif backoff_rem > 0:
+            block_reason = (
+                f"Coupe-circuit / Backoff actif ({echecs_consecutifs} échec(s) consécutif(s) "
+                f"— attente encore {int(backoff_rem // 60)}m {int(backoff_rem % 60):02d}s)"
+            )
+        elif boost_active:
             block_reason = boost_msg
         elif pipeline_active:
             block_reason = f"Calculs météo en cours ({pipeline_msg})"
@@ -834,8 +1226,20 @@ def run_daemon():
             block_reason = f"Nouveau run en attente de publication amont ({next_run_label})"
         elif user_active:
             block_reason = user_desc
-        elif time_until_wake < cfg["min_sleep_sec"]:
-            block_reason = f"Prochain réveil trop proche ({int(time_until_wake // 60)} min restantes < seuil min {cfg['min_sleep_sec'] // 60} min)"
+        elif not is_quiet:
+            block_reason = quiet_msg
+        elif time_until_wake < min_required_sleep:
+            if 0 < time_until_wake < MIN_RTCWAKE_SLEEP_SEC:
+                short_sleep_python_wait = True
+                block_reason = (
+                    f"Sommeil trop court pour rtcwake ({int(time_until_wake)}s < {MIN_RTCWAKE_SLEEP_SEC}s) "
+                    f"— attente Python en cours"
+                )
+            else:
+                block_reason = (
+                    f"Prochain réveil trop proche ({int(time_until_wake // 60)} min restantes "
+                    f"< seuil min {min_required_sleep // 60} min)"
+                )
         else:
             can_sleep = True
             block_reason = f"Prêt pour la mise en veille ({sleep_hw_label})"
@@ -859,17 +1263,60 @@ def run_daemon():
             is_snooze=is_snooze,
             wake_target_dt_local=wake_target_dt_local,
             can_sleep=can_sleep,
-            sleep_block_reason=block_reason
+            sleep_block_reason=block_reason,
+            system_uptime_seconds=uptime_sec,
+            consecutive_failures=echecs_consecutifs,
+            backoff_remaining_seconds=int(backoff_rem),
+            lock_file_active=lock_active,
+            net_cpu_quiet_seconds=quiet_elapsed
         )
 
         if can_sleep:
-            resumed = execute_suspend(wake_target_ts, cfg["sleep_mode"], env_mode=env_mode)
+            _set_last_suspend_attempted(True)
+            duree_demandee = max(0.0, wake_target_ts - time.time())
+            resumed, duree_reelle, alert_30s = execute_suspend(
+                wake_target_ts,
+                cfg["sleep_mode"],
+                env_mode=env_mode,
+                busy_lock_path=cfg["busy_lock_path"]
+            )
+            if _get_last_suspend_attempted():
+                new_echecs, pause_sec, status_code = evaluate_suspend_result(
+                    resumed=resumed,
+                    duree_reelle=duree_reelle,
+                    duree_demandee=duree_demandee,
+                    alert_30s_triggered=alert_30s,
+                    echecs_consecutifs=echecs_consecutifs
+                )
+                if status_code == "failure":
+                    echecs_consecutifs = new_echecs
+                    backoff_until_mono = time.monotonic() + pause_sec
+                    logger.warning(
+                        f"🛡️ Backoff activé : échec #{echecs_consecutifs} "
+                        f"(durée réelle: {duree_reelle:.1f}s / demandée: {int(duree_demandee)}s) "
+                        f"-> pause veille {pause_sec // 60} min."
+                    )
+                elif status_code == "reset":
+                    if echecs_consecutifs > 0:
+                        logger.info(
+                            f"✅ Cycle de veille réussi ({int(duree_reelle)}s >= 120s) : "
+                            f"remise à zéro du compteur echecs_consecutifs (était {echecs_consecutifs})."
+                        )
+                    echecs_consecutifs = 0
+                    backoff_until_mono = 0.0
+            else:
+                logger.info("ℹ️ Mise en veille annulée par garde-fou pré-rtcwake (aucun échec comptabilisé).")
+
             if resumed:
                 tracker.on_wake()
+                quiet_monitor.reset()
         else:
             logger.debug(f"[Statut] {block_reason}")
 
-        time.sleep(cfg["check_interval_sec"])
+        if short_sleep_python_wait:
+            time.sleep(min(cfg["check_interval_sec"], max(1.0, time_until_wake)))
+        else:
+            time.sleep(cfg["check_interval_sec"])
 
 
 if __name__ == "__main__":

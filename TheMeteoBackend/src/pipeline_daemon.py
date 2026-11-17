@@ -24,7 +24,7 @@ import logging
 import argparse
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 
 project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
@@ -55,6 +55,62 @@ except Exception:
 
 from src.watcher.upstream_checker import should_trigger_pipeline, save_local_state, get_latest_local_state, get_operational_schedule_status
 from src.pipeline_orchestrator import DynamicPipelineOrchestrator, is_server_or_ssh_environment
+
+BUSY_LOCK_PATH = Path("/tmp/themeteo_busy.lock")
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Vérifie si un processus avec ce PID est actif sous Linux."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return os.path.exists(f"/proc/{pid}")
+
+
+def acquire_busy_lock(stage: str = "active") -> None:
+    """Crée atomiquement /tmp/themeteo_busy.lock avec le PID courant et l'état en JSON."""
+    pid = os.getpid()
+    payload = json.dumps({"pid": pid, "stage": stage, "ts": time.time()})
+    content = f"{pid}\n{payload}\n"
+    tmp_path = BUSY_LOCK_PATH.parent / f".themeteo_busy.lock.tmp.{pid}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        tmp_path.replace(BUSY_LOCK_PATH)
+        try:
+            os.chmod(BUSY_LOCK_PATH, 0o664)
+        except Exception:
+            pass
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def release_busy_lock() -> None:
+    """Supprime /tmp/themeteo_busy.lock s'il appartient au PID courant ou à un processus mort."""
+    try:
+        if not BUSY_LOCK_PATH.exists():
+            return
+        raw_lines = BUSY_LOCK_PATH.read_text(encoding="utf-8").splitlines()
+        owner_pid = None
+        if raw_lines:
+            try:
+                owner_pid = int(raw_lines[0].strip())
+            except ValueError:
+                owner_pid = None
+        if owner_pid is None or owner_pid == os.getpid() or not _is_pid_alive(owner_pid):
+            BUSY_LOCK_PATH.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def apply_low_priority(logger=None):
@@ -210,6 +266,7 @@ class TheMeteoDaemon:
                         proc.kill()
                     except Exception:
                         pass
+            release_busy_lock()
             self.logger.info("👋 [TheMeteo Daemon] Arrêt terminé avec succès.")
             sys.exit(0)
         signal.signal(signal.SIGINT, _handle_exit)
@@ -299,6 +356,7 @@ class TheMeteoDaemon:
 
         try:
             import subprocess
+            acquire_busy_lock("pipeline_orchestrator")
             self.current_proc = subprocess.Popen(cmd, env=cmd_env)
 
             # Boucle d'attente réactive avec interruption immédiate si SIGTERM reçu
@@ -353,6 +411,7 @@ class TheMeteoDaemon:
             return False
         finally:
             self.current_proc = None
+            release_busy_lock()
 
     def start_watch_loop(self):
         """Boucle principale du démon : veille passive et déclenchement réactif."""
@@ -367,6 +426,7 @@ class TheMeteoDaemon:
 
         while self.running:
             try:
+                acquire_busy_lock("upstream_probe")
                 needs_run, report = should_trigger_pipeline(self.state_file)
 
                 if needs_run:
@@ -393,6 +453,8 @@ class TheMeteoDaemon:
 
             except Exception as ex:
                 self.logger.error(f"⚠️ Erreur lors du sondage amont : {ex}")
+            finally:
+                release_busy_lock()
 
             # Sommeil réactif interruptible par SIGINT/SIGTERM
             for _ in range(self.poll_interval):

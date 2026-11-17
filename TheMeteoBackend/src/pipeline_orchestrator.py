@@ -19,6 +19,7 @@ Fonctionnement :
 
 import os
 import sys
+import json
 import time
 import signal
 import argparse
@@ -34,6 +35,22 @@ from typing import Callable, List, Dict, Set, Optional, Any, Union, Tuple
 project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
+
+BUSY_LOCK_PATH = Path("/tmp/themeteo_busy.lock")
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return os.path.exists(f"/proc/{pid}")
 
 
 class TaskState(Enum):
@@ -1164,8 +1181,53 @@ class DynamicPipelineOrchestrator:
                     self._trigger_emergency_stop(f"Erreur d'upload sur '{task_to_run.name}' : {ex}")
                     break
 
+    def _acquire_busy_lock_if_needed(self):
+        self._owns_busy_lock = False
+        try:
+            lock_alive = False
+            if BUSY_LOCK_PATH.exists():
+                lines = BUSY_LOCK_PATH.read_text(encoding="utf-8").splitlines()
+                if lines:
+                    try:
+                        existing_pid = int(lines[0].strip())
+                        lock_alive = _is_pid_alive(existing_pid)
+                    except ValueError:
+                        lock_alive = False
+            if not lock_alive:
+                pid = os.getpid()
+                payload = json.dumps({"pid": pid, "stage": "orchestrator", "ts": time.time()})
+                tmp_path = BUSY_LOCK_PATH.parent / f".themeteo_busy.lock.tmp.{pid}"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.write(f"{pid}\n{payload}\n")
+                tmp_path.replace(BUSY_LOCK_PATH)
+                try:
+                    os.chmod(BUSY_LOCK_PATH, 0o664)
+                except Exception:
+                    pass
+                self._owns_busy_lock = True
+        except Exception:
+            pass
+
+    def _release_busy_lock_if_owned(self):
+        if not getattr(self, "_owns_busy_lock", False):
+            return
+        try:
+            if BUSY_LOCK_PATH.exists():
+                lines = BUSY_LOCK_PATH.read_text(encoding="utf-8").splitlines()
+                owner_pid = None
+                if lines:
+                    try:
+                        owner_pid = int(lines[0].strip())
+                    except ValueError:
+                        owner_pid = None
+                if owner_pid is None or owner_pid == os.getpid() or not _is_pid_alive(owner_pid):
+                    BUSY_LOCK_PATH.unlink(missing_ok=True)
+        except Exception:
+            pass
+
     def run(self):
         t_global_start = time.time()
+        self._acquire_busy_lock_if_needed()
 
         # Gestion de l'affinité CPU et de la politique d'ordonnancement Linux
         if not self.dedicated_server:
@@ -1246,6 +1308,7 @@ class DynamicPipelineOrchestrator:
             stream_stderr.close()
             from src.utils.ram_storage import purge_all_orphaned_tmp_files
             purge_all_orphaned_tmp_files()
+            self._release_busy_lock_if_owned()
 
         total_elapsed = time.time() - t_global_start
 

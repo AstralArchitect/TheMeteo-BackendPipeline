@@ -66,12 +66,19 @@ def show_status():
     can_sleep = data.get("can_sleep_now", False)
     reason = data.get("block_reason", "")
     last_up = data.get("last_updated_iso", "")
+    sys_uptime = data.get("system_uptime_seconds")
+    consec_failures = data.get("consecutive_failures", 0)
+    backoff_rem = data.get("backoff_remaining_seconds", 0)
+    lock_active = data.get("lock_file_active", False)
+    quiet_sec = data.get("net_cpu_quiet_seconds", 0.0)
+    min_uptime_sec = 300
 
     # Rafraîchissement instantané de l'activité utilisateur si une session vient d'être sollicitée
     try:
         sys.path.insert(0, str(DIR))
         from rtcwake_daemon import detect_environment_and_idle, load_config
         cfg = load_config()
+        min_uptime_sec = cfg.get("min_uptime_sec", 300)
         live_idle, live_env_mode, live_has_sess, live_env_label = detect_environment_and_idle(
             data.get("last_updated_ts", time.time())
         )
@@ -97,6 +104,12 @@ def show_status():
     print(f"  • Environnement : {env_icon}{env_label}")
     print(f"  • Mode Session  : {session_str}")
     print(f"  • Veille Matér. : 💤 {sleep_hw_label} [{s3_badge}]")
+    if sys_uptime is not None:
+        if sys_uptime < min_uptime_sec:
+            grace_rem = max(0, int(min_uptime_sec - sys_uptime))
+            print(f"  • Uptime / Grâce: 🛡️ {format_duration(sys_uptime)} (Délai de grâce boot actif — encore {format_duration(grace_rem)})")
+        else:
+            print(f"  • Uptime / Grâce: ✅ {format_duration(sys_uptime)} (>= {format_duration(min_uptime_sec)}) | Calme CPU/Net : {int(quiet_sec)}s")
     if user_active:
         rem = int(idle_threshold - user_idle)
         print(f"  • État Activité : 🟢 ACTIF (Inactivité: {format_duration(user_idle)} / seuil: {format_duration(idle_threshold)}, encore {format_duration(rem)})")
@@ -108,8 +121,9 @@ def show_status():
     print("🌤️ ÉTAT DU BACKEND THEMETEO :")
     svc_badge = "✅ ACTIF" if svc_active else f"⚠️ INACTIF ({svc_status})"
     print(f"  • Service     : {svc_badge} (themeteo.service)")
+    lock_badge = " 🔒 [Verrou /tmp/themeteo_busy.lock actif]" if lock_active else ""
     if pipe_active:
-        print(f"  • Calculs     : ⚙️ EN COURS ({pipe_status}) — [Veille bloquée]")
+        print(f"  • Calculs     : ⚙️ EN COURS ({pipe_status}){lock_badge} — [Veille bloquée]")
     else:
         print(f"  • Calculs     : 💤 EN ATTENTE (Données à jour)")
     print("-" * 72)
@@ -121,8 +135,11 @@ def show_status():
     print(f"  • Réveil programmé : {wake_target} (dans ~{format_duration(sec_until_wake)})")
     print("-" * 72)
 
-    # 4. Décision
+    # 4. Décision & Protections
     print("🎯 DÉCISION DE VEILLE IMMÉDIATE :")
+    if consec_failures > 0 or backoff_rem > 0:
+        backoff_str = f" — Pause backoff restante : {format_duration(backoff_rem)}" if backoff_rem > 0 else ""
+        print(f"  • Coupe-circuit: ⚠️ {consec_failures} échec(s) / réveil(s) prématuré(s) consécutif(s){backoff_str}")
     if can_sleep:
         print("  • Autorisation : ✅ OUI — Le PC peut s'endormir maintenant !")
     else:
