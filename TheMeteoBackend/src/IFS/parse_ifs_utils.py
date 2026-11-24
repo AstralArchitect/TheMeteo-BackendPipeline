@@ -555,7 +555,7 @@ if HAS_NUMBA:
                 pop = (float(rain_counts[x]) / float(n_mem)) * 100.0
 
                 b_tp.sort()
-                if pop >= 15.0 and rain_counts[x] > 0:
+                if pop >= 45.0 and rain_counts[x] > 0:
                     n_rain = rain_counts[x]
                     start_rain = n_mem - n_rain
                     mid_rain = start_rain + (n_rain // 2)
@@ -981,7 +981,7 @@ def build_step_array(
         if is_medium:
             tp_buf = (var_buffers['tp'] * 3.0) if in_place else (var_buffers['tp'] * 3.0).copy()
             tp_buf.sort(axis=0)
-            # Calcul conditionnel : si PoP >= 30%, médiane des membres pluvieux (>= 0.1mm), sinon 0.0
+            # Calcul conditionnel : si PoP >= 45%, médiane des membres pluvieux (>= 0.1mm), sinon 0.0
             n_rain_grid = np.sum(tp_buf >= 0.1, axis=0)
             pop_grid = (n_rain_grid.astype(np.float32) / float(tp_buf.shape[0])) * 100.0
 
@@ -989,7 +989,7 @@ def build_step_array(
             for y_i in range(tp_buf.shape[1]):
                 for x_i in range(tp_buf.shape[2]):
                     nr = n_rain_grid[y_i, x_i]
-                    if pop_grid[y_i, x_i] >= 15.0 and nr > 0:
+                    if pop_grid[y_i, x_i] >= 45.0 and nr > 0:
                         start_r = tp_buf.shape[0] - nr
                         mid_r = start_r + (nr // 2)
                         val_c = tp_buf[mid_r, y_i, x_i] if (nr % 2) == 1 else 0.5 * (tp_buf[mid_r - 1, y_i, x_i] + tp_buf[mid_r, y_i, x_i])
