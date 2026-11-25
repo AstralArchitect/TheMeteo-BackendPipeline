@@ -67,6 +67,15 @@ $$\text{Offset} = \text{Index} \times \text{Taille\_Point}$$
 #### Quelques avantages et ce dont j'ai besoin
 Reste donc le parsing et le service au client. Comme le parsing se fait à chaque fois que les modèles mettent à jour leurs prévisions, c'est une tâche periodique, qui ne doit traiter aucune requête entrante, dont les heures d'execution sont connues. Quoi de mieux que de la faire executer sur un home serveur.
  
-!!! Note !!! : Celui-ci nécéssite une grande puissance de calcul (24Go de RAM recomandé, CPU équivalent à un Ryzen 7 H255)
+!!! Note !!! : Celui-ci nécéssite une grande puissance de calcul (24Go de RAM recomandé, CPU équivalent ou superieur à un Ryzen 7 H255) et une débit réseau élévé (~500Mbps en download)
 
-Et pour finir, 
+Enfin, Il nous faut un cloud où stocker les données, j'ai donc choisit ici CloudFlare R1 car il offre un quota généreux.
+<img width="2635" height="666" alt="image" src="https://github.com/user-attachments/assets/636d87ea-c0a9-41b4-a890-850c1200af92" />
+
+## Le Backend
+Ce repo contient : 
+1. Le code du backend de TheMeteo
+2. Des script d'installation/désinstallation/MàJ
+3. Le code de démons pour gérer la fréquence du CPU et la veille en fonction de cycles et de l'utilisation de l'ordi
+
+L'installation se fait par le script ./update.sh qui installe tous les service.
