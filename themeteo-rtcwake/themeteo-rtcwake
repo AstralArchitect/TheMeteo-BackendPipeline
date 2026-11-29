@@ -8,7 +8,8 @@ import sys
 import json
 import time
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
 
 DIR = Path(__file__).resolve().parent
 STATUS_PATH = DIR / "status.json"
@@ -28,6 +29,88 @@ def format_duration(sec: float) -> str:
     return f"{s}s"
 
 
+def format_age(sec: float) -> str:
+    sec = max(0, int(sec))
+    if sec >= 86400:
+        d = sec // 86400
+        h = (sec % 86400) // 3600
+        return f"{d}j {h:02d}h"
+    return format_duration(sec)
+
+
+def _parse_utc_iso(iso_str: Optional[str]) -> Optional[datetime]:
+    if not iso_str or not isinstance(iso_str, str):
+        return None
+    try:
+        cleaned = iso_str.strip()
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def format_run_id(run_str: Optional[str]) -> str:
+    if not run_str:
+        return "Aucun"
+    dt = _parse_utc_iso(run_str)
+    if dt is not None:
+        return f"{dt.strftime('%Y-%m-%d %H:%M')} UTC ({dt.hour:02d}z)"
+    return str(run_str)
+
+
+def format_local_time_with_age(utc_iso: Optional[str], prefix: str = "") -> str:
+    if not utc_iso:
+        return "heure de parsage non enregistrée"
+    dt_utc = _parse_utc_iso(utc_iso)
+    if dt_utc is not None:
+        dt_local = dt_utc.astimezone()
+        age_sec = max(0.0, (datetime.now(timezone.utc) - dt_utc).total_seconds())
+        return f"{prefix}{dt_local.strftime('%Y-%m-%d %H:%M:%S')} (il y a {format_age(age_sec)})"
+    return f"{prefix}{utc_iso}"
+
+
+def _load_live_parsed_runs(fallback: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    try:
+        if str(DIR) not in sys.path:
+            sys.path.insert(0, str(DIR))
+        from rtcwake_daemon import get_parsed_runs_info, load_config
+        cfg = load_config()
+        return get_parsed_runs_info(Path(cfg["themeteo_state_path"]))
+    except Exception:
+        return fallback or {}
+
+
+def print_parsed_runs_section(parsed_runs: Dict[str, Any]) -> None:
+    models = parsed_runs.get("models") or []
+    print("📦 DERNIERS RUNS PARSÉS :")
+    if not models:
+        print("  • Aucune information de parsage disponible.")
+        return
+
+    missing_parse_time = False
+    for entry in models:
+        label = entry.get("label", entry.get("key", "?"))
+        run_val = entry.get("run")
+        parsed_at = entry.get("parsed_at_utc")
+        if run_val:
+            if parsed_at:
+                time_str = format_local_time_with_age(parsed_at, prefix="parsé le ")
+            else:
+                missing_parse_time = True
+                time_str = "heure de parsage non enregistrée"
+            print(f"  • {label:<9} : {format_run_id(run_val)} — {time_str}")
+        else:
+            print(f"  • {label:<9} : Aucun run parsé")
+
+    last_success_utc = parsed_runs.get("last_success_utc")
+    if missing_parse_time and last_success_utc:
+        print(f"  • Dernier succès pipeline : {format_local_time_with_age(last_success_utc)}")
+
+
 def show_status():
     print("=" * 72)
     print("🌙 THEMETEO — ÉTAT DU GESTIONNAIRE DE VEILLE & RÉVEIL RTC")
@@ -36,6 +119,10 @@ def show_status():
     if not STATUS_PATH.exists():
         print("⚠️  Le service themeteo-rtcwake n'a pas encore généré de rapport d'état.")
         print(f"   Vérifiez que le service est actif : systemctl --user status themeteo-rtcwake.service")
+        parsed_runs = _load_live_parsed_runs()
+        if any(m.get("run") for m in (parsed_runs.get("models") or [])):
+            print("-" * 72)
+            print_parsed_runs_section(parsed_runs)
         print("=" * 72)
         return
 
@@ -126,6 +213,11 @@ def show_status():
         print(f"  • Calculs     : ⚙️ EN COURS ({pipe_status}){lock_badge} — [Veille bloquée]")
     else:
         print(f"  • Calculs     : 💤 EN ATTENTE (Données à jour)")
+    print("-" * 72)
+
+    # 2b. Derniers runs parsés et heure de parsage
+    parsed_runs = _load_live_parsed_runs(fallback=data.get("parsed_runs"))
+    print_parsed_runs_section(parsed_runs)
     print("-" * 72)
 
     # 3. Échéance de Réveil RTC

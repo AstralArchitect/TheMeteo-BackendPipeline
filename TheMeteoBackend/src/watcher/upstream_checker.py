@@ -10,6 +10,7 @@ import sys
 import time
 import json
 import logging
+import threading
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Tuple, Optional, List
@@ -57,10 +58,17 @@ def get_latest_local_state(state_file: Path = Path("data/.pipeline_state.json"))
 
 
 def save_local_state(state: Dict[str, Any], state_file: Path = Path("data/.pipeline_state.json")):
-    """Sauvegarde l'état du dernier run traité."""
+    """Sauvegarde atomiquement l'état du dernier run traité."""
     state_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(state_file, "w", encoding="utf-8") as f:
+    tmp_file = state_file.with_name(f".{state_file.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    with open(tmp_file, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    tmp_file.replace(state_file)
 
 
 def _probe_head_with_retries(

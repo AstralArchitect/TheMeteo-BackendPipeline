@@ -206,6 +206,7 @@ class DynamicPipelineOrchestrator:
 
         self.events: Dict[str, threading.Event] = {}
         self.condition = threading.Condition()
+        self.state_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.resume_ifs_medium_event = threading.Event()
         self.tasks: List[PipelineTask] = []
@@ -413,6 +414,28 @@ class DynamicPipelineOrchestrator:
             is_upload=False
         ))
 
+    def _update_local_state(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """Met à jour .pipeline_state.json de manière thread-safe et atomique."""
+        from src.watcher.upstream_checker import get_latest_local_state, save_local_state
+        state_file = self.output_dir / ".pipeline_state.json"
+        with self.state_lock:
+            st = get_latest_local_state(state_file)
+            st.update(updates)
+            save_local_state(st, state_file)
+            return st
+
+    def _record_parsed_run(self, model_prefix: str, runtime_str: Optional[str]):
+        """Enregistre le dernier run parsé et l'horodatage UTC de son parsage dans .pipeline_state.json."""
+        try:
+            updates: Dict[str, Any] = {
+                f"{model_prefix}_parsed_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            if runtime_str:
+                updates[f"{model_prefix}_parsed_run"] = runtime_str
+            self._update_local_state(updates)
+        except Exception as e:
+            print(f"⚠️ [State] Impossible d'enregistrer le parsage {model_prefix} : {e}", flush=True)
+
     # --- ACTIONS ATOMIQUES DU PIPELINE ---
     def _action_parse_arome(self):
         from src.AROME.parse_arome import parse_arome_full
@@ -423,6 +446,7 @@ class DynamicPipelineOrchestrator:
         self.arome_in_memory_meta = meta
         if meta and "runtime" in meta:
             self.latest_arome_runtime = meta["runtime"]
+        self._record_parsed_run("arome", self.latest_arome_runtime)
         # Purge immédiate des GRIBs bruts AROME en RAM pour libérer ~800 Mo
         cleanup_ram_path(self.ram_arome_dir / "raw")
         print("🧹 [RAM tmpfs] Fichiers GRIB bruts AROME purgés de la RAM avec succès (matrice 100% en RAM processus).", flush=True)
@@ -469,9 +493,7 @@ class DynamicPipelineOrchestrator:
 
     def _action_upload_arome(self):
         from src.upload_scripts.upload_to_r2 import run_r2_upload
-        from src.watcher.upstream_checker import get_latest_local_state, save_local_state
         from src.AROME.create_final_arome import find_all_arome_runs
-        from datetime import datetime, timezone
 
         if not self.ram_bin_arome.exists():
             raise FileNotFoundError(f"Fichier binaire AROME introuvable en RAM : {self.ram_bin_arome}")
@@ -493,18 +515,18 @@ class DynamicPipelineOrchestrator:
         if success:
             # Enregistrement immédiat dans l'état local pour éviter tout re-run superflu d'AROME
             try:
-                state_file = self.output_dir / ".pipeline_state.json"
-                st = get_latest_local_state(state_file)
                 latest_run = self.latest_arome_runtime
                 if not latest_run and self.ram_arome_dir.exists():
                     runs = find_all_arome_runs(self.ram_arome_dir)
                     if runs:
                         latest_run = runs[-1][0]
+                updates: Dict[str, Any] = {
+                    "last_success_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "last_status": "SUCCESS",
+                }
                 if latest_run:
-                    st["arome_latest_run"] = latest_run
-                st["last_success_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                st["last_status"] = "SUCCESS"
-                save_local_state(st, state_file)
+                    updates["arome_latest_run"] = latest_run
+                self._update_local_state(updates)
                 print(f"✅ [State] État local mis à jour : arome_latest_run = {latest_run}", flush=True)
             except Exception as e:
                 print(f"⚠️ [State] Impossible de mettre à jour l'état local : {e}", flush=True)
@@ -569,6 +591,7 @@ class DynamicPipelineOrchestrator:
         )
         if meta and "runtime" in meta:
             self.latest_ifs_short_runtime = meta["runtime"]
+        self._record_parsed_run("ifs_short", self.latest_ifs_short_runtime)
 
     def _action_bin_ifs_short(self):
         from src.IFS.create_final_ifs_short import create_final_ifs_short_bin
@@ -587,8 +610,6 @@ class DynamicPipelineOrchestrator:
 
     def _action_upload_ifs_short(self):
         from src.upload_scripts.upload_to_r2 import run_r2_upload
-        from src.watcher.upstream_checker import get_latest_local_state, save_local_state
-        from datetime import datetime, timezone
         success = run_r2_upload(
             only_products=["ifs_short_term"],
             dry_run=self.dry_run_upload,
@@ -603,13 +624,13 @@ class DynamicPipelineOrchestrator:
         )
         if success:
             try:
-                state_file = self.output_dir / ".pipeline_state.json"
-                st = get_latest_local_state(state_file)
+                updates: Dict[str, Any] = {
+                    "last_success_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "last_status": "SUCCESS",
+                }
                 if self.latest_ifs_short_runtime:
-                    st["ifs_short_latest_run"] = self.latest_ifs_short_runtime
-                st["last_success_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                st["last_status"] = "SUCCESS"
-                save_local_state(st, state_file)
+                    updates["ifs_short_latest_run"] = self.latest_ifs_short_runtime
+                self._update_local_state(updates)
                 print(f"✅ [State] État local mis à jour : ifs_short_latest_run = {self.latest_ifs_short_runtime}", flush=True)
             except Exception as e:
                 print(f"⚠️ [State] Impossible de mettre à jour l'état local : {e}", flush=True)
@@ -619,11 +640,14 @@ class DynamicPipelineOrchestrator:
     def _on_ifs_short_done(self, path: Path, meta: Dict[str, Any]):
         if meta and "runtime" in meta:
             self.latest_ifs_short_runtime = meta["runtime"]
+        self._record_parsed_run("ifs_short", self.latest_ifs_short_runtime)
         self._set_event("IFS_SHORT_PARSED")
 
     def _on_ifs_med_done(self, path: Path, meta: Dict[str, Any]):
-        if meta and "runtime" in meta:
-            self.latest_extended_runtime = meta["runtime"]
+        runtime = meta.get("runtime") if meta else None
+        if runtime:
+            self.latest_extended_runtime = runtime
+        self._record_parsed_run("ifs_med", runtime or self.latest_extended_runtime)
         self._set_event("IFS_MED_PARSED")
 
     def _compress_and_cleanup_ifs_medium(self):
@@ -657,12 +681,16 @@ class DynamicPipelineOrchestrator:
             grib_path=self.output_dir / "ifs_medium_term.grib",
             ifs_dir=self.ram_ifs_med_dir
         )
-        if meta and "runtime" in meta:
-            self.latest_extended_runtime = meta["runtime"]
+        runtime = meta.get("runtime") if meta else None
+        if runtime:
+            self.latest_extended_runtime = runtime
+        self._record_parsed_run("ifs_med", runtime or self.latest_extended_runtime)
 
     def _on_aifs_done(self, path: Path, meta: Dict[str, Any]):
-        if meta and "runtime" in meta and not self.latest_extended_runtime:
-            self.latest_extended_runtime = meta["runtime"]
+        runtime = meta.get("runtime") if meta else None
+        if runtime and not self.latest_extended_runtime:
+            self.latest_extended_runtime = runtime
+        self._record_parsed_run("aifs", runtime or self.latest_extended_runtime)
         self._set_event("AIFS_PARSED")
 
     def _action_parse_aifs(self):
@@ -671,12 +699,16 @@ class DynamicPipelineOrchestrator:
         tmp_aifs = get_ram_path("aifs_ensemble.grib")
         disk_aifs = self.output_dir / "aifs_ensemble.grib"
         grib_path = tmp_aifs if tmp_aifs.exists() else disk_aifs
-        parse_aifs_full(
+        meta = parse_aifs_full(
             grib_path=grib_path,
             aifs_dir=self.ram_aifs_dir,
             output_bin_path=self.ram_bin_extended,
             delete_grib_after=True
         )
+        runtime = meta.get("runtime") if meta else None
+        if runtime and not self.latest_extended_runtime:
+            self.latest_extended_runtime = runtime
+        self._record_parsed_run("aifs", runtime or self.latest_extended_runtime)
 
     def _action_bin_extended(self):
         from src.IFS.create_final_extended import create_final_extended_bin
@@ -693,8 +725,6 @@ class DynamicPipelineOrchestrator:
 
     def _action_upload_extended(self):
         from src.upload_scripts.upload_to_r2 import run_r2_upload
-        from src.watcher.upstream_checker import get_latest_local_state, save_local_state
-        from datetime import datetime, timezone
 
         if not self.ram_bin_extended.exists():
             raise FileNotFoundError(f"Fichier binaire étendu introuvable en RAM : {self.ram_bin_extended}")
@@ -715,21 +745,21 @@ class DynamicPipelineOrchestrator:
             raise RuntimeError("Échec du téléversement de la prévision étendue vers Cloudflare R2.")
 
         # ON NE MET À JOUR L'ÉTAT LOCAL QU'UNE FOIS L'UPLOAD 100% TERMINÉ ET VALIDÉ !
-        state_file = self.output_dir / ".pipeline_state.json"
-        st = get_latest_local_state(state_file)
         latest_run = self.latest_extended_runtime
         if not latest_run and self.ram_ifs_med_dir.exists():
             runs = sorted([d.name for d in self.ram_ifs_med_dir.iterdir() if d.is_dir()])
             if runs:
                 latest_run = runs[-1]
 
+        updates: Dict[str, Any] = {
+            "last_success_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "last_status": "SUCCESS",
+        }
         if latest_run:
-            st["ifs_latest_run"] = latest_run
-            st["aifs_latest_run"] = latest_run
+            updates["ifs_latest_run"] = latest_run
+            updates["aifs_latest_run"] = latest_run
 
-        st["last_success_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        st["last_status"] = "SUCCESS"
-        save_local_state(st, state_file)
+        self._update_local_state(updates)
         print(f"✅ [R2 & État Local] Upload validé à 100% ! Dernier run enregistré dans .pipeline_state.json : {latest_run}", flush=True)
 
         # Libération immédiate de la mémoire RAM
@@ -1278,7 +1308,7 @@ class DynamicPipelineOrchestrator:
         log_handler = logging.FileHandler(str(self.log_file), mode='a', encoding='utf-8')
         log_formatter = logging.Formatter("[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s")
         log_handler.setFormatter(log_formatter)
-        for logger_name in ["arome_downloader", "ifs_downloader", "ecmwf_downloader", "ecmwf", "ecmwf.opendata", "urllib3", "requests"]:
+        for logger_name in ["arome_downloader", "ifs_downloader", "aifs_downloader", "ecmwf_downloader", "ecmwf", "ecmwf.opendata", "urllib3", "requests"]:
             l = logging.getLogger(logger_name)
             l.handlers.clear()
             l.addHandler(log_handler)

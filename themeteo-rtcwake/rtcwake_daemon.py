@@ -695,6 +695,54 @@ def is_frequencyconf_boost_active() -> Tuple[bool, str]:
     return False, ""
 
 
+PARSED_MODELS_SPEC = (
+    ("arome", "AROME", "arome_parsed_run", "arome_latest_run", "arome_parsed_at_utc"),
+    ("ifs_short", "IFS Court", "ifs_short_parsed_run", "ifs_short_latest_run", "ifs_short_parsed_at_utc"),
+    ("ifs_med", "IFS Moyen", "ifs_med_parsed_run", "ifs_latest_run", "ifs_med_parsed_at_utc"),
+    ("aifs", "AIFS", "aifs_parsed_run", "aifs_latest_run", "aifs_parsed_at_utc"),
+)
+
+
+def get_parsed_runs_info(state_file_path: Path) -> Dict[str, Any]:
+    """
+    Lit .pipeline_state.json et retourne le dernier run parsé ainsi que l'heure
+    de son parsage pour chaque modèle (AROME, IFS Court, IFS Moyen, AIFS).
+    """
+    result: Dict[str, Any] = {
+        "models": [],
+        "last_success_utc": None,
+        "last_status": None,
+    }
+    st: Dict[str, Any] = {}
+    if state_file_path.exists():
+        try:
+            with open(state_file_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    st = loaded
+        except Exception:
+            st = {}
+
+    result["last_success_utc"] = st.get("last_success_utc")
+    result["last_status"] = st.get("last_status")
+    for key, label, parsed_key, fallback_key, parsed_at_key in PARSED_MODELS_SPEC:
+        parsed_run = st.get(parsed_key)
+        fallback_run = st.get(fallback_key)
+        parsed_at = st.get(parsed_at_key)
+        if parsed_run and fallback_run and str(fallback_run) > str(parsed_run):
+            run_val = fallback_run
+            parsed_at = None
+        else:
+            run_val = parsed_run or fallback_run
+        result["models"].append({
+            "key": key,
+            "label": label,
+            "run": run_val,
+            "parsed_at_utc": parsed_at,
+        })
+    return result
+
+
 def get_next_scheduled_run(
     state_file_path: Path,
     pending_timeout_sec: float = 1200,
@@ -914,7 +962,8 @@ def write_status(
     consecutive_failures: int = 0,
     backoff_remaining_seconds: int = 0,
     lock_file_active: bool = False,
-    net_cpu_quiet_seconds: float = 0.0
+    net_cpu_quiet_seconds: float = 0.0,
+    parsed_runs: Optional[Dict[str, Any]] = None
 ):
     """Écrit l'état complet dans status.json pour le CLI themeteo-rtcwake."""
     try:
@@ -935,6 +984,7 @@ def write_status(
             "themeteo_service_status": service_status,
             "pipeline_is_active": pipeline_active,
             "pipeline_status": pipeline_msg,
+            "parsed_runs": parsed_runs or {},
             "next_run_expected_utc": next_run_dt_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "next_run_label": next_run_label,
             "is_snooze": is_snooze,
@@ -1181,6 +1231,7 @@ def run_daemon():
         is_quiet, quiet_elapsed, quiet_msg = quiet_monitor.sample_and_check()
 
         # 4. Calcul du prochain run / créneau / snooze (avec marge réseau >= 3 min)
+        parsed_runs_info = get_parsed_runs_info(state_file)
         next_run_dt_utc, next_run_label, is_pending, is_snooze = get_next_scheduled_run(
             state_file,
             pending_timeout_sec=cfg["pending_wait_timeout_sec"],
@@ -1268,7 +1319,8 @@ def run_daemon():
             consecutive_failures=echecs_consecutifs,
             backoff_remaining_seconds=int(backoff_rem),
             lock_file_active=lock_active,
-            net_cpu_quiet_seconds=quiet_elapsed
+            net_cpu_quiet_seconds=quiet_elapsed,
+            parsed_runs=parsed_runs_info
         )
 
         if can_sleep:

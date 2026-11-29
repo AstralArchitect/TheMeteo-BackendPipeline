@@ -8,6 +8,7 @@ import os
 import sys
 import json
 import time
+import random
 import shutil
 import argparse
 import traceback
@@ -40,6 +41,13 @@ except Exception:
     pass
 
 from ecmwf.opendata import Client
+
+
+# Liste complète des miroirs ECMWF Open Data supportés par ecmwf-opendata
+ECMWF_MIRRORS: List[str] = ["ecmwf", "azure", "aws", "google"]
+# Par défaut : 2 cycles complets sur l'ensemble des 4 miroirs (8 tentatives) avant abandon
+DEFAULT_MIRROR_ROUNDS: int = 2
+DEFAULT_MAX_RETRIES: int = len(ECMWF_MIRRORS) * DEFAULT_MIRROR_ROUNDS
 
 
 # État global de calibration partagé entre IFS et AIFS au sein d'un même cycle d'exécution
@@ -120,6 +128,8 @@ class AdaptiveBandwidthController:
         self.cruise_epochs: int = 0
         self.ceiling_announced: bool = False
         self.mirror_failures: Dict[str, int] = {}
+        self.mirror_cooldown_until: Dict[str, float] = {}
+        self._mirror_rr_counter: int = 0
 
     def _emit_terminal(self, msg: str):
         self.logger.info(msg)
@@ -141,15 +151,79 @@ class AdaptiveBandwidthController:
         except Exception:
             return max(6, min(14, self.current_threads + 2))
 
-    def record_error(self, failed_source: Optional[str] = None):
-        """Notifie immédiatement une erreur réseau ou un timeout sur un flux."""
+    def get_ordered_mirrors(self, fallback_source: str = "ecmwf", step_seed: int = 0) -> List[str]:
+        """
+        Retourne TOUJOURS l'ensemble complet des miroirs ECMWF (ecmwf, azure, aws, google)
+        ordonnés dynamiquement selon leur état de santé en temps réel :
+          1. Miroir préféré en tête s'il n'est pas en cooldown.
+          2. Autres miroirs sains répartis (rotation par step_seed) pour éviter l'effet troupeau
+             (thundering herd -> 503) lorsque plusieurs threads basculent simultanément.
+          3. Miroirs actuellement en cooldown en fin de liste (triés par fin de cooldown la plus proche)
+             afin qu'aucun miroir ne soit jamais exclu d'un fallback complet.
+        """
         with self._lock:
+            now = time.time()
+            pref = self.preferred_source or fallback_source
+            all_mirrors = [pref] + [m for m in ECMWF_MIRRORS if m != pref]
+
+            healthy = []
+            cooling = []
+            for m in all_mirrors:
+                cd_until = self.mirror_cooldown_until.get(m, 0.0)
+                fails = self.mirror_failures.get(m, 0)
+                if cd_until > now:
+                    cooling.append((cd_until, fails, m))
+                else:
+                    healthy.append((fails, m))
+
+            # Le miroir préféré reste prioritaire s'il est sain
+            ordered_healthy: List[str] = []
+            secondary_healthy: List[Tuple[int, str]] = []
+            for fails, m in healthy:
+                if m == pref and fails == 0:
+                    ordered_healthy.append(m)
+                else:
+                    secondary_healthy.append((fails, m))
+
+            # Trie les miroirs secondaires par nombre d'échecs puis répartit la charge en round-robin entre threads
+            if secondary_healthy:
+                min_fails = min(x[0] for x in secondary_healthy)
+                best_tier = [m for f, m in secondary_healthy if f == min_fails]
+                other_tier = [m for _, m in sorted(secondary_healthy, key=lambda x: x[0]) if m not in best_tier]
+                if len(best_tier) > 1:
+                    rot = self._mirror_rr_counter % len(best_tier)
+                    self._mirror_rr_counter += 1
+                    best_tier = best_tier[rot:] + best_tier[:rot]
+                ordered_healthy.extend(best_tier)
+                ordered_healthy.extend(other_tier)
+
+            cooling.sort(key=lambda x: (x[0], x[1]))
+            ordered = ordered_healthy + [m for _, _, m in cooling]
+            # Garantie absolue que chaque miroir connu figure exactement une fois
+            for m in ECMWF_MIRRORS:
+                if m not in ordered:
+                    ordered.append(m)
+            return ordered
+
+    def record_error(self, failed_source: Optional[str] = None, error: Optional[Exception] = None):
+        """Notifie immédiatement une erreur réseau ou un timeout sur un flux et met le miroir en cooldown temporaire."""
+        with self._lock:
+            now = time.time()
             self.epoch_errors += 1
             if failed_source:
-                self.mirror_failures[failed_source] = self.mirror_failures.get(failed_source, 0) + 1
-            if self.phase == "PHASE_C_CONTINUOUS" and self.current_threads > self.min_threads + 1:
+                fails = self.mirror_failures.get(failed_source, 0) + 1
+                self.mirror_failures[failed_source] = fails
+                err_str = str(error or "").lower()
+                # Cooldown plus marqué sur 503/429 (rate-limit / surcharge serveur) pour désaturer le miroir
+                base_cd = 25.0 if ("503" in err_str or "429" in err_str or "service unavailable" in err_str or "slow down" in err_str) else 15.0
+                cooldown_sec = min(90.0, base_cd * min(fails, 4))
+                self.mirror_cooldown_until[failed_source] = max(
+                    self.mirror_cooldown_until.get(failed_source, 0.0),
+                    now + cooldown_sec
+                )
+            if self.phase == "PHASE_C_CONTINUOUS" and self.current_threads > self.min_threads:
                 old_t = self.current_threads
-                self.current_threads = max(self.min_threads, int(self.current_threads * 0.75))
+                self.current_threads = max(self.min_threads, min(old_t - 1, int(old_t * 0.75)))
                 self.mode = "CRUISE"
                 self.cruise_epochs = 0
                 if self.current_threads != old_t:
@@ -159,11 +233,14 @@ class AdaptiveBandwidthController:
                     )
 
     def record_mirror_success(self, used_source: str):
-        """Bascule la source primaire si le miroir par défaut échoue de façon répétée."""
+        """Réinitialise le compteur d'erreurs du miroir sain et bascule la source primaire si la précédente échoue."""
         with self._lock:
+            self.mirror_failures[used_source] = 0
+            self.mirror_cooldown_until.pop(used_source, None)
             if used_source != self.preferred_source:
                 primary_fails = self.mirror_failures.get(self.preferred_source, 0)
-                if primary_fails >= 2:
+                primary_cooling = self.mirror_cooldown_until.get(self.preferred_source, 0.0) > time.time()
+                if primary_fails >= 2 or primary_cooling:
                     old_src = self.preferred_source
                     self.preferred_source = used_source
                     _GLOBAL_CALIBRATED_STATE["preferred_source"] = used_source
@@ -444,6 +521,18 @@ def _normalize_grib_step(filepath: str, target_step: int, target_time: int):
                 pass
 
 
+def _build_mirror_plan(
+    controller: Optional[AdaptiveBandwidthController],
+    source: str,
+    step: int
+) -> List[str]:
+    """Construit l'ordre complet des 4 miroirs ECMWF (ecmwf, azure, aws, google) selon la santé temps réel."""
+    if controller is not None:
+        return controller.get_ordered_mirrors(fallback_source=source, step_seed=step)
+    base = source if source in ECMWF_MIRRORS else ECMWF_MIRRORS[0]
+    return [base] + [m for m in ECMWF_MIRRORS if m != base]
+
+
 def _download_single_step(
     model: str,
     step: int,
@@ -451,7 +540,7 @@ def _download_single_step(
     params: List[str],
     source: str,
     tmp_path: str,
-    max_retries: int = 4,
+    max_retries: int = DEFAULT_MAX_RETRIES,
     pl_levels: Optional[List[int]] = None,
     pl_params: Optional[List[str]] = None,
     sfc_stream: str = "enfo",
@@ -459,92 +548,76 @@ def _download_single_step(
     pl_stream: str = "oper",
     pl_type: str = "fc",
     sfc_det_params: Optional[List[str]] = None,
-    controller: Optional[AdaptiveBandwidthController] = None
+    controller: Optional[AdaptiveBandwidthController] = None,
+    abort_event: Optional[threading.Event] = None
 ) -> Tuple[int, int, float]:
-    """Télécharge une échéance unique avec cache local, bascule multi-miroirs automatique (ECMWF -> Azure -> AWS) et fallback 00z/12z."""
+    """Télécharge une échéance unique avec cache local, bascule multi-miroirs complète (ECMWF/Azure/AWS/Google) et fallback 00z/12z."""
     # 1. Vérification du cache local existant (reprise sur incident)
     if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 50_000:
         return step, os.path.getsize(tmp_path), 0.01
 
-    last_err = None
     tmp_path_pl = tmp_path + ".pl"
     tmp_path_det = tmp_path + ".det"
     tmp_target = tmp_path + ".tmp"
     base_run = 0 if run_time == 6 else (12 if run_time == 18 else None)
-    eff_source = controller.preferred_source if controller is not None else source
-    mirrors = [eff_source] + [s for s in ["ecmwf", "azure", "aws", "google"] if s != eff_source]
 
-    for attempt in range(1, max_retries + 1):
-        curr_source = mirrors[(attempt - 1) % len(mirrors)]
-        try:
-            t0 = time.time()
-            client = Client(
-                source=curr_source,
-                model=model,
-                resol="0p25",
-                maximum_retries=3,
-                retry_after=3,
-                use_server_retry_after=False
-            )
+    n_mirrors = len(ECMWF_MIRRORS)
+    # Garantit qu'au minimum l'ensemble des 4 miroirs est systématiquement essayé avant tout abandon
+    effective_retries = max(int(max_retries), n_mirrors)
+    total_rounds = (effective_retries + n_mirrors - 1) // n_mirrors
+
+    attempt = 0
+    tried_sources: List[str] = []
+    errors_by_mirror: Dict[str, str] = {}
+
+    for round_idx in range(total_rounds):
+        round_mirrors = _build_mirror_plan(controller, source, step + round_idx)
+        for mirror_idx, curr_source in enumerate(round_mirrors):
+            if attempt >= effective_retries:
+                break
+            if abort_event is not None and abort_event.is_set():
+                raise RuntimeError(f"Téléchargement annulé pour l'échéance IFS H+{step:03d}h (arrêt d'urgence)")
+
+            attempt += 1
+            tried_sources.append(curr_source)
             try:
-                # 1. Paramètres de surface principaux
-                client.retrieve(
-                    time=run_time,
-                    step=step,
-                    stream=sfc_stream,
-                    type=sfc_type,
-                    param=params,
-                    target=tmp_target
+                t0 = time.time()
+                # Passe 1 : bascule rapide sur un autre miroir sain si 503/timeout ; passes suivantes : retries plus patients
+                local_retries = 2 if round_idx == 0 else 3
+                local_retry_after = 2 if round_idx == 0 else 4
+                client = Client(
+                    source=curr_source,
+                    model=model,
+                    resol="0p25",
+                    maximum_retries=local_retries,
+                    retry_after=local_retry_after,
+                    use_server_retry_after=False
                 )
-                # 2. Paramètres de surface déterministes complémentaires (ex: mucape en zone de chevauchement)
-                if sfc_det_params:
+                try:
+                    # 1. Paramètres de surface principaux
                     client.retrieve(
                         time=run_time,
                         step=step,
-                        stream="oper",
-                        type="fc",
-                        param=sfc_det_params,
-                        target=tmp_path_det
-                    )
-                # 3. Paramètres d'altitude sur niveaux de pression (1 membre déterministe pour court terme)
-                if pl_levels and pl_params:
-                    client.retrieve(
-                        time=run_time,
-                        step=step,
-                        stream=pl_stream,
-                        type=pl_type,
-                        levtype="pl",
-                        levelist=pl_levels,
-                        param=pl_params,
-                        target=tmp_path_pl
-                    )
-            except Exception as e_primary:
-                # Si l'échéance dépasse l'horizon du run 06z/18z (ex: H+150h), récupération automatique sur le run 00z/12z (+6h)
-                if base_run is not None:
-                    step_offset = (run_time - base_run) % 24
-                    client.retrieve(
-                        time=base_run,
-                        step=step + step_offset,
                         stream=sfc_stream,
                         type=sfc_type,
                         param=params,
                         target=tmp_target
                     )
-                    _normalize_grib_step(tmp_target, step, run_time)
+                    # 2. Paramètres de surface déterministes complémentaires (ex: mucape en zone de chevauchement)
                     if sfc_det_params:
                         client.retrieve(
-                            time=base_run,
-                            step=step + step_offset,
+                            time=run_time,
+                            step=step,
                             stream="oper",
                             type="fc",
                             param=sfc_det_params,
                             target=tmp_path_det
                         )
-                        _normalize_grib_step(tmp_path_det, step, run_time)
+                    # 3. Paramètres d'altitude sur niveaux de pression (1 membre déterministe pour court terme)
                     if pl_levels and pl_params:
                         client.retrieve(
-                            time=base_run,
-                            step=step + step_offset,
+                            time=run_time,
+                            step=step,
                             stream=pl_stream,
                             type=pl_type,
                             levtype="pl",
@@ -552,41 +625,94 @@ def _download_single_step(
                             param=pl_params,
                             target=tmp_path_pl
                         )
-                        _normalize_grib_step(tmp_path_pl, step, run_time)
-                else:
-                    raise e_primary
+                except Exception as e_primary:
+                    # Si l'échéance dépasse l'horizon du run 06z/18z (H+150h..H+204h), récupération automatique sur le run 00z/12z (+6h)
+                    # Pour step <= 144h, une erreur 503/réseau doit basculer vers un autre miroir et non régresser sur le run -6h.
+                    if base_run is not None and step > 144:
+                        step_offset = (run_time - base_run) % 24
+                        client.retrieve(
+                            time=base_run,
+                            step=step + step_offset,
+                            stream=sfc_stream,
+                            type=sfc_type,
+                            param=params,
+                            target=tmp_target
+                        )
+                        _normalize_grib_step(tmp_target, step, run_time)
+                        if sfc_det_params:
+                            client.retrieve(
+                                time=base_run,
+                                step=step + step_offset,
+                                stream="oper",
+                                type="fc",
+                                param=sfc_det_params,
+                                target=tmp_path_det
+                            )
+                            _normalize_grib_step(tmp_path_det, step, run_time)
+                        if pl_levels and pl_params:
+                            client.retrieve(
+                                time=base_run,
+                                step=step + step_offset,
+                                stream=pl_stream,
+                                type=pl_type,
+                                levtype="pl",
+                                levelist=pl_levels,
+                                param=pl_params,
+                                target=tmp_path_pl
+                            )
+                            _normalize_grib_step(tmp_path_pl, step, run_time)
+                    else:
+                        raise e_primary
 
-            # Concaténation binaire des messages GRIB déterministes complémentaires et d'altitude
-            for extra_p in (tmp_path_det, tmp_path_pl):
-                if os.path.exists(extra_p):
-                    with open(tmp_target, 'ab') as out_f, open(extra_p, 'rb') as in_f:
-                        out_f.write(in_f.read())
-                    try:
-                        os.remove(extra_p)
-                    except Exception:
-                        pass
+                # Concaténation binaire des messages GRIB déterministes complémentaires et d'altitude
+                for extra_p in (tmp_path_det, tmp_path_pl):
+                    if os.path.exists(extra_p):
+                        with open(tmp_target, 'ab') as out_f, open(extra_p, 'rb') as in_f:
+                            out_f.write(in_f.read())
+                        try:
+                            os.remove(extra_p)
+                        except Exception:
+                            pass
 
-            os.replace(tmp_target, tmp_path)
-            duration = time.time() - t0
-            size_bytes = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
-            if controller is not None:
-                controller.record_mirror_success(curr_source)
-            return step, size_bytes, duration
-        except Exception as e:
-            if controller is not None:
-                controller.record_error(curr_source)
-            for cleanup_p in (tmp_target, tmp_path_det, tmp_path_pl):
-                if os.path.exists(cleanup_p):
-                    try:
-                        os.remove(cleanup_p)
-                    except Exception:
-                        pass
-            last_err = e
-            logging.getLogger("ifs_downloader").warning(
-                f"[IFS H+{step:03d}h] Tentative {attempt}/{max_retries} échouée sur '{curr_source}': {e}. Bascule..."
-            )
-            time.sleep(1.0 * attempt)
-    raise RuntimeError(f"Échec après {max_retries} tentatives pour l'échéance IFS H+{step:03d}h : {last_err}")
+                os.replace(tmp_target, tmp_path)
+                duration = time.time() - t0
+                size_bytes = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+                if controller is not None:
+                    controller.record_mirror_success(curr_source)
+                return step, size_bytes, duration
+            except Exception as e:
+                if controller is not None:
+                    controller.record_error(curr_source, error=e)
+                for cleanup_p in (tmp_target, tmp_path_det, tmp_path_pl):
+                    if os.path.exists(cleanup_p):
+                        try:
+                            os.remove(cleanup_p)
+                        except Exception:
+                            pass
+                errors_by_mirror[curr_source] = str(e)
+                logging.getLogger("ifs_downloader").warning(
+                    f"[IFS H+{step:03d}h] Tentative {attempt}/{effective_retries} (passe {round_idx + 1}/{total_rounds}) "
+                    f"échouée sur '{curr_source}': {e}. Bascule..."
+                )
+                if attempt < effective_retries:
+                    if abort_event is not None and abort_event.is_set():
+                        raise RuntimeError(f"Téléchargement annulé pour l'échéance IFS H+{step:03d}h (arrêt d'urgence)")
+                    # Pause courte avec jitter lors du changement de miroir, backoff progressif entre deux passes complètes
+                    if mirror_idx + 1 < len(round_mirrors):
+                        sleep_s = random.uniform(0.3, 1.0)
+                    else:
+                        sleep_s = 2.5 * (round_idx + 1) + random.uniform(1.0, 3.0)
+                    if abort_event is not None:
+                        abort_event.wait(timeout=sleep_s)
+                    else:
+                        time.sleep(sleep_s)
+
+    tried_unique = list(dict.fromkeys(tried_sources))
+    errors_summary = " | ".join(f"{m}: {errors_by_mirror[m]}" for m in tried_unique if m in errors_by_mirror)
+    raise RuntimeError(
+        f"Échec après {attempt} tentatives sur tous les miroirs ({', '.join(tried_unique)}) "
+        f"pour l'échéance IFS H+{step:03d}h : {errors_summary}"
+    )
 
 
 
@@ -667,6 +793,7 @@ def download_ifs_worker(
             # 3. Moyen Terme exclusif : Surface enfo/pf (sans mucape, ZÉRO altitude)
             return p, None, None, "enfo", "pf", None, None, None
 
+    abort_event = threading.Event()
     with ThreadPoolExecutor(max_workers=controller.max_threads, thread_name_prefix="DownloaderWorker") as executor:
         # 1. Mode STREAMING DIRECT AVEC AUTO-SCALING RÉSEAU ET BACKPRESSURE RAM DYNAMIQUE
         if coordinator is not None:
@@ -692,7 +819,7 @@ def download_ifs_worker(
                             s_params,
                             controller.preferred_source,
                             os.path.join(tmp_dir, f"step_{s:03d}.grib"),
-                            3,
+                            DEFAULT_MAX_RETRIES,
                             s_pl_lvls,
                             s_pl_pars,
                             sfc_st,
@@ -700,7 +827,8 @@ def download_ifs_worker(
                             pl_st or "oper",
                             pl_tp or "fc",
                             det_pars,
-                            controller
+                            controller,
+                            abort_event
                         )
                         pending_futures[fut] = (s, max(1, len(pending_futures) + 1))
                         target_threads = controller.current_threads
@@ -727,6 +855,9 @@ def download_ifs_worker(
 
                 coordinator.on_download_finished()
             except Exception as e:
+                abort_event.set()
+                for pending_f in pending_futures:
+                    pending_f.cancel()
                 coordinator.on_download_finished(error=e)
                 raise
             elapsed = time.time() - start_t
@@ -752,76 +883,83 @@ def download_ifs_worker(
         # 2. Mode LEGACY / STANDALONE : concaténation dans le fichier monolithique avec auto-scaling dynamique
         pending_futures = {}
         step_idx_cursor = 0
-        with open(output_file_ifs, 'wb') as outfile:
-            while step_idx_cursor < n_steps or pending_futures:
-                target_threads = controller.current_threads
-                max_ram_buffer = controller.get_max_ram_buffer(tmp_dir)
-                while (
-                    step_idx_cursor < n_steps
-                    and len(pending_futures) < target_threads
-                    and len(step_files) < max_ram_buffer
-                ):
-                    s = steps_ifs[step_idx_cursor]
-                    step_idx_cursor += 1
-                    s_params, s_pl_lvls, s_pl_pars, sfc_st, sfc_tp, pl_st, pl_tp, det_pars = _get_step_cfg(s)
-                    fut = executor.submit(
-                        _download_single_step,
-                        "ifs",
-                        s,
-                        run_time,
-                        s_params,
-                        controller.preferred_source,
-                        os.path.join(tmp_dir, f"step_{s:03d}.grib"),
-                        3,
-                        s_pl_lvls,
-                        s_pl_pars,
-                        sfc_st,
-                        sfc_tp,
-                        pl_st or "oper",
-                        pl_tp or "fc",
-                        det_pars,
-                        controller
-                    )
-                    pending_futures[fut] = (s, max(1, len(pending_futures) + 1))
+        try:
+            with open(output_file_ifs, 'wb') as outfile:
+                while step_idx_cursor < n_steps or pending_futures:
                     target_threads = controller.current_threads
+                    max_ram_buffer = controller.get_max_ram_buffer(tmp_dir)
+                    while (
+                        step_idx_cursor < n_steps
+                        and len(pending_futures) < target_threads
+                        and len(step_files) < max_ram_buffer
+                    ):
+                        s = steps_ifs[step_idx_cursor]
+                        step_idx_cursor += 1
+                        s_params, s_pl_lvls, s_pl_pars, sfc_st, sfc_tp, pl_st, pl_tp, det_pars = _get_step_cfg(s)
+                        fut = executor.submit(
+                            _download_single_step,
+                            "ifs",
+                            s,
+                            run_time,
+                            s_params,
+                            controller.preferred_source,
+                            os.path.join(tmp_dir, f"step_{s:03d}.grib"),
+                            DEFAULT_MAX_RETRIES,
+                            s_pl_lvls,
+                            s_pl_pars,
+                            sfc_st,
+                            sfc_tp,
+                            pl_st or "oper",
+                            pl_tp or "fc",
+                            det_pars,
+                            controller,
+                            abort_event
+                        )
+                        pending_futures[fut] = (s, max(1, len(pending_futures) + 1))
+                        target_threads = controller.current_threads
 
-                if not pending_futures:
-                    time.sleep(0.1)
-                    continue
+                    if not pending_futures:
+                        time.sleep(0.1)
+                        continue
 
-                done, _ = wait(pending_futures.keys(), timeout=0.3, return_when=FIRST_COMPLETED)
-                for future in done:
-                    _, sub_conc = pending_futures.pop(future)
-                    active_conc = max(sub_conc, len(pending_futures) + 1)
-                    s_hour, s_bytes, s_dur = future.result()
-                    controller.on_step_completed(s_hour, s_bytes, s_dur, active_concurrency=active_conc)
-                    step_files[s_hour] = os.path.join(tmp_dir, f"step_{s_hour:03d}.grib")
-                    completed += 1
-                    total_bytes += s_bytes
-                    mb = s_bytes / (1024 * 1024)
-                    logger.info(
-                        f"[IFS] [{completed:02d}/{n_steps}] H+{s_hour:03d}h "
-                        f"({mb:.1f} MB en {s_dur:.1f}s | ~{controller.ema_bw_mbps:.1f} Mo/s | {controller.current_threads} thr)"
-                    )
+                    done, _ = wait(pending_futures.keys(), timeout=0.3, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        _, sub_conc = pending_futures.pop(future)
+                        active_conc = max(sub_conc, len(pending_futures) + 1)
+                        s_hour, s_bytes, s_dur = future.result()
+                        controller.on_step_completed(s_hour, s_bytes, s_dur, active_concurrency=active_conc)
+                        step_files[s_hour] = os.path.join(tmp_dir, f"step_{s_hour:03d}.grib")
+                        completed += 1
+                        total_bytes += s_bytes
+                        mb = s_bytes / (1024 * 1024)
+                        logger.info(
+                            f"[IFS] [{completed:02d}/{n_steps}] H+{s_hour:03d}h "
+                            f"({mb:.1f} MB en {s_dur:.1f}s | ~{controller.ema_bw_mbps:.1f} Mo/s | {controller.current_threads} thr)"
+                        )
 
-                    # Injection ordonnée en streaming au fil de l'eau et purge immédiate de la RAM
-                    while next_step_idx < n_steps and steps_ifs[next_step_idx] in step_files:
-                        target_s = steps_ifs[next_step_idx]
-                        sf_path = step_files.pop(target_s)
-                        sf_size = os.path.getsize(sf_path) if os.path.exists(sf_path) else 0
-                        step_offsets.append([target_s, curr_offset, curr_offset + sf_size])
-                        curr_offset += sf_size
-                        with open(sf_path, 'rb') as infile:
-                            while True:
-                                chunk = infile.read(16 * 1024 * 1024)
-                                if not chunk:
-                                    break
-                                outfile.write(chunk)
-                        try:
-                            os.remove(sf_path)
-                        except Exception:
-                            pass
-                        next_step_idx += 1
+                        # Injection ordonnée en streaming au fil de l'eau et purge immédiate de la RAM
+                        while next_step_idx < n_steps and steps_ifs[next_step_idx] in step_files:
+                            target_s = steps_ifs[next_step_idx]
+                            sf_path = step_files.pop(target_s)
+                            sf_size = os.path.getsize(sf_path) if os.path.exists(sf_path) else 0
+                            step_offsets.append([target_s, curr_offset, curr_offset + sf_size])
+                            curr_offset += sf_size
+                            with open(sf_path, 'rb') as infile:
+                                while True:
+                                    chunk = infile.read(16 * 1024 * 1024)
+                                    if not chunk:
+                                        break
+                                    outfile.write(chunk)
+                            try:
+                                os.remove(sf_path)
+                            except Exception:
+                                pass
+                            next_step_idx += 1
+        except Exception:
+            abort_event.set()
+            for pending_f in pending_futures:
+                pending_f.cancel()
+            raise
 
     try:
         if os.path.exists(tmp_dir):
@@ -883,82 +1021,118 @@ def _download_single_step_aifs(
     sfc_params: List[str],
     source: str,
     tmp_path: str,
-    max_retries: int = 4,
-    controller: Optional[AdaptiveBandwidthController] = None
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    controller: Optional[AdaptiveBandwidthController] = None,
+    abort_event: Optional[threading.Event] = None
 ) -> Tuple[int, int, float]:
-    """Télécharge une échéance unique AIFS-ENS avec cache local, bascule multi-miroirs automatique (ECMWF -> Azure -> AWS) et fallback."""
+    """Télécharge une échéance unique AIFS-ENS avec cache local, bascule multi-miroirs complète (ECMWF/Azure/AWS/Google) et fallback."""
     # 1. Vérification du cache local existant (reprise sur incident)
     if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 50_000:
         return step, os.path.getsize(tmp_path), 0.01
 
-    last_err = None
     tmp_path_pl = tmp_path + ".pl"
     tmp_target = tmp_path + ".tmp"
     base_run = 0 if run_time == 6 else (12 if run_time == 18 else None)
-    eff_source = controller.preferred_source if controller is not None else source
-    mirrors = [eff_source] + [s for s in ["ecmwf", "azure", "aws", "google"] if s != eff_source]
 
-    for attempt in range(1, max_retries + 1):
-        curr_source = mirrors[(attempt - 1) % len(mirrors)]
-        try:
-            t0 = time.time()
-            client = Client(
-                source=curr_source,
-                model="aifs-ens",
-                resol="0p25",
-                maximum_retries=3,
-                retry_after=3,
-                use_server_retry_after=False
-            )
+    n_mirrors = len(ECMWF_MIRRORS)
+    effective_retries = max(int(max_retries), n_mirrors)
+    total_rounds = (effective_retries + n_mirrors - 1) // n_mirrors
+
+    attempt = 0
+    tried_sources: List[str] = []
+    errors_by_mirror: Dict[str, str] = {}
+
+    for round_idx in range(total_rounds):
+        round_mirrors = _build_mirror_plan(controller, source, step + round_idx)
+        for mirror_idx, curr_source in enumerate(round_mirrors):
+            if attempt >= effective_retries:
+                break
+            if abort_event is not None and abort_event.is_set():
+                raise RuntimeError(f"Téléchargement annulé pour l'échéance AIFS H+{step:03d}h (arrêt d'urgence)")
+
+            attempt += 1
+            tried_sources.append(curr_source)
             try:
-                # Paramètres de surface uniquement (100% sol : 2t, 2d, 10u, 10v, msl, tp, tcc)
-                client.retrieve(
-                    time=run_time,
-                    step=step,
-                    type="pf",
-                    param=sfc_params,
-                    target=tmp_target
+                t0 = time.time()
+                local_retries = 2 if round_idx == 0 else 3
+                local_retry_after = 2 if round_idx == 0 else 4
+                client = Client(
+                    source=curr_source,
+                    model="aifs-ens",
+                    resol="0p25",
+                    maximum_retries=local_retries,
+                    retry_after=local_retry_after,
+                    use_server_retry_after=False
                 )
-            except Exception as e_primary:
-                # Si AIFS n'est pas produit pour 06z/18z, récupération automatique sur le run 00z/12z (+6h)
-                if base_run is not None:
-                    step_offset = (run_time - base_run) % 24
+                try:
+                    # Paramètres de surface uniquement (100% sol : 2t, 2d, 10u, 10v, msl, tp, tcc)
                     client.retrieve(
-                        time=base_run,
-                        step=step + step_offset,
+                        time=run_time,
+                        step=step,
                         type="pf",
                         param=sfc_params,
                         target=tmp_target
                     )
-                    _normalize_grib_step(tmp_target, step, run_time)
-                else:
-                    raise e_primary
+                except Exception as e_primary:
+                    # Si AIFS n'est pas produit pour 06z/18z (HTTP 404), récupération automatique sur le run 00z/12z (+6h).
+                    # Si l'erreur est une indisponibilité serveur (503/timeout), on bascule d'abord sur un autre miroir.
+                    err_primary_str = str(e_primary).lower()
+                    is_not_found = ("404" in err_primary_str) or ("not found" in err_primary_str)
+                    if base_run is not None and is_not_found:
+                        step_offset = (run_time - base_run) % 24
+                        client.retrieve(
+                            time=base_run,
+                            step=step + step_offset,
+                            type="pf",
+                            param=sfc_params,
+                            target=tmp_target
+                        )
+                        _normalize_grib_step(tmp_target, step, run_time)
+                    else:
+                        raise e_primary
 
-            os.replace(tmp_target, tmp_path)
-            duration = time.time() - t0
-            size_bytes = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
-            if controller is not None:
-                controller.record_mirror_success(curr_source)
-            return step, size_bytes, duration
-        except Exception as e:
-            if controller is not None:
-                controller.record_error(curr_source)
-            if os.path.exists(tmp_target):
-                try:
-                    os.remove(tmp_target)
-                except Exception:
-                    pass
-            if os.path.exists(tmp_path_pl):
-                try:
-                    os.remove(tmp_path_pl)
-                except Exception:
-                    pass
-            last_err = e
-            logging.getLogger("aifs_downloader").warning(
-                f"[AIFS H+{step:03d}h] Tentative {attempt}/{max_retries} échouée sur '{curr_source}': {e}. Bascule..."
-            )
-            time.sleep(1.0 * attempt)
-    raise RuntimeError(f"Échec après {max_retries} tentatives pour l'échéance AIFS H+{step:03d}h : {last_err}")
+                os.replace(tmp_target, tmp_path)
+                duration = time.time() - t0
+                size_bytes = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+                if controller is not None:
+                    controller.record_mirror_success(curr_source)
+                return step, size_bytes, duration
+            except Exception as e:
+                if controller is not None:
+                    controller.record_error(curr_source, error=e)
+                if os.path.exists(tmp_target):
+                    try:
+                        os.remove(tmp_target)
+                    except Exception:
+                        pass
+                if os.path.exists(tmp_path_pl):
+                    try:
+                        os.remove(tmp_path_pl)
+                    except Exception:
+                        pass
+                errors_by_mirror[curr_source] = str(e)
+                logging.getLogger("aifs_downloader").warning(
+                    f"[AIFS H+{step:03d}h] Tentative {attempt}/{effective_retries} (passe {round_idx + 1}/{total_rounds}) "
+                    f"échouée sur '{curr_source}': {e}. Bascule..."
+                )
+                if attempt < effective_retries:
+                    if abort_event is not None and abort_event.is_set():
+                        raise RuntimeError(f"Téléchargement annulé pour l'échéance AIFS H+{step:03d}h (arrêt d'urgence)")
+                    if mirror_idx + 1 < len(round_mirrors):
+                        sleep_s = random.uniform(0.3, 1.0)
+                    else:
+                        sleep_s = 2.5 * (round_idx + 1) + random.uniform(1.0, 3.0)
+                    if abort_event is not None:
+                        abort_event.wait(timeout=sleep_s)
+                    else:
+                        time.sleep(sleep_s)
+
+    tried_unique = list(dict.fromkeys(tried_sources))
+    errors_summary = " | ".join(f"{m}: {errors_by_mirror[m]}" for m in tried_unique if m in errors_by_mirror)
+    raise RuntimeError(
+        f"Échec après {attempt} tentatives sur tous les miroirs ({', '.join(tried_unique)}) "
+        f"pour l'échéance AIFS H+{step:03d}h : {errors_summary}"
+    )
 
 
 def download_aifs_worker(
@@ -1020,6 +1194,7 @@ def download_aifs_worker(
     step_offsets = []
     next_step_idx = 0
 
+    abort_event = threading.Event()
     with ThreadPoolExecutor(max_workers=controller.max_threads, thread_name_prefix="DownloaderWorker") as executor:
         # 1. Mode STREAMING DIRECT AVEC AUTO-SCALING RÉSEAU ET BACKPRESSURE RAM DYNAMIQUE
         if coordinator is not None:
@@ -1043,8 +1218,9 @@ def download_aifs_worker(
                             parameters_aifs,
                             controller.preferred_source,
                             os.path.join(tmp_dir, f"step_{s:03d}.grib"),
-                            4,
-                            controller
+                            DEFAULT_MAX_RETRIES,
+                            controller,
+                            abort_event
                         )
                         pending_futures[fut] = (s, max(1, len(pending_futures) + 1))
                         target_threads = controller.current_threads
@@ -1071,6 +1247,9 @@ def download_aifs_worker(
 
                 coordinator.on_download_finished()
             except Exception as e:
+                abort_event.set()
+                for pending_f in pending_futures:
+                    pending_f.cancel()
                 coordinator.on_download_finished(error=e)
                 raise
 
@@ -1097,67 +1276,74 @@ def download_aifs_worker(
         # 2. Mode LEGACY / STANDALONE : concaténation dans le fichier monolithique avec auto-scaling dynamique
         pending_futures = {}
         step_idx_cursor = 0
-        with open(output_file_aifs, 'wb') as outfile:
-            while step_idx_cursor < n_steps or pending_futures:
-                target_threads = controller.current_threads
-                max_ram_buffer = controller.get_max_ram_buffer(tmp_dir)
-                while (
-                    step_idx_cursor < n_steps
-                    and len(pending_futures) < target_threads
-                    and len(step_files) < max_ram_buffer
-                ):
-                    s = steps_aifs[step_idx_cursor]
-                    step_idx_cursor += 1
-                    fut = executor.submit(
-                        _download_single_step_aifs,
-                        s,
-                        run_time,
-                        parameters_aifs,
-                        controller.preferred_source,
-                        os.path.join(tmp_dir, f"step_{s:03d}.grib"),
-                        4,
-                        controller
-                    )
-                    pending_futures[fut] = (s, max(1, len(pending_futures) + 1))
+        try:
+            with open(output_file_aifs, 'wb') as outfile:
+                while step_idx_cursor < n_steps or pending_futures:
                     target_threads = controller.current_threads
+                    max_ram_buffer = controller.get_max_ram_buffer(tmp_dir)
+                    while (
+                        step_idx_cursor < n_steps
+                        and len(pending_futures) < target_threads
+                        and len(step_files) < max_ram_buffer
+                    ):
+                        s = steps_aifs[step_idx_cursor]
+                        step_idx_cursor += 1
+                        fut = executor.submit(
+                            _download_single_step_aifs,
+                            s,
+                            run_time,
+                            parameters_aifs,
+                            controller.preferred_source,
+                            os.path.join(tmp_dir, f"step_{s:03d}.grib"),
+                            DEFAULT_MAX_RETRIES,
+                            controller,
+                            abort_event
+                        )
+                        pending_futures[fut] = (s, max(1, len(pending_futures) + 1))
+                        target_threads = controller.current_threads
 
-                if not pending_futures:
-                    time.sleep(0.1)
-                    continue
+                    if not pending_futures:
+                        time.sleep(0.1)
+                        continue
 
-                done, _ = wait(pending_futures.keys(), timeout=0.3, return_when=FIRST_COMPLETED)
-                for future in done:
-                    _, sub_conc = pending_futures.pop(future)
-                    active_conc = max(sub_conc, len(pending_futures) + 1)
-                    s_hour, s_bytes, s_dur = future.result()
-                    controller.on_step_completed(s_hour, s_bytes, s_dur, active_concurrency=active_conc)
-                    step_files[s_hour] = os.path.join(tmp_dir, f"step_{s_hour:03d}.grib")
-                    completed += 1
-                    total_bytes += s_bytes
-                    mb = s_bytes / (1024 * 1024)
-                    logger.info(
-                        f"[AIFS-ENS] [{completed:02d}/{n_steps}] H+{s_hour:03d}h "
-                        f"({mb:.1f} MB en {s_dur:.1f}s | ~{controller.ema_bw_mbps:.1f} Mo/s | {controller.current_threads} thr)"
-                    )
+                    done, _ = wait(pending_futures.keys(), timeout=0.3, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        _, sub_conc = pending_futures.pop(future)
+                        active_conc = max(sub_conc, len(pending_futures) + 1)
+                        s_hour, s_bytes, s_dur = future.result()
+                        controller.on_step_completed(s_hour, s_bytes, s_dur, active_concurrency=active_conc)
+                        step_files[s_hour] = os.path.join(tmp_dir, f"step_{s_hour:03d}.grib")
+                        completed += 1
+                        total_bytes += s_bytes
+                        mb = s_bytes / (1024 * 1024)
+                        logger.info(
+                            f"[AIFS-ENS] [{completed:02d}/{n_steps}] H+{s_hour:03d}h "
+                            f"({mb:.1f} MB en {s_dur:.1f}s | ~{controller.ema_bw_mbps:.1f} Mo/s | {controller.current_threads} thr)"
+                        )
 
-                    # Injection ordonnée en streaming au fil de l'eau et purge immédiate de la RAM
-                    while next_step_idx < n_steps and steps_aifs[next_step_idx] in step_files:
-                        target_s = steps_aifs[next_step_idx]
-                        sf_path = step_files.pop(target_s)
-                        sf_size = os.path.getsize(sf_path) if os.path.exists(sf_path) else 0
-                        step_offsets.append([target_s, curr_offset, curr_offset + sf_size])
-                        curr_offset += sf_size
-                        with open(sf_path, 'rb') as infile:
-                            while True:
-                                chunk = infile.read(16 * 1024 * 1024)
-                                if not chunk:
-                                    break
-                                outfile.write(chunk)
-                        try:
-                            os.remove(sf_path)
-                        except Exception:
-                            pass
-                        next_step_idx += 1
+                        # Injection ordonnée en streaming au fil de l'eau et purge immédiate de la RAM
+                        while next_step_idx < n_steps and steps_aifs[next_step_idx] in step_files:
+                            target_s = steps_aifs[next_step_idx]
+                            sf_path = step_files.pop(target_s)
+                            sf_size = os.path.getsize(sf_path) if os.path.exists(sf_path) else 0
+                            step_offsets.append([target_s, curr_offset, curr_offset + sf_size])
+                            curr_offset += sf_size
+                            with open(sf_path, 'rb') as infile:
+                                while True:
+                                    chunk = infile.read(16 * 1024 * 1024)
+                                    if not chunk:
+                                        break
+                                    outfile.write(chunk)
+                            try:
+                                os.remove(sf_path)
+                            except Exception:
+                                pass
+                            next_step_idx += 1
+        except Exception:
+            abort_event.set()
+            for pending_f in pending_futures:
+                pending_f.cancel()
+            raise
 
     try:
         if os.path.exists(tmp_dir):
