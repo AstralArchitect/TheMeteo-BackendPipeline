@@ -1,39 +1,39 @@
-# Projet TheMeteo
+# TheMeteo — Backend
 
 ## Présentation de l'application
-TheMeteo est un projet développé et maintenu par AstralArchitect. C'est une application pour téléphone Android qui a comme philosophie : "La météo détaillée mais compréhensible par tous."
+TheMeteo est un projet développé et maintenu par **AstralArchitect**. C'est une application météo pour téléphone Android qui a comme philosophie : *« La météo détaillée mais compréhensible par tous. »*
 
 ### Pourquoi avoir développé cette application
-Aujourd'hui, il existe plein d'applications de prévision météorologique. Étant un ancien utilisateur de celles-ci mais passionné de météo, j'ai fait un constat : il existe peu, voire pas, d'applications de météo qui soient simples d'utilisation, détaillées, fidèles et SANS PUB.
+Aujourd'hui, il existe plein d'applications de prévision météorologique. Étant un ancien utilisateur de celles-ci mais passionné de météo, j'ai fait un constat : il existe peu, voire pas, d'applications de météo qui soient simples d'utilisation, détaillées, fidèles et **SANS PUB**.
 
-J'ai donc décidé de programmer ma propre application.
+J'ai donc décidé de programmer ma propre [application Android](https://github.com/AstralArchitect/TheMeteo) — ainsi que ce backend dédié pour traiter directement les données des modèles officiels sans dépendre d'un serveur coûteux.
 
 ### Quels en sont les principes
-Tout d'abord, il faut avouer qu'aucun modèle ne peut fournir des prévisions correctes à l'heure près à des échéances de 15 jours. Beaucoup d'applications ont fait le choix de les afficher, pas TheMeteo.
+Aucun modèle météorologique ne peut fournir des prévisions fiables à l'heure près à 15 jours d'échéance. Beaucoup d'applications font le choix de les afficher quand même ; pas TheMeteo.
 
-TheMeteo découpe la prévision en 3 parties :
-- le court terme : de J+0 à J+1 (sur une fenêtre universelle de -12 h à +60 h par rapport à 00:00 UTC afin de couvrir tous les fuseaux horaires)
-- le moyen terme : de J+2 à J+8
-- le long terme : de J+8 à J+14
+L'application découpe la prévision en **3 horizons**, chacun présenté de la manière la plus honnête et lisible possible :
+- **Court terme (J+0 à J+1)** : prévisions heure par heure haute résolution (AROME 0,025° + PE-AROME sur la France, IFS 0,25° dans le reste du monde), sur une fenêtre universelle de `-12 h` à `+60 h` autour de 00:00 UTC afin de couvrir tous les fuseaux horaires.
+- **Moyen terme (J+2 à J+8)** : prévisions issues des 50 membres d'IFS Ensemble (pas de 3 h), avec visualisation de la tendance médiane et de l'incertitude (**centiles P10 / P50 / P90**).
+- **Long terme (J+8 à J+14)** : prévisions issues d'AIFS-ENS regroupées par clustering en **scénarios** probabilisés (jusqu'à 3 scénarios distincts affichés par jour).
 
-À chaque période, l'appli présente les prévisions d'une manière différente : d'abord en graphique simple, puis en graphique avec incertitude (centiles P10 / P50 / P90), enfin en "scénarios" (un regroupement de météos possibles, jusqu'à 3 sont affichés par jour).
+Pour rester accessible à tous sans brider les passionnés, l'interface de l'application propose un **Mode Expert** activable dans les paramètres : désactivé par défaut pour garder des courbes épurées, il révèle lorsqu'il est activé les centiles P10/P90, le 90e centile de précipitations (Q90), la couverture nuageuse détaillée par étage (bas / moyen / haut) ainsi que le détail avancé des scénarios long terme.
 
 ## Présentation du fonctionnement
-Les prévisions officielles fournies par [Météo-France](https://meteofrance.com/) et l'[ECMWF](https://www.ecmwf.int/) sont distribuées dans des formats complexes (GRIB) impossibles à analyser et afficher directement sur téléphone. L'application utilise donc une architecture spéciale pour son fonctionnement.
+Les prévisions officielles fournies par [Météo-France](https://meteofrance.com/) et l'[ECMWF](https://www.ecmwf.int/) sont distribuées dans des formats complexes (GRIB) impossibles à analyser et à afficher directement sur téléphone. L'application utilise donc une architecture spéciale pour son fonctionnement.
 
 ### 1. Le problème
 Tout d'abord, partons du problème : un serveur, ça a un prix.
-Ce projet étant un projet open-source, sans pub et donc sans rémunération, il m'est impossible de soutenir les coûts mensuels élevés d'une VM.
+Ce projet étant open-source, sans pub et donc sans rémunération, il m'est impossible d'assumer les coûts mensuels élevés d'une VM.
 Alors, après maintes réflexions, j'ai trouvé une astuce qui résolvait mon problème.
 
 ### 2. Mon raisonnement
 
-Tout d'abord, le client n'a besoin de récupérer les prévisions que pour un seul point uniquement. De plus, il a des contraintes notamment au niveau du réseau — en effet, il peut se trouver dans une zone où la connexion est mauvaise — mais aussi au niveau du processeur : les appareils mobiles ont des capacités de calcul limitées et le développeur se doit de minimiser l'utilisation de la batterie.
+Tout d'abord, le client n'a besoin de récupérer les prévisions que pour un seul point. De plus, il a des contraintes notamment au niveau du réseau — en effet, il peut se trouver dans une zone où la connexion est mauvaise — mais aussi au niveau du processeur : les appareils mobiles ont des capacités de calcul limitées et le développeur se doit de minimiser l'utilisation de la batterie.
 
-Nous sommes donc obligés de parser les fichiers bruts pour les rendre optimisés pour la lecture d'un seul point.
+Nous sommes donc obligés de parser les fichiers bruts afin de les optimiser pour la lecture d'un seul point.
 
 #### Le format
-J'ai donc créé mon propre format de fichier. Chaque point est encodé en séquentiel dans le fichier. Le point est une structure Protobuf 3 qui contient la prévision à chaque pas de temps pour ce point ainsi que les métadonnées nécessaires au fonctionnement de l'application (les flottants sont packés en Float16 et les autres valeurs en entiers 8 bits, sans aucun octet de padding).
+J'ai donc créé mon propre format de fichier. Chaque point est encodé séquentiellement dans le fichier. Le point est une structure Protobuf 3 qui contient la prévision à chaque pas de temps ainsi que les métadonnées nécessaires au fonctionnement de l'application (les flottants sont packés en Float16 et les autres valeurs en entiers 8 bits, sans aucun octet de padding).
 
 ```text
   ┌──────────────┬──────────────┬──────────────┬───────────┬──────────────┐
@@ -56,9 +56,9 @@ En pratique, comme les modèles n'ont ni la même grille ni la même fréquence 
 - `ifs_short_term.bin` : court terme mondial (grille 0,25°, soit ~25 km, 721 × 1440 = 1 038 240 points), fenêtre de 72 h (`-12 h` à `+60 h`)
 - `global_extended_forecast.bin` : prévision étendue mondiale (grille 0,25°), regroupant le moyen terme (J+2 à J+8) et le long terme (J+8 à J+14)
 
-Grâce à ce système, il est extrêmement simple d'accéder à la prévision d'un point, voici pourquoi :
-- D'abord, chaque point fait exactement la même taille en octets (`Taille_Octets`)
-- La maille des points est déjà connue à l'avance ($\Delta = 0.25^\circ$ ou $0.025^\circ$)
+Grâce à ce système, il est extrêmement simple d'accéder à la prévision d'un point ; voici pourquoi :
+- D'abord, chaque point fait exactement la même taille en octets (`Taille_Octets`).
+- Ensuite, la maille des points est déjà connue à l'avance ($\Delta = 0.25^\circ$ ou $0.025^\circ$).
 
 On connaît donc la position du point dans le fichier grâce à la formule :
 $$\text{Index} = (y \times N_{\text{lon}}) + x \quad \text{avec} \quad y = \frac{\text{Lat}_{\max} - \text{Lat}}{\Delta} \quad \text{et} \quad x = \frac{\text{Lon} - \text{Lon}_{\min}}{\Delta}$$
@@ -67,16 +67,17 @@ Et on connaît donc sa position en octets dans le fichier :
 $$\text{Offset} = \text{Index} \times \text{Taille\_Octets}$$
 
 #### Quelques avantages et ce dont j'ai besoin
-Reste donc le parsing et le service au client. Comme le parsing se fait à chaque fois que les modèles mettent à jour leurs prévisions, c'est une tâche périodique, qui ne doit traiter aucune requête entrante et dont les heures d'exécution sont connues. Quoi de mieux que de la faire exécuter sur un home serveur.
+Restent donc le parsing et la mise à disposition des fichiers au client. Comme le parsing s'effectue à chaque fois que les modèles mettent à jour leurs prévisions, c'est une tâche périodique qui ne doit traiter aucune requête entrante et dont les heures d'exécution sont connues. Quoi de mieux que de l'exécuter sur un home serveur ?
 
 > [!NOTE]
 > Celui-ci nécessite une grande puissance de calcul (24 Go de RAM recommandés pour le traitement en mémoire vive, CPU équivalent à un Ryzen 7 H255).
 
-Et pour finir, il ne reste plus qu'à servir ces fichiers au téléphone. Pour cela, le home serveur envoie directement les 3 fichiers binaires et leurs métadonnées JSON vers un bucket **Cloudflare R2**.
-J'ai donc choisit ici CloudFlare R1 car il offre un quota généreux.
-<img width="2635" height="666" alt="image" src="https://github.com/user-attachments/assets/636d87ea-c0a9-41b4-a890-850c1200af92" />
+Pour finir, il ne reste plus qu'à servir ces fichiers au téléphone. Pour cela, le home serveur envoie directement les 3 fichiers binaires et leurs métadonnées JSON vers un bucket **Cloudflare R2**.
+J'ai choisi **Cloudflare R2** car il offre un quota gratuit généreux et aucun frais de bande passante sortante.
 
-Côté téléphone, l'application lit le petit fichier JSON de métadonnées, applique la formule ci-dessus pour connaître l'offset exact de sa position GPS, puis envoie une simple requête **HTTP Range** (`Range: bytes=Offset-(Offset + Taille_Octets - 1)`). Le client ne télécharge ainsi que les quelques kilo-octets dont il a besoin, en temps constant $O(1)$, sans aucune API ni aucune VM à payer et maintenir.
+<img width="2635" height="666" alt="Quota Cloudflare R2" src="https://github.com/user-attachments/assets/636d87ea-c0a9-41b4-a890-850c1200af92" />
+
+Côté téléphone, l'application lit le petit fichier JSON de métadonnées, applique la formule ci-dessus pour connaître l'offset exact de sa position GPS, puis envoie une simple requête **HTTP Range** (`Range: bytes=Offset-(Offset + Taille_Octets - 1)`). Le client ne télécharge ainsi que les quelques kilo-octets dont il a besoin, en temps constant $O(1)$, sans aucune API ni aucune VM à payer et à maintenir.
 
 ```text
   ┌─────────────────────────┐
@@ -105,7 +106,7 @@ Côté téléphone, l'application lit le petit fichier JSON de métadonnées, ap
 
 Pour obtenir des prévisions fiables à chaque échéance sans compromis, le backend combine plusieurs modèles officiels :
 
-- **Court terme France — AROME 0,025° & PE-AROME (Météo-France)** : le socle physique haute résolution (température, humidité, pression, vent, rafales, nébulosités par étage, pluie, neige, grésil) provient des paquets Open Data SP1 (8 runs par jour, toutes les 3 h). Il est complété par 8 membres perturbés orthogonaux de l'ensemble **PE-AROME** via l'API WCS pour estimer la probabilité de pluie, ainsi que par un moteur spatio-temporel dédié au risque d'orage. Les heures passées (`-12 h` jusqu'à l'heure du run) sont reconstituées depuis une archive d'historique compressée en `zstd`, et la fin de la fenêtre de 72 h est complétée par IFS.
+- **Court terme France — AROME 0,025° & PE-AROME (Météo-France)** : le socle physique haute résolution (température, humidité, pression, vent, rafales, nébulosité par étage, pluie, neige, grésil) provient des paquets Open Data SP1 (8 runs par jour, toutes les 3 h). Il est complété par 8 membres perturbés orthogonaux de l'ensemble **PE-AROME** via l'API WCS pour estimer la probabilité de pluie, ainsi que par un moteur spatio-temporel dédié au risque d'orage. Les heures passées (`-12 h` jusqu'à l'heure du run) sont reconstituées depuis une archive d'historique compressée en `zstd`, et la fin de la fenêtre de 72 h est complétée par IFS.
 - **Court terme Monde & Moyen terme — IFS Ensemble (ECMWF Open Data)** : téléchargé en parallèle sur les miroirs officiels (`ecmwf`, `azure`, `aws`, `google`, 4 runs par jour à 00z, 06z, 12z et 18z). Les premières échéances alimentent le court terme mondial (`ifs_short_term.bin`), tandis que les 50 membres de l'ensemble servent à calculer les centiles **P10 / P50 / P90** et les probabilités de pluie de J+2 à J+8.
 - **Long terme Monde — AIFS-ENS (ECMWF)** : le modèle ensembliste IA à 50 membres, décodé en streaming échéance par échéance pour limiter l'empreinte mémoire. Pour chaque point GPS et chaque journée de J+8 à J+14, les membres pluvieux sont isolés et les membres secs sont regroupés via un clustering hiérarchique de Ward afin de dégager jusqu'à 3 scénarios probabilisés par jour.
 
@@ -140,7 +141,7 @@ Les variables principales à configurer dans `TheMeteoBackend/.env` sont :
 - **Météo-France (PE-AROME)** : `METEOFRANCE_API_KEY` (clé JWT issue du portail API Météo-France)
 
 ### Déploiement des services
-Un script global à la racine permet d'installer et mettre à jour les 3 services (`frequencyconf`, `themeteo-rtcwake` et `TheMeteoBackend`) en une seule commande :
+Un script global à la racine permet d'installer et de mettre à jour les 3 services (`frequencyconf`, `themeteo-rtcwake` et `TheMeteoBackend`) en une seule commande :
 
 ```bash
 ./update.sh

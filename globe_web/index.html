@@ -653,171 +653,8 @@
     <!-- Quick Actions Top Right -->
     <div id="quick-actions">
         <button class="action-btn" id="btn-rotate">⏯ Rotation Globe</button>
-        <button class="action-btn gold" id="btn-timelapse">☀️ Time-Lapse Solaire</button>
         <button class="action-btn active" id="btn-beacons">📡 Balises Tempêtes</button>
         <button class="action-btn" id="btn-reset">🎯 Vue Globale</button>
-    </div>
-
-    <!-- Controls Panel Left -->
-    <div id="controls-panel" class="glass">
-        <!-- Day / Night Solar Cycle Section -->
-        <div class="panel-section">
-            <div class="section-header">
-                <span>☀️ Cycle Jour / Nuit & Soleil (NASA 8K)</span>
-            </div>
-            <div class="layer-item solar-box">
-                <div class="layer-row">
-                    <label class="layer-label" for="toggle-daynight">
-                        <span class="layer-icon">🌓</span>
-                        <span>Terminateur & Villes de Nuit 8K</span>
-                    </label>
-                    <label class="switch">
-                        <input type="checkbox" id="toggle-daynight" checked>
-                        <span class="slider gold-slider"></span>
-                    </label>
-                </div>
-                <div class="slider-subrow">
-                    <span>Heure UTC</span>
-                    <input type="range" class="gold-range" id="solar-hour" min="0" max="24" step="0.1" value="18.5">
-                    <span class="slider-val gold-val" id="solar-hour-val">18:30</span>
-                </div>
-                <div class="slider-subrow">
-                    <span>Lumières Nuit</span>
-                    <input type="range" class="gold-range" id="night-glow" min="0.2" max="2.5" step="0.1" value="1.4">
-                    <span class="slider-val gold-val" id="night-glow-val">1.4x</span>
-                </div>
-                <div class="slider-subrow">
-                    <span>Reflet Océan</span>
-                    <input type="range" class="gold-range" id="ocean-glint" min="0.0" max="2.0" step="0.1" value="1.1">
-                    <span class="slider-val gold-val" id="ocean-glint-val">1.1x</span>
-                </div>
-            </div>
-        </div>
-
-        <!-- Weather & Volumetric Layers -->
-        <div class="panel-section">
-            <div class="section-header"><span>🎛️</span> Couches Météo Volumétriques</div>
-
-            <!-- Wind Layer -->
-            <div class="layer-item">
-                <div class="layer-row">
-                    <label class="layer-label" for="toggle-wind">
-                        <span class="layer-icon">💨</span>
-                        <span>Vent (Anticyclones ➔ Dépressions)</span>
-                        <span>Particules & Longues Traînées</span>
-                    </label>
-                    <label class="switch">
-                        <input type="checkbox" id="toggle-wind" checked>
-                        <span class="slider"></span>
-                    </label>
-                </div>
-                <div class="slider-subrow">
-                    <span>Taille</span>
-                    <input type="range" id="wind-size" min="1.5" max="8.0" step="0.5" value="3.0">
-                    <span class="slider-val" id="wind-size-val">3.0px</span>
-                    <span>Micro-Point</span>
-                    <input type="range" id="wind-size" min="1.0" max="5.0" step="0.2" value="2.0">
-                    <span class="slider-val" id="wind-size-val">2.0px</span>
-                </div>
-                <div class="slider-subrow">
-                    <span>Traînée</span>
-                    <input type="range" id="wind-trail" min="0.25" max="0.85" step="0.05" value="0.60">
-                    <span class="slider-val" id="wind-trail-val">Longue</span>
-                </div>
-                <div class="slider-subrow">
-                    <span>Vitesse</span>
-                    <input type="range" id="wind-speed" min="0.2" max="3.0" step="0.1" value="1.2">
-                    <span class="slider-val" id="wind-speed-val">1.2x</span>
-                    <input type="range" id="wind-speed" min="0.2" max="3.0" step="0.1" value="1.0">
-                    <span class="slider-val" id="wind-speed-val">1.0x</span>
-                </div>
-                <div class="slider-subrow">
-                    <span>Densité</span>
-                    <input type="range" id="wind-count" min="2000" max="9000" step="500" value="5500">
-                    <span class="slider-val" id="wind-count-val">5.5k</span>
-                    <input type="range" id="wind-count" min="2000" max="10000" step="500" value="6500">
-                    <span class="slider-val" id="wind-count-val">6.5k</span>
-                </div>
-            </div>
-
-            <!-- Volumetric Clouds Layer -->
-            <div class="layer-item">
-                <div class="layer-row">
-                    <label class="layer-label" for="toggle-clouds">
-                        <span class="layer-icon">☁️</span>
-                        <span>Nuages 3D HD (Crépuscule & Ombres)</span>
-                    </label>
-                    <label class="switch">
-                        <input type="checkbox" id="toggle-clouds" checked>
-                        <span class="slider"></span>
-                    </label>
-                </div>
-                <div class="slider-subrow">
-                    <span>Opacité</span>
-                    <input type="range" id="cloud-opacity" min="0.1" max="1.0" step="0.05" value="0.90">
-                    <span class="slider-val" id="cloud-opacity-val">90%</span>
-                </div>
-                <div class="slider-subrow">
-                    <span>Volume 3D</span>
-                    <input type="range" id="cloud-relief" min="0.4" max="3.5" step="0.1" value="1.8">
-                    <span class="slider-val" id="cloud-relief-val">1.8x</span>
-                </div>
-            </div>
-
-            <!-- Volumetric Rain Layer -->
-            <div class="layer-item">
-                <div class="layer-row">
-                    <label class="layer-label" for="toggle-rain">
-                        <span class="layer-icon">🌧️</span>
-                        <span>Pluie 3D (Averses Tombantes & Radar)</span>
-                    </label>
-                    <label class="switch">
-                        <input type="checkbox" id="toggle-rain" checked>
-                        <span class="slider"></span>
-                    </label>
-                </div>
-                <div class="slider-subrow">
-                    <span>Écho Radar</span>
-                    <input type="range" id="rain-opacity" min="0.1" max="1.0" step="0.05" value="0.88">
-                    <span class="slider-val" id="rain-opacity-val">88%</span>
-                </div>
-                <div class="slider-subrow">
-                    <span>Rideaux 3D</span>
-                    <input type="range" id="shafts-density" min="0.2" max="2.5" step="0.1" value="1.3">
-                    <span class="slider-val" id="shafts-density-val">1.3x</span>
-                </div>
-            </div>
-
-            <!-- Earth Relief & Atmosphere -->
-            <div class="layer-item">
-                <div class="layer-row">
-                    <label class="layer-label" for="toggle-relief">
-                        <span class="layer-icon">🏔️</span>
-                        <span>Relief Montagneux 4K & Atmosphère</span>
-                    </label>
-                    <label class="switch">
-                        <input type="checkbox" id="toggle-relief" checked>
-                        <span class="slider"></span>
-                    </label>
-                </div>
-                <div class="slider-subrow">
-                    <span>Relief Sol</span>
-                    <input type="range" id="terrain-relief" min="0.0" max="3.0" step="0.1" value="1.4">
-                    <span class="slider-val" id="terrain-relief-val">1.4x</span>
-                </div>
-            </div>
-        </div>
-
-        <!-- Presets -->
-        <div class="panel-section">
-            <div class="section-header"><span>⭐</span> Ambiances & Préréglages</div>
-            <div class="preset-grid">
-                <button class="btn-preset active" data-preset="all">🌍 Complet Jour/Nuit</button>
-                <button class="btn-preset" data-preset="night-cyber">🌃 Nuit & Tempêtes</button>
-                <button class="btn-preset" data-preset="full-day">☀️ Plein Jour 8K</button>
-                <button class="btn-preset" data-preset="earth-pure">🛰️ NASA 8K Pure</button>
-            </div>
-        </div>
     </div>
 
     <!-- Inspector Card (Bottom Left) -->
@@ -907,18 +744,40 @@
         let cloudMesh, cloudShaderMat, cloudCirrusMesh, cloudCirrusMat;
         let rainRadarMesh, rainRadarMat, rainShaftsMesh, rainShaftsMat;
         let atmosphereMesh, atmosphereMat;
+        let bordersMesh, coastlinesMesh;
         let beaconsGroup;
         let windPointsSystem, windLinesSystem;
         let windParticles = [];
         let windField = null;
         let weatherMeta = null;
         let rainShaftsData = null;
+        let bordersData = null;
+        let coastlinesData = null;
+
+        const GLOBE_CONFIG = {
+            terrainRelief: 1.5,     // relief sol : 1.5x
+            rainShaftsDensity: 0.5, // rideau 3D : 0.5x
+            rainOpacity: 0.35,      // écho radar : 35%
+            cloudRelief: 0.4,       // volume 3D : 0.4x
+            cloudOpacity: 0.50,     // opacité nuages : 50%
+            windCount: 8700,        // densité vent : 8.7k (adaptée au zoom)
+            windSpeed: 0.4,         // vitesse vent : 0.4x
+            windTrail: 0.30,        // traînée : 30%
+            windPointSize: 1.0,     // micro-point : 1px
+            oceanGlint: 0.2,        // reflet océan : 0.2x
+            nightGlow: 0.5          // lumière nuit : 0.5x
+        };
 
         let autoRotate = false;
-        let solarTimeLapse = false;
         let showBeacons = true;
-        let currentSolarHourUTC = 14.0; // Default solar UTC hour
+        let currentSolarHourUTC = 14.0;
+        let lastSolarSyncMs = 0;
         let sunDirLocal = new THREE.Vector3(1, 0.15, 0).normalize();
+
+        function getDeviceSolarHourUTC() {
+            const now = new Date();
+            return now.getUTCHours() + now.getUTCMinutes() / 60.0 + now.getUTCSeconds() / 3600.0;
+        }
 
         // Smooth camera fly-to animation state
         let flyTarget = null;
@@ -1381,11 +1240,11 @@
                         tWater: { value: waterTex },
                         tClouds: { value: cloudTex },
                         uSunDir: { value: sunDirLocal.clone() },
-                        uReliefScale: { value: 1.4 },
-                        uNightIntensity: { value: 1.4 },
-                        uOceanGlint: { value: 1.1 },
+                        uReliefScale: { value: GLOBE_CONFIG.terrainRelief },
+                        uNightIntensity: { value: GLOBE_CONFIG.nightGlow },
+                        uOceanGlint: { value: GLOBE_CONFIG.oceanGlint },
                         uDayNightMix: { value: 1.0 },
-                        uCloudShadow: { value: 0.9 }
+                        uCloudShadow: { value: GLOBE_CONFIG.cloudOpacity }
                     }
                 });
                 earthMesh = new THREE.Mesh(earthGeo, earthShaderMat);
@@ -1403,10 +1262,10 @@
                         tCloudNormal: { value: cloudNormalTex },
                         tNight: { value: nightTex },
                         uSunDir: { value: sunDirLocal.clone() },
-                        uOpacity: { value: 0.90 },
-                        uReliefScale: { value: 1.8 },
+                        uOpacity: { value: GLOBE_CONFIG.cloudOpacity },
+                        uReliefScale: { value: GLOBE_CONFIG.cloudRelief },
                         uDayNightMix: { value: 1.0 },
-                        uNightIntensity: { value: 1.4 }
+                        uNightIntensity: { value: GLOBE_CONFIG.nightGlow }
                     }
                 });
                 cloudMesh = new THREE.Mesh(cloudGeo, cloudShaderMat);
@@ -1415,8 +1274,8 @@
                 // 3. High-Altitude Cirrus Cloud Shell (R = 101.9)
                 const cirrusGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.019, 96, 96);
                 cloudCirrusMat = cloudShaderMat.clone();
-                cloudCirrusMat.uniforms.uOpacity.value = 0.32;
-                cloudCirrusMat.uniforms.uReliefScale.value = 0.8;
+                cloudCirrusMat.uniforms.uOpacity.value = GLOBE_CONFIG.cloudOpacity * 0.35;
+                cloudCirrusMat.uniforms.uReliefScale.value = GLOBE_CONFIG.cloudRelief * 0.5;
                 cloudCirrusMesh = new THREE.Mesh(cirrusGeo, cloudCirrusMat);
                 earthGroup.add(cloudCirrusMesh);
 
@@ -1425,7 +1284,7 @@
                 rainRadarMat = new THREE.MeshBasicMaterial({
                     map: rainTex,
                     transparent: true,
-                    opacity: 0.88,
+                    opacity: GLOBE_CONFIG.rainOpacity,
                     depthWrite: false
                 });
                 rainRadarMesh = new THREE.Mesh(rainGeo, rainRadarMat);
@@ -1522,13 +1381,61 @@
                 depthWrite: false,
                 uniforms: {
                     uTime: { value: 0.0 },
-                    uDensity: { value: 1.3 },
+                    uDensity: { value: GLOBE_CONFIG.rainShaftsDensity },
                     uSunDir: { value: sunDirLocal.clone() }
                 }
             });
 
             rainShaftsMesh = new THREE.LineSegments(geo, rainShaftsMat);
             earthGroup.add(rainShaftsMesh);
+        }
+
+        function buildGeoLineSegments(polylines, radius, colorHex, opacity) {
+            if (!polylines || !polylines.length) return null;
+
+            const positions = [];
+
+            for (let i = 0; i < polylines.length; i++) {
+                const line = polylines[i];
+                for (let j = 0; j < line.length - 1; j++) {
+                    const [lat1, lon1] = line[j];
+                    const [lat2, lon2] = line[j + 1];
+                    if (Math.abs(lon2 - lon1) > 180) continue;
+
+                    const maxDelta = Math.max(Math.abs(lat2 - lat1), Math.abs(lon2 - lon1));
+                    const steps = Math.max(1, Math.ceil(maxDelta / 1.0));
+
+                    for (let s = 0; s < steps; s++) {
+                        const t0 = s / steps;
+                        const t1 = (s + 1) / steps;
+                        const p0 = latLonToVector3(lat1 + (lat2 - lat1) * t0, lon1 + (lon2 - lon1) * t0, radius);
+                        const p1 = latLonToVector3(lat1 + (lat2 - lat1) * t1, lon1 + (lon2 - lon1) * t1, radius);
+                        positions.push(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z);
+                    }
+                }
+            }
+
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+
+            const mat = new THREE.LineBasicMaterial({
+                color: colorHex,
+                transparent: true,
+                opacity,
+                depthWrite: false
+            });
+
+            const mesh = new THREE.LineSegments(geo, mat);
+            earthGroup.add(mesh);
+            return mesh;
+        }
+
+        function buildCountryBorders() {
+            bordersMesh = buildGeoLineSegments(bordersData, GLOBE_RADIUS * 1.003, 0xe2e8f0, 0.42);
+        }
+
+        function buildCoastlines() {
+            coastlinesMesh = buildGeoLineSegments(coastlinesData, GLOBE_RADIUS * 1.0032, 0x93c5fd, 0.48);
         }
 
         // =====================================================================
@@ -1600,23 +1507,12 @@
         }
 
         // =====================================================================
-        // 8. ANTICYCLONE -> DEPRESSION WIND STREAMLINES (Fine Particles + Long Trails)
         // 8. GPU MICRO-POINTS & ULTRA-LONG SILKY TRAILS (72-Vertex Trajectories)
         // =====================================================================
-        let anticycloneSources = null;
         const STREAM_PTS = 72; // 71 smooth segments per long trail
         let windSimTime = 0.0;
-        let currentTrailLength = 0.60;
+        let currentTrailLength = GLOBE_CONFIG.windTrail;
 
-        // Detect Anticyclones (radial wind outflow > 0, winds blowing outward from a center)
-        // and Depressions (radial wind inflow < 0, winds converging into a sink) purely from (u, v)
-        function computeWindDivergence() {
-            if (!windField || windField.outflow) return;
-            const nLat = windField.n_lat;
-            const nLon = windField.n_lon;
-            const uArr = windField.u;
-            const vArr = windField.v;
-            const outflow = new Float32Array(nLat * nLon);
         const MICRO_POINT_VERTEX_SHADER = `
             uniform float uPointSize;
             uniform float uPixelRatio;
@@ -1624,13 +1520,6 @@
             varying vec3 vColor;
             varying float vAlpha;
 
-            // Precompute neighbor offsets in a 3-degree radius
-            const offsets = [];
-            for (let dr = -3; dr <= 3; dr++) {
-                for (let dc = -3; dc <= 3; dc++) {
-                    if (dr === 0 && dc === 0) continue;
-                    offsets.push({ dr, dc });
-                }
             void main() {
                 vColor = color;
                 vAlpha = aAlpha;
@@ -1640,16 +1529,10 @@
             }
         `;
 
-            const cells = [];
-            const cdf = [];
-            let totalWeight = 0;
         const MICRO_POINT_FRAGMENT_SHADER = `
             varying vec3 vColor;
             varying float vAlpha;
 
-            for (let r = 6; r < nLat - 6; r++) {
-                const lat = 90 - r * windField.delta_lat;
-                const cosLat = Math.max(0.15, Math.cos(lat * Math.PI / 180));
             void main() {
                 if (vAlpha < 0.01) discard;
                 vec2 uv = gl_PointCoord - vec2(0.5);
@@ -1661,96 +1544,54 @@
             }
         `;
 
-                for (let c = 0; c < nLon; c++) {
-                    let sumOut = 0;
-                    for (let k = 0; k < offsets.length; k++) {
-                        const { dr, dc } = offsets[k];
-                        const nr = r + dr;
-                        const nc = (c + dc + nLon) % nLon;
-                        const nIdx = nr * nLon + nc;
         const WIND_TRAIL_VERTEX_SHADER = `
             attribute float aCoord;
             attribute float aPhase;
             attribute float aSpeed;
+            attribute float aRank;
             varying vec3 vColor;
             varying float vCoord;
             varying float vPhase;
             varying float vSpeed;
+            varying float vRank;
 
-                        // Outward unit vector from (r, c) to neighbor (nr, nc):
-                        // Eastward component dx = dc * cosLat, Northward component dy = -dr
-                        const dx = dc * cosLat;
-                        const dy = -dr;
-                        const dist = Math.sqrt(dx * dx + dy * dy);
-                        const uNb = uArr[nIdx];
-                        const vNb = vArr[nIdx];
-                        sumOut += (uNb * (dx / dist) + vNb * (dy / dist)) / dist;
-                    }
             void main() {
                 vColor = color;
                 vCoord = aCoord;
                 vPhase = aPhase;
                 vSpeed = aSpeed;
+                vRank = aRank;
                 gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
             }
         `;
 
-                    const netOutflow = sumOut / offsets.length;
-                    const idx = r * nLon + c;
-                    outflow[idx] = netOutflow;
         const WIND_TRAIL_FRAGMENT_SHADER = `
             uniform float uTime;
             uniform float uTrailLength;
+            uniform float uDensityRatio;
             varying vec3 vColor;
             varying float vCoord;
             varying float vPhase;
             varying float vSpeed;
+            varying float vRank;
 
-                    // Anticyclonic source: net radial wind outflow > 0.18 m/s/deg
-                    if (netOutflow > 0.18) {
-                        const lon = -180 + c * windField.delta_lon;
-                        const weight = Math.pow(netOutflow - 0.15, 1.75) * cosLat;
-                        totalWeight += weight;
-                        cells.push({ lat, lon });
-                        cdf.push(totalWeight);
-                    }
-                }
-            }
             void main() {
+                float densityFade = smoothstep(vRank - 0.04, vRank + 0.04, uDensityRatio);
+                if (densityFade < 0.01) discard;
+
                 float cycleSpan = 1.0 + uTrailLength;
                 float headCoord = fract(uTime * vSpeed + vPhase) * cycleSpan;
                 float distBehind = headCoord - vCoord;
 
-            windField.outflow = outflow;
-            anticycloneSources = { cells, cdf, totalWeight };
-        }
                 if (distBehind < 0.0 || distBehind > uTrailLength) discard;
 
-        function sampleAnticyclonePosition() {
-            if (!anticycloneSources || anticycloneSources.cells.length === 0) {
-                const u = Math.random();
-                const v = Math.random();
-                return {
-                    lat: (Math.asin(2 * v - 1) * 180) / Math.PI,
-                    lon: u * 360 - 180
-                };
-            }
                 // 1.0 right at the micro-point head, tapering smoothly over the very long trail down to 0.0
                 float trailFrac = 1.0 - (distBehind / uTrailLength);
                 float trailCurve = pow(trailFrac, 1.85);
 
-            // Binary search on cumulative weight distribution of Anticyclone outflow zones
-            const target = Math.random() * anticycloneSources.totalWeight;
-            const cdf = anticycloneSources.cdf;
-            let lo = 0;
-            let hi = cdf.length - 1;
-            while (lo < hi) {
-                const mid = (lo + hi) >> 1;
-                if (cdf[mid] < target) lo = mid + 1;
-                else hi = mid;
                 // Smooth fade at trajectory birth (0) and end (1)
                 float edgeFade = smoothstep(0.0, 0.06, vCoord) * smoothstep(1.0, 0.92, vCoord);
-                float alpha = trailCurve * edgeFade * 0.94;
+                float alpha = trailCurve * edgeFade * 0.94 * densityFade;
                 if (alpha < 0.006) discard;
 
                 // Incandescent white-hot tip right behind the micro-point
@@ -1759,18 +1600,14 @@
             }
         `;
 
-            const cell = anticycloneSources.cells[lo];
-            // Add smooth sub-grid jitter around the anticyclone outflow point
-            let lat = cell.lat + (Math.random() - 0.5) * 2.2;
-            let lon = cell.lon + (Math.random() - 0.5) * 2.2;
-            lat = Math.max(-85, Math.min(85, lat));
-            while (lon > 180) lon -= 360;
-            while (lon < -180) lon += 360;
-            return { lat, lon };
+        function getZoomDensityRatio() {
+            if (!camera) return 0.35;
+            const dist = camera.position.length();
+            const alt = Math.max(12.0, dist - GLOBE_RADIUS);
+            return Math.max(0.14, Math.min(1.0, Math.pow(20.0 / alt, 0.55)));
         }
 
         function sampleWeather(lat, lon) {
-            if (!windField) return { u: 0, v: 0, speed: 0, outflow: 0, clouds: 0, rain: 0, temp: 15, press: 1013 };
             if (!windField) return { u: 0, v: 0, speed: 0, clouds: 0, rain: 0, temp: 15, press: 1013 };
             const r = (90 - lat) / windField.delta_lat;
             let c = (lon + 180) / windField.delta_lon;
@@ -1801,26 +1638,38 @@
             const u = bilerp(windField.u);
             const v = bilerp(windField.v);
             const speed = Math.sqrt(u * u + v * v);
-            const outflow = windField.outflow ? bilerp(windField.outflow) : 0;
             const clouds = bilerp(windField.clouds);
             const rain = bilerp(windField.rain);
             const temp = windField.temp ? bilerp(windField.temp) : 15.0;
             const press = windField.press ? bilerp(windField.press) : 1013.0;
 
-            return { u, v, speed, outflow, clouds, rain, temp, press };
             return { u, v, speed, clouds, rain, temp, press };
         }
 
-        function getWindColor(speedMs) {
+        const WIND_COLOR_STOPS = [
+            { kmh: 0,   color: new THREE.Color(0x00f0ff) }, // Cyber Cyan
+            { kmh: 22,  color: new THREE.Color(0x00ff88) }, // Neon Emerald
+            { kmh: 46,  color: new THREE.Color(0xffea00) }, // Solar Gold
+            { kmh: 72,  color: new THREE.Color(0xff6a00) }, // Electric Orange
+            { kmh: 105, color: new THREE.Color(0xff007f) }  // Hyper Magenta
+        ];
+
+        function getWindColor(speedMs, targetColor = new THREE.Color()) {
             const speedKmh = speedMs * 3.6;
-            if (speedKmh < 16) return new THREE.Color(0x00f0ff);       // Cyber Cyan
-            if (speedKmh < 35) return new THREE.Color(0x00ff88);       // Neon Emerald
-            if (speedKmh < 58) return new THREE.Color(0xffea00);       // Solar Gold
-            if (speedKmh < 85) return new THREE.Color(0xff6a00);       // Electric Orange
-            return new THREE.Color(0xff007f);                          // Hyper Magenta
+            if (speedKmh <= WIND_COLOR_STOPS[0].kmh) {
+                return targetColor.copy(WIND_COLOR_STOPS[0].color);
+            }
+            for (let i = 1; i < WIND_COLOR_STOPS.length; i++) {
+                const prev = WIND_COLOR_STOPS[i - 1];
+                const curr = WIND_COLOR_STOPS[i];
+                if (speedKmh <= curr.kmh) {
+                    const t = (speedKmh - prev.kmh) / (curr.kmh - prev.kmh);
+                    return targetColor.copy(prev.color).lerp(curr.color, t);
+                }
+            }
+            return targetColor.copy(WIND_COLOR_STOPS[WIND_COLOR_STOPS.length - 1].color);
         }
 
-        const TRAIL_POINTS = 16; // 15 smooth segments per particle trail
         // Smooth continuous flow velocity combining ECMWF synoptic flow + organic spherical curl
         function getSmoothFlow(lat, lon) {
             const w = sampleWeather(lat, lon);
@@ -1835,118 +1684,130 @@
             return { u, v, speed: Math.max(w.speed, speed * 0.85) };
         }
 
-        class CometWindParticle {
-            constructor() {
-                this.reset();
-            }
-        // Integrate a long, silky 72-point trajectory on the sphere using RK2 midpoint steps
+        // Integrate a smooth 72-point spherical trajectory via RK4 + Laplacian smoothing + Catmull-Rom spline
         function buildLongTrajectory() {
+            const CTRL_PTS = 24;
+            const R = GLOBE_RADIUS * 1.021;
             const uRand = Math.random();
             const vRand = Math.random();
             let lat = (Math.asin(2 * vRand - 1) * 180) / Math.PI;
             let lon = uRand * 360 - 180;
             lat = Math.max(-83, Math.min(83, lat));
 
-            reset() {
-                // Always spawn inside an Anticyclone (diverging wind zone)
-                const spawn = sampleAnticyclonePosition();
-                this.lat = spawn.lat;
-                this.lon = spawn.lon;
-                this.age = 0;
-                this.maxAge = 115 + Math.floor(Math.random() * 95);
-                this.speed = 0;
-                this.absorbAccum = 0;
-                this.draining = false;
-                this.drainSteps = 0;
-                this.trail = [];
-                const pt = latLonToVector3(this.lat, this.lon, GLOBE_RADIUS * 1.021);
-                for (let i = 0; i < TRAIL_POINTS; i++) {
-                    this.trail.push(pt.clone());
+            const ctrlCoords = new Float32Array(CTRL_PTS * 3);
+            const tmpCoords = new Float32Array(CTRL_PTS * 3);
+            const ctrlSpeeds = new Float32Array(CTRL_PTS);
+            const tmpSpeeds = new Float32Array(CTRL_PTS);
+
+            const clampLat = (v) => Math.max(-85.0, Math.min(85.0, v));
+            const flowDeriv = (la, lo) => {
+                const f = getSmoothFlow(la, lo);
+                const mag = Math.max(2.5, f.speed);
+                const cosL = Math.max(0.18, Math.cos(la * Math.PI / 180.0));
+                const absLat = Math.abs(la);
+                const poleDamp = absLat > 78.0 ? Math.max(0.0, 1.0 - (absLat - 78.0) / 7.0) : 1.0;
+                return {
+                    dLat: (f.v / mag) * poleDamp,
+                    dLon: (f.u / mag) / cosL,
+                    speed: f.speed
+                };
+            };
+
+            for (let k = 0; k < CTRL_PTS; k++) {
+                const k1 = flowDeriv(lat, lon);
+                const pt = latLonToVector3(lat, lon, R);
+                const k3Idx = k * 3;
+                ctrlCoords[k3Idx] = pt.x;
+                ctrlCoords[k3Idx + 1] = pt.y;
+                ctrlCoords[k3Idx + 2] = pt.z;
+                ctrlSpeeds[k] = k1.speed;
+
+                if (k < CTRL_PTS - 1) {
+                    const h = 1.25 + Math.min(1.25, k1.speed * 0.065);
+                    const k2 = flowDeriv(clampLat(lat + 0.5 * h * k1.dLat), lon + 0.5 * h * k1.dLon);
+                    const k3 = flowDeriv(clampLat(lat + 0.5 * h * k2.dLat), lon + 0.5 * h * k2.dLon);
+                    const k4 = flowDeriv(clampLat(lat + h * k3.dLat), lon + h * k3.dLon);
+
+                    lat = clampLat(lat + (h / 6.0) * (k1.dLat + 2.0 * k2.dLat + 2.0 * k3.dLat + k4.dLat));
+                    lon += (h / 6.0) * (k1.dLon + 2.0 * k2.dLon + 2.0 * k3.dLon + k4.dLon);
+                    while (lon > 180.0) lon -= 360.0;
+                    while (lon < -180.0) lon += 360.0;
                 }
             }
+
+            // 2 passes of endpoint-preserving [0.25, 0.5, 0.25] 3D spherical smoothing
+            for (let pass = 0; pass < 2; pass++) {
+                tmpCoords[0] = ctrlCoords[0];
+                tmpCoords[1] = ctrlCoords[1];
+                tmpCoords[2] = ctrlCoords[2];
+                const last = (CTRL_PTS - 1) * 3;
+                tmpCoords[last] = ctrlCoords[last];
+                tmpCoords[last + 1] = ctrlCoords[last + 1];
+                tmpCoords[last + 2] = ctrlCoords[last + 2];
+
+                for (let k = 1; k < CTRL_PTS - 1; k++) {
+                    const prev = (k - 1) * 3;
+                    const curr = k * 3;
+                    const next = (k + 1) * 3;
+                    const sx = 0.25 * ctrlCoords[prev] + 0.5 * ctrlCoords[curr] + 0.25 * ctrlCoords[next];
+                    const sy = 0.25 * ctrlCoords[prev + 1] + 0.5 * ctrlCoords[curr + 1] + 0.25 * ctrlCoords[next + 1];
+                    const sz = 0.25 * ctrlCoords[prev + 2] + 0.5 * ctrlCoords[curr + 2] + 0.25 * ctrlCoords[next + 2];
+                    const invR = R / (Math.hypot(sx, sy, sz) || 1.0);
+                    tmpCoords[curr] = sx * invR;
+                    tmpCoords[curr + 1] = sy * invR;
+                    tmpCoords[curr + 2] = sz * invR;
+                }
+                ctrlCoords.set(tmpCoords);
+            }
+
+            // 1 pass of [0.25, 0.5, 0.25] smoothing on speeds
+            tmpSpeeds[0] = ctrlSpeeds[0];
+            tmpSpeeds[CTRL_PTS - 1] = ctrlSpeeds[CTRL_PTS - 1];
+            for (let k = 1; k < CTRL_PTS - 1; k++) {
+                tmpSpeeds[k] = 0.25 * ctrlSpeeds[k - 1] + 0.5 * ctrlSpeeds[k] + 0.25 * ctrlSpeeds[k + 1];
+            }
+            ctrlSpeeds.set(tmpSpeeds);
+
+            // Resample control points to STREAM_PTS = 72 via cubic Catmull-Rom on the sphere
             const coords = new Float32Array(STREAM_PTS * 3);
             const vertColors = new Float32Array(STREAM_PTS * 3);
+            const cTmp = new THREE.Color();
             let sumSpeed = 0;
 
-            update(speedFactor) {
-                // If already captured by a depression sink, slide the remaining trail into the sink
-                if (this.draining) {
-                    this.drainSteps++;
-                    const sinkPt = this.trail[TRAIL_POINTS - 1].clone();
-                    this.trail.shift();
-                    this.trail.push(sinkPt);
-                    if (this.drainSteps >= TRAIL_POINTS - 1) {
-                        this.reset();
-                    }
-                    return;
-                }
-            for (let k = 0; k < STREAM_PTS; k++) {
-                const f1 = getSmoothFlow(lat, lon);
-                sumSpeed += f1.speed;
+            for (let i = 0; i < STREAM_PTS; i++) {
+                const u = (i / (STREAM_PTS - 1)) * (CTRL_PTS - 1);
+                const seg = Math.min(CTRL_PTS - 2, Math.floor(u));
+                const t = u - seg;
+                const t2 = t * t;
+                const t3 = t2 * t;
 
-                this.age++;
-                if (this.age > this.maxAge) {
-                    this.draining = true;
-                    return;
-                }
-                const pt = latLonToVector3(lat, lon, GLOBE_RADIUS * 1.021);
-                const k3 = k * 3;
-                coords[k3] = pt.x;
-                coords[k3 + 1] = pt.y;
-                coords[k3 + 2] = pt.z;
+                const idx0 = Math.max(0, seg - 1) * 3;
+                const idx1 = seg * 3;
+                const idx2 = (seg + 1) * 3;
+                const idx3 = Math.min(CTRL_PTS - 1, seg + 2) * 3;
 
-                const w = sampleWeather(this.lat, this.lon);
-                this.speed = w.speed;
-                const c = getWindColor(f1.speed);
-                vertColors[k3] = c.r;
-                vertColors[k3 + 1] = c.g;
-                vertColors[k3 + 2] = c.b;
+                const px = 0.5 * ((2.0 * ctrlCoords[idx1]) + (-ctrlCoords[idx0] + ctrlCoords[idx2]) * t +
+                    (2.0 * ctrlCoords[idx0] - 5.0 * ctrlCoords[idx1] + 4.0 * ctrlCoords[idx2] - ctrlCoords[idx3]) * t2 +
+                    (-ctrlCoords[idx0] + 3.0 * ctrlCoords[idx1] - 3.0 * ctrlCoords[idx2] + ctrlCoords[idx3]) * t3);
+                const py = 0.5 * ((2.0 * ctrlCoords[idx1 + 1]) + (-ctrlCoords[idx0 + 1] + ctrlCoords[idx2 + 1]) * t +
+                    (2.0 * ctrlCoords[idx0 + 1] - 5.0 * ctrlCoords[idx1 + 1] + 4.0 * ctrlCoords[idx2 + 1] - ctrlCoords[idx3 + 1]) * t2 +
+                    (-ctrlCoords[idx0 + 1] + 3.0 * ctrlCoords[idx1 + 1] - 3.0 * ctrlCoords[idx2 + 1] + ctrlCoords[idx3 + 1]) * t3);
+                const pz = 0.5 * ((2.0 * ctrlCoords[idx1 + 2]) + (-ctrlCoords[idx0 + 2] + ctrlCoords[idx2 + 2]) * t +
+                    (2.0 * ctrlCoords[idx0 + 2] - 5.0 * ctrlCoords[idx1 + 2] + 4.0 * ctrlCoords[idx2 + 2] - ctrlCoords[idx3 + 2]) * t2 +
+                    (-ctrlCoords[idx0 + 2] + 3.0 * ctrlCoords[idx1 + 2] - 3.0 * ctrlCoords[idx2 + 2] + ctrlCoords[idx3 + 2]) * t3);
 
-                // Check if particle has entered a Depression (converging winds: outflow < -0.28)
-                if (this.age > 10 && w.outflow < -0.28) {
-                    this.absorbAccum += Math.min(0.28, (-w.outflow - 0.22) * 0.14);
-                    if (this.absorbAccum >= 1.0) {
-                        // Absorbed by the depression! Drain the tail into this depression center
-                        this.draining = true;
-                        return;
-                    }
-                } else {
-                    this.absorbAccum = Math.max(0, this.absorbAccum - 0.02);
-                }
-                // Normalized step size with gentle speed modulation so every trajectory spans a long arc (~2,500-4,500 km)
-                const normMag = Math.max(2.5, f1.speed);
-                const dirU = f1.u / normMag;
-                const dirV = f1.v / normMag;
-                const stepDeg = 0.42 + Math.min(0.45, f1.speed * 0.022);
+                const invR = R / (Math.hypot(px, py, pz) || 1.0);
+                const k3 = i * 3;
+                coords[k3] = px * invR;
+                coords[k3 + 1] = py * invR;
+                coords[k3 + 2] = pz * invR;
 
-                const dt = 0.082 * speedFactor;
-                const cosLat = Math.max(0.08, Math.cos(this.lat * Math.PI / 180));
-                this.lat += (w.v * 0.0085 * dt);
-                this.lon += (w.u * 0.0085 * dt) / cosLat;
-                const cosLat1 = Math.max(0.15, Math.cos(lat * Math.PI / 180));
-                const midLat = Math.max(-85, Math.min(85, lat + dirV * stepDeg * 0.5));
-                const midLon = lon + (dirU * stepDeg * 0.5) / cosLat1;
-
-                if (this.lat > 88.0 || this.lat < -88.0) {
-                    this.draining = true;
-                    return;
-                }
-                while (this.lon > 180) this.lon -= 360;
-                while (this.lon < -180) this.lon += 360;
-                const f2 = getSmoothFlow(midLat, midLon);
-                const normMag2 = Math.max(2.5, f2.speed);
-                const cosLat2 = Math.max(0.15, Math.cos(midLat * Math.PI / 180));
-
-                const newPt = latLonToVector3(this.lat, this.lon, GLOBE_RADIUS * 1.021);
-                this.trail.shift();
-                this.trail.push(newPt);
-                lat += (f2.v / normMag2) * stepDeg;
-                lon += ((f2.u / normMag2) * stepDeg) / cosLat2;
-
-                if (lat > 85.5) lat = 85.5 - (lat - 85.5);
-                if (lat < -85.5) lat = -85.5 - (lat + 85.5);
-                while (lon > 180) lon -= 360;
-                while (lon < -180) lon += 360;
+                const spd = ctrlSpeeds[seg] + (ctrlSpeeds[seg + 1] - ctrlSpeeds[seg]) * t;
+                sumSpeed += spd;
+                getWindColor(spd, cTmp);
+                vertColors[k3] = cTmp.r;
+                vertColors[k3 + 1] = cTmp.g;
+                vertColors[k3 + 2] = cTmp.b;
             }
 
             const avgSpeed = sumSpeed / STREAM_PTS;
@@ -1960,15 +1821,14 @@
             };
         }
 
-        function initWindParticles(count = 5500) {
-            computeWindDivergence();
-
-        function initWindParticles(count = 6500) {
+        function initWindParticles(count = GLOBE_CONFIG.windCount) {
             if (windPointsSystem) {
                 earthGroup.remove(windPointsSystem);
                 earthGroup.remove(windLinesSystem);
                 windPointsSystem.geometry.dispose();
+                windPointsSystem.material.dispose();
                 windLinesSystem.geometry.dispose();
+                windLinesSystem.material.dispose();
             }
 
             windParticles = [];
@@ -1980,6 +1840,7 @@
             const lineCoords = new Float32Array(totalSegs * 2);
             const linePhases = new Float32Array(totalSegs * 2);
             const lineSpeeds = new Float32Array(totalSegs * 2);
+            const lineRanks = new Float32Array(totalSegs * 2);
 
             const pointPositions = new Float32Array(count * 3);
             const pointColors = new Float32Array(count * 3);
@@ -1989,12 +1850,9 @@
             let aIdx = 0;
 
             for (let i = 0; i < count; i++) {
-                const p = new CometWindParticle();
-                // Pre-advance each particle along its streamline from the anticyclone so trails are immediately visible
-                const warmSteps = Math.floor(Math.random() * 85);
-                for (let s = 0; s < warmSteps; s++) {
-                    p.update(1.2);
                 const traj = buildLongTrajectory();
+                const rank = count > 1 ? i / (count - 1) : 0.0;
+                traj.rank = rank;
                 windParticles.push(traj);
 
                 const i3 = i * 3;
@@ -2019,6 +1877,7 @@
                     lineCoords[aIdx] = c0;
                     linePhases[aIdx] = traj.phase;
                     lineSpeeds[aIdx] = traj.speed;
+                    lineRanks[aIdx] = rank;
                     vIdx += 3;
                     aIdx++;
 
@@ -2032,47 +1891,32 @@
                     lineCoords[aIdx] = c1;
                     linePhases[aIdx] = traj.phase;
                     lineSpeeds[aIdx] = traj.speed;
+                    lineRanks[aIdx] = rank;
                     vIdx += 3;
                     aIdx++;
                 }
-                windParticles.push(p);
             }
 
-            // 1. Fine Particle Heads
-            const pointPositions = new Float32Array(count * 3);
-            const pointColors = new Float32Array(count * 3);
             // 1. Screen-Space Micro-Points (Pinned to the exact nose of each trail)
             const pointGeo = new THREE.BufferGeometry();
             pointGeo.setAttribute('position', new THREE.BufferAttribute(pointPositions, 3));
             pointGeo.setAttribute('color', new THREE.BufferAttribute(pointColors, 3));
             pointGeo.setAttribute('aAlpha', new THREE.BufferAttribute(pointAlphas, 1));
 
-            const spriteTex = createParticleSprite();
-            const pointMat = new THREE.PointsMaterial({
-                size: parseFloat(document.getElementById('wind-size').value),
-                map: spriteTex,
             const pointMat = new THREE.ShaderMaterial({
                 vertexShader: MICRO_POINT_VERTEX_SHADER,
                 fragmentShader: MICRO_POINT_FRAGMENT_SHADER,
                 vertexColors: true,
                 transparent: true,
-                opacity: 0.96,
                 depthWrite: false,
-                blending: THREE.NormalBlending
                 blending: THREE.AdditiveBlending,
                 uniforms: {
-                    uPointSize: { value: parseFloat(document.getElementById('wind-size').value) },
+                    uPointSize: { value: GLOBE_CONFIG.windPointSize },
                     uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) }
                 }
             });
             windPointsSystem = new THREE.Points(pointGeo, pointMat);
             earthGroup.add(windPointsSystem);
-
-            // 2. Long Smooth Streamline Trails (15 segments per particle)
-            const segsPerParticle = TRAIL_POINTS - 1;
-            const totalSegs = count * segsPerParticle;
-            const linePositions = new Float32Array(totalSegs * 2 * 3);
-            const lineColors = new Float32Array(totalSegs * 2 * 3);
 
             // 2. GPU-Animated Ultra-Long Silky Trails
             const lineGeo = new THREE.BufferGeometry();
@@ -2081,20 +1925,19 @@
             lineGeo.setAttribute('aCoord', new THREE.BufferAttribute(lineCoords, 1));
             lineGeo.setAttribute('aPhase', new THREE.BufferAttribute(linePhases, 1));
             lineGeo.setAttribute('aSpeed', new THREE.BufferAttribute(lineSpeeds, 1));
+            lineGeo.setAttribute('aRank', new THREE.BufferAttribute(lineRanks, 1));
 
-            const lineMat = new THREE.LineBasicMaterial({
             const lineMat = new THREE.ShaderMaterial({
                 vertexShader: WIND_TRAIL_VERTEX_SHADER,
                 fragmentShader: WIND_TRAIL_FRAGMENT_SHADER,
                 vertexColors: true,
                 transparent: true,
-                opacity: 0.90,
                 depthWrite: false,
-                blending: THREE.AdditiveBlending
                 blending: THREE.AdditiveBlending,
                 uniforms: {
                     uTime: { value: windSimTime },
-                    uTrailLength: { value: currentTrailLength }
+                    uTrailLength: { value: currentTrailLength },
+                    uDensityRatio: { value: getZoomDensityRatio() }
                 }
             });
             windLinesSystem = new THREE.LineSegments(lineGeo, lineMat);
@@ -2103,39 +1946,31 @@
             updateWindParticles(0);
         }
 
-        function updateWindParticles(speedFactor = 1.2) {
-            if (!windPointsSystem || !windParticles.length) return;
         function updateWindParticles(deltaScaled) {
             if (!windPointsSystem || !windLinesSystem || !windParticles.length) return;
 
+            const densityRatio = getZoomDensityRatio();
             windSimTime += deltaScaled;
             windLinesSystem.material.uniforms.uTime.value = windSimTime;
+            windLinesSystem.material.uniforms.uDensityRatio.value = densityRatio;
+
+            const totalCount = windParticles.length;
+            const activeCount = Math.max(1, Math.min(totalCount, Math.ceil(totalCount * Math.min(1.0, densityRatio + 0.05))));
+
+            windPointsSystem.geometry.setDrawRange(0, activeCount);
+            windLinesSystem.geometry.setDrawRange(0, activeCount * (STREAM_PTS - 1) * 2);
 
             const ptPos = windPointsSystem.geometry.attributes.position.array;
-            const ptCol = windPointsSystem.geometry.attributes.color.array;
-            const lnPos = windLinesSystem.geometry.attributes.position.array;
-            const lnCol = windLinesSystem.geometry.attributes.color.array;
             const ptAlpha = windPointsSystem.geometry.attributes.aAlpha.array;
             const cycleSpan = 1.0 + currentTrailLength;
             const maxSeg = STREAM_PTS - 1;
 
-            let ptIdx = 0;
-            let lnIdx = 0;
-            const cTmp = new THREE.Color();
-            const segs = TRAIL_POINTS - 1;
-
-            for (let i = 0; i < windParticles.length; i++) {
-                const p = windParticles[i];
-                p.update(speedFactor);
+            for (let i = 0; i < activeCount; i++) {
                 const s = windParticles[i];
                 const raw = (windSimTime * s.speed + s.phase) % 1.0;
                 const headCoord = (raw < 0 ? raw + 1.0 : raw) * cycleSpan;
                 const i3 = i * 3;
 
-                const c = getWindColor(p.speed);
-                const spawnFade = Math.min(1.0, p.age / 8.0);
-                const drainFade = p.draining ? Math.max(0.0, 1.0 - (p.drainSteps / segs)) : 1.0;
-                const lifeFade = spawnFade * drainFade * (1.0 - 0.35 * p.absorbAccum);
                 if (headCoord >= 0.005 && headCoord <= 0.995) {
                     const exact = headCoord * maxSeg;
                     const k0 = Math.floor(exact);
@@ -2144,60 +1979,21 @@
                     const p0 = k0 * 3;
                     const p1 = k1 * 3;
 
-                // Fine Head (dims out smoothly as it gets absorbed into a depression)
-                const head = p.trail[segs];
-                ptPos[ptIdx] = head.x;
-                ptPos[ptIdx + 1] = head.y;
-                ptPos[ptIdx + 2] = head.z;
                     ptPos[i3]     = s.coords[p0]     + (s.coords[p1]     - s.coords[p0])     * frac;
                     ptPos[i3 + 1] = s.coords[p0 + 1] + (s.coords[p1 + 1] - s.coords[p0 + 1]) * frac;
                     ptPos[i3 + 2] = s.coords[p0 + 2] + (s.coords[p1 + 2] - s.coords[p0 + 2]) * frac;
 
-                const headVis = p.draining ? 0.0 : lifeFade * 1.15;
-                cTmp.copy(c).multiplyScalar(headVis);
-                ptCol[ptIdx] = cTmp.r;
-                ptCol[ptIdx + 1] = cTmp.g;
-                ptCol[ptIdx + 2] = cTmp.b;
-                ptIdx += 3;
-
-                // Long 15-Segment Trail
-                for (let s = 0; s < segs; s++) {
-                    const p1 = p.trail[s];
-                    const p2 = p.trail[s + 1];
-
-                    lnPos[lnIdx] = p1.x;
-                    lnPos[lnIdx + 1] = p1.y;
-                    lnPos[lnIdx + 2] = p1.z;
-
-                    const a1 = Math.pow(s / segs, 1.65) * lifeFade;
-                    cTmp.copy(c).multiplyScalar(a1);
-                    lnCol[lnIdx] = cTmp.r;
-                    lnCol[lnIdx + 1] = cTmp.g;
-                    lnCol[lnIdx + 2] = cTmp.b;
-                    lnIdx += 3;
-
-                    lnPos[lnIdx] = p2.x;
-                    lnPos[lnIdx + 1] = p2.y;
-                    lnPos[lnIdx + 2] = p2.z;
-
-                    const a2 = Math.pow((s + 1) / segs, 1.65) * lifeFade;
-                    cTmp.copy(c).multiplyScalar(a2);
-                    lnCol[lnIdx] = cTmp.r;
-                    lnCol[lnIdx + 1] = cTmp.g;
-                    lnCol[lnIdx + 2] = cTmp.b;
-                    lnIdx += 3;
+                    const tDen = Math.max(0.0, Math.min(1.0, (densityRatio - (s.rank - 0.04)) / 0.08));
+                    const densityFade = tDen * tDen * (3.0 - 2.0 * tDen);
                     const fadeIn = Math.min(1.0, headCoord / 0.06);
                     const fadeOut = Math.min(1.0, (1.0 - headCoord) / 0.08);
-                    ptAlpha[i] = fadeIn * fadeOut;
+                    ptAlpha[i] = fadeIn * fadeOut * densityFade;
                 } else {
                     ptAlpha[i] = 0.0;
                 }
             }
 
             windPointsSystem.geometry.attributes.position.needsUpdate = true;
-            windPointsSystem.geometry.attributes.color.needsUpdate = true;
-            windLinesSystem.geometry.attributes.position.needsUpdate = true;
-            windLinesSystem.geometry.attributes.color.needsUpdate = true;
             windPointsSystem.geometry.attributes.aAlpha.needsUpdate = true;
         }
 
@@ -2280,11 +2076,11 @@
                 earthGroup.rotation.y += 0.0011;
             }
 
-            // 2. Solar Time-Lapse Animation (Sun orbits Earth, sweeping Day/Sunset/Night)
-            if (solarTimeLapse) {
-                currentSolarHourUTC = (currentSolarHourUTC + delta * 1.6) % 24.0;
-                document.getElementById('solar-hour').value = currentSolarHourUTC;
-                document.getElementById('solar-hour-val').textContent = formatHourUTC(currentSolarHourUTC);
+            // 2. Real-Time Solar Sync with Device Clock
+            const nowMs = performance.now();
+            if (nowMs - lastSolarSyncMs >= 1000) {
+                lastSolarSyncMs = nowMs;
+                currentSolarHourUTC = getDeviceSolarHourUTC();
                 updateSunDirectionFromUTC(currentSolarHourUTC);
             }
 
@@ -2296,8 +2092,7 @@
             // 4. Radar pulse shimmer
             if (rainRadarMesh && rainRadarMesh.visible) {
                 const pulse = 0.90 + 0.10 * Math.sin(elapsed * 3.2);
-                const baseOp = parseFloat(document.getElementById('rain-opacity').value);
-                rainRadarMat.opacity = baseOp * pulse;
+                rainRadarMat.opacity = GLOBE_CONFIG.rainOpacity * pulse;
             }
 
             // 5. Extreme Weather Beacons Pulsing Rings
@@ -2310,146 +2105,21 @@
                 }
             }
 
-            // 6. Comet Wind Streamlines Advection
             // 6. GPU Micro-Points & Ultra-Long Trails Animation
-            if (document.getElementById('toggle-wind').checked) {
-                const speedVal = parseFloat(document.getElementById('wind-speed').value);
-                updateWindParticles(speedVal);
-                updateWindParticles(delta * speedVal);
-            }
+            updateWindParticles(delta * GLOBE_CONFIG.windSpeed);
 
             renderer.render(scene, camera);
         }
 
         // =====================================================================
-        // 11. UI CONTROLS & PRESETS
+        // 11. UI CONTROLS
         // =====================================================================
         function setupUI() {
-            // Day / Night & Solar Controls
-            document.getElementById('toggle-daynight').addEventListener('change', (e) => {
-                const mix = e.target.checked ? 1.0 : 0.0;
-                if (earthShaderMat) earthShaderMat.uniforms.uDayNightMix.value = mix;
-                if (cloudShaderMat) cloudShaderMat.uniforms.uDayNightMix.value = mix;
-                if (cloudCirrusMat) cloudCirrusMat.uniforms.uDayNightMix.value = mix;
-                if (atmosphereMat) atmosphereMat.uniforms.uDayNightMix.value = mix;
-            });
-
-            document.getElementById('solar-hour').addEventListener('input', (e) => {
-                currentSolarHourUTC = parseFloat(e.target.value);
-                document.getElementById('solar-hour-val').textContent = formatHourUTC(currentSolarHourUTC);
-                updateSunDirectionFromUTC(currentSolarHourUTC);
-            });
-
-            document.getElementById('night-glow').addEventListener('input', (e) => {
-                const val = parseFloat(e.target.value);
-                document.getElementById('night-glow-val').textContent = `${val.toFixed(1)}x`;
-                if (earthShaderMat) earthShaderMat.uniforms.uNightIntensity.value = val;
-                if (cloudShaderMat) cloudShaderMat.uniforms.uNightIntensity.value = val;
-            });
-
-            document.getElementById('ocean-glint').addEventListener('input', (e) => {
-                const val = parseFloat(e.target.value);
-                document.getElementById('ocean-glint-val').textContent = `${val.toFixed(1)}x`;
-                if (earthShaderMat) earthShaderMat.uniforms.uOceanGlint.value = val;
-            });
-
-            // Wind Controls
-            document.getElementById('toggle-wind').addEventListener('change', (e) => {
-                if (windPointsSystem) {
-                    windPointsSystem.visible = e.target.checked;
-                    windLinesSystem.visible = e.target.checked;
-                }
-            });
-            document.getElementById('wind-size').addEventListener('input', (e) => {
-                const sz = parseFloat(e.target.value);
-                document.getElementById('wind-size-val').textContent = `${sz.toFixed(1)}px`;
-                if (windPointsSystem) windPointsSystem.material.size = sz;
-                if (windPointsSystem && windPointsSystem.material.uniforms) {
-                    windPointsSystem.material.uniforms.uPointSize.value = sz;
-                }
-            });
-            document.getElementById('wind-trail').addEventListener('input', (e) => {
-                currentTrailLength = parseFloat(e.target.value);
-                const pct = Math.round(currentTrailLength * 100);
-                document.getElementById('wind-trail-val').textContent = `${pct}%`;
-                if (windLinesSystem && windLinesSystem.material.uniforms) {
-                    windLinesSystem.material.uniforms.uTrailLength.value = currentTrailLength;
-                }
-            });
-            document.getElementById('wind-speed').addEventListener('input', (e) => {
-                document.getElementById('wind-speed-val').textContent = `${e.target.value}x`;
-            });
-            document.getElementById('wind-count').addEventListener('change', (e) => {
-                const count = parseInt(e.target.value);
-                document.getElementById('wind-count-val').textContent = `${(count / 1000).toFixed(1)}k`;
-                initWindParticles(count);
-            });
-
-            // Cloud Controls
-            document.getElementById('toggle-clouds').addEventListener('change', (e) => {
-                const state = e.target.checked;
-                if (cloudMesh) cloudMesh.visible = state;
-                if (cloudCirrusMesh) cloudCirrusMesh.visible = state;
-                if (earthShaderMat) earthShaderMat.uniforms.uCloudShadow.value = state ? 0.9 : 0.0;
-            });
-            document.getElementById('cloud-opacity').addEventListener('input', (e) => {
-                const val = parseFloat(e.target.value);
-                document.getElementById('cloud-opacity-val').textContent = `${Math.round(val * 100)}%`;
-                if (cloudShaderMat) cloudShaderMat.uniforms.uOpacity.value = val;
-                if (cloudCirrusMat) cloudCirrusMat.uniforms.uOpacity.value = val * 0.35;
-                if (earthShaderMat) earthShaderMat.uniforms.uCloudShadow.value = val;
-            });
-            document.getElementById('cloud-relief').addEventListener('input', (e) => {
-                const val = parseFloat(e.target.value);
-                document.getElementById('cloud-relief-val').textContent = `${val.toFixed(1)}x`;
-                if (cloudShaderMat) cloudShaderMat.uniforms.uReliefScale.value = val;
-            });
-
-            // Rain Controls
-            document.getElementById('toggle-rain').addEventListener('change', (e) => {
-                if (rainRadarMesh) rainRadarMesh.visible = e.target.checked;
-                if (rainShaftsMesh) rainShaftsMesh.visible = e.target.checked;
-            });
-            document.getElementById('rain-opacity').addEventListener('input', (e) => {
-                const val = parseFloat(e.target.value);
-                document.getElementById('rain-opacity-val').textContent = `${Math.round(val * 100)}%`;
-                if (rainRadarMat) rainRadarMat.opacity = val;
-            });
-            document.getElementById('shafts-density').addEventListener('input', (e) => {
-                const val = parseFloat(e.target.value);
-                document.getElementById('shafts-density-val').textContent = `${val.toFixed(1)}x`;
-                if (rainShaftsMat) rainShaftsMat.uniforms.uDensity.value = val;
-            });
-
-            // Terrain & Atmosphere Controls
-            document.getElementById('toggle-relief').addEventListener('change', (e) => {
-                const state = e.target.checked;
-                if (atmosphereMesh) atmosphereMesh.visible = state;
-                if (earthShaderMat) earthShaderMat.uniforms.uReliefScale.value = state ? parseFloat(document.getElementById('terrain-relief').value) : 0.0;
-            });
-            document.getElementById('terrain-relief').addEventListener('input', (e) => {
-                const val = parseFloat(e.target.value);
-                document.getElementById('terrain-relief-val').textContent = `${val.toFixed(1)}x`;
-                if (earthShaderMat && document.getElementById('toggle-relief').checked) {
-                    earthShaderMat.uniforms.uReliefScale.value = val;
-                }
-            });
-
             // Top Action Buttons
             const btnRotate = document.getElementById('btn-rotate');
             btnRotate.addEventListener('click', () => {
                 autoRotate = !autoRotate;
                 btnRotate.classList.toggle('active', autoRotate);
-            });
-
-            const btnTimelapse = document.getElementById('btn-timelapse');
-            btnTimelapse.addEventListener('click', () => {
-                solarTimeLapse = !solarTimeLapse;
-                btnTimelapse.classList.toggle('active', solarTimeLapse);
-                if (solarTimeLapse && !document.getElementById('toggle-daynight').checked) {
-                    document.getElementById('toggle-daynight').checked = true;
-                    document.getElementById('toggle-daynight').dispatchEvent(new Event('change'));
-                }
             });
 
             const btnBeacons = document.getElementById('btn-beacons');
@@ -2464,57 +2134,6 @@
                 controls.reset();
                 camera.position.set(-35, 55, 275);
             });
-
-            // Presets
-            document.querySelectorAll('.btn-preset').forEach(btn => {
-                btn.addEventListener('click', () => {
-                    document.querySelectorAll('.btn-preset').forEach(b => b.classList.remove('active'));
-                    btn.classList.add('active');
-                    applyPreset(btn.dataset.preset);
-                });
-            });
-        }
-
-        function applyPreset(preset) {
-            const setCheck = (id, state) => {
-                const el = document.getElementById(id);
-                el.checked = state;
-                el.dispatchEvent(new Event('change'));
-            };
-
-            switch (preset) {
-                case 'all':
-                    setCheck('toggle-daynight', true);
-                    setCheck('toggle-wind', true);
-                    setCheck('toggle-clouds', true);
-                    setCheck('toggle-rain', true);
-                    setCheck('toggle-relief', true);
-                    break;
-                case 'night-cyber':
-                    setCheck('toggle-daynight', true);
-                    document.getElementById('night-glow').value = 2.1;
-                    document.getElementById('night-glow').dispatchEvent(new Event('input'));
-                    setCheck('toggle-wind', true);
-                    setCheck('toggle-clouds', true);
-                    document.getElementById('cloud-opacity').value = 0.65;
-                    document.getElementById('cloud-opacity').dispatchEvent(new Event('input'));
-                    setCheck('toggle-rain', true);
-                    break;
-                case 'full-day':
-                    setCheck('toggle-daynight', false);
-                    setCheck('toggle-wind', true);
-                    setCheck('toggle-clouds', true);
-                    setCheck('toggle-rain', true);
-                    setCheck('toggle-relief', true);
-                    break;
-                case 'earth-pure':
-                    setCheck('toggle-daynight', true);
-                    setCheck('toggle-wind', false);
-                    setCheck('toggle-clouds', false);
-                    setCheck('toggle-rain', false);
-                    setCheck('toggle-relief', true);
-                    break;
-            }
         }
 
         // =====================================================================
@@ -2524,31 +2143,34 @@
             initScene();
             setupUI();
 
-            // Initialize solar hour to current UTC time
-            const now = new Date();
-            currentSolarHourUTC = now.getUTCHours() + now.getUTCMinutes() / 60.0;
-            document.getElementById('solar-hour').value = currentSolarHourUTC;
-            document.getElementById('solar-hour-val').textContent = formatHourUTC(currentSolarHourUTC);
+            // Initialize solar hour to current device UTC time
+            currentSolarHourUTC = getDeviceSolarHourUTC();
+            lastSolarSyncMs = performance.now();
 
             try {
-                const [metaResp, shaftsResp, windResp] = await Promise.all([
+                const [metaResp, shaftsResp, windResp, bordersResp, coastlinesResp] = await Promise.all([
                     fetch('static/weather_meta.json'),
                     fetch('static/rain_shafts.json'),
-                    fetch('static/wind.json')
+                    fetch('static/wind.json'),
+                    fetch('static/borders.json').catch(() => null),
+                    fetch('static/coastlines.json').catch(() => null)
                 ]);
                 weatherMeta = await metaResp.json();
                 rainShaftsData = await shaftsResp.json();
                 windField = await windResp.json();
+                bordersData = (bordersResp && bordersResp.ok) ? await bordersResp.json() : null;
+                coastlinesData = (coastlinesResp && coastlinesResp.ok) ? await coastlinesResp.json() : null;
 
                 if (weatherMeta && weatherMeta.run_hour !== undefined) {
                     document.getElementById('run-badge').textContent = `ECMWF ${String(weatherMeta.run_hour).padStart(2, '0')}Z (H+${weatherMeta.step || 3})`;
                 }
 
                 await loadGlobeLayers();
+                buildCountryBorders();
+                buildCoastlines();
                 updateSunDirectionFromUTC(currentSolarHourUTC);
                 buildExtremeBeacons();
-                initWindParticles(5500);
-                initWindParticles(6500);
+                initWindParticles(GLOBE_CONFIG.windCount);
 
                 const loader = document.getElementById('loader');
                 loader.style.opacity = '0';
@@ -2559,7 +2181,7 @@
                 console.error("Initialization error:", err);
                 const isFileProtocol = window.location.protocol === 'file:';
                 const msg = isFileProtocol ?
-                    "Pour afficher le globe 8K avec les shaders et données météo locales, lancez le serveur :<br><br><code style='background:rgba(0,0,0,0.6);padding:6px 12px;border-radius:6px;color:#00f0ff;font-size:14px;border:1px solid rgba(0,240,255,0.3);'>./run_globe.sh</code><br><br>puis ouvrez <b>http://localhost:8085</b>" :
+                    "Pour afficher le globe 8K avec les shaders et données météo locales, lancez le serveur :<br><br><code style='background:rgba(0,0,0,0.6);padding:6px 12px;border-radius:6px;color:#00f0ff;font-size:14px;border:1px solid rgba(0,240,255,0.3);'>python serve.py</code><br><br>puis ouvrez <b>http://localhost:8085</b>" :
                     `Erreur de chargement : ${err.message}`;
                 document.getElementById('loader').innerHTML = `<p style="color:#ffb74d;line-height:1.6;text-align:center;">⚠️ ${msg}</p>`;
             }
