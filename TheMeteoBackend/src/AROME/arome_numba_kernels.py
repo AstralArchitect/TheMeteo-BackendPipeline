@@ -231,13 +231,14 @@ if HAS_NUMBA:
                     out_wmo[y, x] = 48 if t <= 0.0 else 45
                     continue
 
-                # Brume (WMO 10)
-                mist_near_sat = (h >= 92.0) and (dew_point_spread <= 1.3)
-                mist_cond = (lc >= 35.0) or ((h >= 95.0) and (dew_point_spread <= 0.8) and (lc >= 15.0))
-                mist_rad = mist_near_sat and mist_cond and (w <= 3.5) and (g <= 7.0)
-                mist_adv = (h >= 94.0) and (dew_point_spread <= 0.9) and (lc >= 70.0) and (w <= 5.5) and (g <= 9.5)
+                # Brume (WMO 10) : radiative (sous nuages bas ou ciel clair très humide) et advection
+                mist_near_sat = (h >= 90.0) and (dew_point_spread <= 1.6)
+                mist_cond = (lc >= 40.0) or ((h >= 93.0) and (dew_point_spread <= 1.1) and (lc >= 20.0))
+                mist_rad = mist_near_sat and mist_cond and (w <= 3.0) and (g <= 6.0)
+                mist_clear = (h >= 95.0) and (dew_point_spread <= 0.8) and (w <= 2.5) and (g <= 5.0)
+                mist_adv = (h >= 95.0) and (dew_point_spread <= 0.8) and (lc >= 80.0) and (w <= 5.0) and (g <= 8.5)
 
-                if mist_rad or mist_adv:
+                if mist_rad or mist_clear or mist_adv:
                     out_wmo[y, x] = 10
                     continue
 
@@ -1081,12 +1082,13 @@ if HAS_NUMBA:
                         if fog_rad or fog_adv:
                             wmo_code = 48 if t <= 0.0 else 45
                         else:
-                            mist_near_sat = (h >= 92.0) and (dew_point_spread <= 1.3)
-                            mist_cond = (lc >= 35.0) or ((h >= 95.0) and (dew_point_spread <= 0.8) and (lc >= 15.0))
-                            mist_rad = mist_near_sat and mist_cond and (w <= 3.5) and (g <= 7.0)
-                            mist_adv = (h >= 94.0) and (dew_point_spread <= 0.9) and (lc >= 70.0) and (w <= 5.5) and (g <= 9.5)
+                            mist_near_sat = (h >= 90.0) and (dew_point_spread <= 1.6)
+                            mist_cond = (lc >= 40.0) or ((h >= 93.0) and (dew_point_spread <= 1.1) and (lc >= 20.0))
+                            mist_rad = mist_near_sat and mist_cond and (w <= 3.0) and (g <= 6.0)
+                            mist_clear = (h >= 95.0) and (dew_point_spread <= 0.8) and (w <= 2.5) and (g <= 5.0)
+                            mist_adv = (h >= 95.0) and (dew_point_spread <= 0.8) and (lc >= 80.0) and (w <= 5.0) and (g <= 8.5)
 
-                            if mist_rad or mist_adv:
+                            if mist_rad or mist_clear or mist_adv:
                                 wmo_code = 10
                             else:
                                 if (lc < 20.0) and (mc < 20.0) and (hc < 30.0):

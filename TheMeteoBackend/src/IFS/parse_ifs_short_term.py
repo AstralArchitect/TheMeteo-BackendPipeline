@@ -5,7 +5,7 @@ Approche déterministe haute réactivité "AROME-like" (sans centiles P10/P90) :
   • Extraction des variables physiques directes à haute certitude
   • Détection directe des orages (codes 95/96) et du risque d'orage (%)
   • Averses de pluie (80/81/82) vs Pluie continue (61/63/65)
-  • Bruine (51), Brouillard (45/48), Brume (10)
+  • Bruine (51), Brouillard (45/48)
   • Chutes de neige (71/73/75/85/86), Pluie & neige mêlées (68/69/83), Pluie verglaçante (66/67)
 """
 
@@ -153,6 +153,7 @@ def set_ifs_wmo_short_term(step_data: Dict[str, np.ndarray]) -> Tuple[np.ndarray
 
     # 4. TEMPS SEC (total_precip < 0.05 mm/h) : selon nébulosité totale (tcc)
     dry = ~precip
+    dry_clouds = dry.copy()
 
     # Ciel voilé (Code 4) si high_cloud_cover est disponible et significatif
     has_hcc = ('high_cloud_cover' in step_data) and not np.all(np.isnan(step_data['high_cloud_cover']))
@@ -162,15 +163,16 @@ def set_ifs_wmo_short_term(step_data: Dict[str, np.ndarray]) -> Tuple[np.ndarray
         mcc = np.nan_to_num(step_data.get('medium_cloud_cover', 0.0), nan=0.0)
         voile = dry & (hcc >= 50.0) & (lcc < 25.0) & (mcc < 30.0)
         wmo[voile] = 4
-        dry = dry & ~voile
+        dry_clouds = dry_clouds & ~voile
 
-    wmo[dry & (cloud_cover < 15.0)] = 0                                      # Ciel clair / Dégagé (0 octa)
-    wmo[dry & (cloud_cover >= 15.0) & (cloud_cover < 35.0)] = 1                 # Peu nuageux (1-2 octas)
-    wmo[dry & (cloud_cover >= 35.0) & (cloud_cover < 75.0)] = 2                 # Éclaircies (3-5 octas)
-    wmo[dry & (cloud_cover >= 75.0)] = 3                                     # Couvert (6-8 octas)
+    wmo[dry_clouds & (cloud_cover < 15.0)] = 0                                      # Ciel clair / Dégagé (0 octa)
+    wmo[dry_clouds & (cloud_cover >= 15.0) & (cloud_cover < 35.0)] = 1              # Peu nuageux (1-2 octas)
+    wmo[dry_clouds & (cloud_cover >= 35.0) & (cloud_cover < 75.0)] = 2              # Éclaircies (3-5 octas)
+    wmo[dry_clouds & (cloud_cover >= 75.0)] = 3                                     # Couvert (6-8 octas)
 
-    wmo[dry & (humidity >= 90.0) & (humidity < 95.0) & (wind_speed <= 3.0)] = 10  # Brume
-    wmo[dry & (humidity >= 95.0) & (wind_speed <= 2.5)] = 45                     # Brouillard
+    fog = dry & (humidity >= 95.0) & (wind_speed <= 2.5)
+    wmo[fog & (temp <= 0.0)] = 48                                                   # Brouillard givrant
+    wmo[fog & (temp > 0.0)] = 45                                                    # Brouillard
 
     return wmo, storm_prob
 

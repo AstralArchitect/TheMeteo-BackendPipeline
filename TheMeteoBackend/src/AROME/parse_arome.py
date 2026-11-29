@@ -846,13 +846,14 @@ def set_wmo(step_data, thunderstorm_prob_2d=None, pop_2d=None, nominal_precip_2d
 
     fog_mask = dry_base_mask & (fog_radiation | fog_advection)
 
-    # E) Brume (WMO 10) : pré-condensation humide, dissipation ou brume calme (hors brouillard établi)
-    mist_near_saturation = (humidity >= 92.0) & (dew_point_spread <= 1.3)
-    mist_condensation = (low_cloud >= 35.0) | ((humidity >= 95.0) & (dew_point_spread <= 0.8) & (low_cloud >= 15.0))
-    mist_radiation = mist_near_saturation & mist_condensation & (wind_speed <= 3.5) & (gust_speed <= 7.0)
-    mist_advection = (humidity >= 94.0) & (dew_point_spread <= 0.9) & (low_cloud >= 70.0) & (wind_speed <= 5.5) & (gust_speed <= 9.5)
+    # E) Brume (WMO 10) : radiative (nuages bas ou ciel clair très humide) et advection (hors brouillard établi)
+    mist_near_saturation = (humidity >= 90.0) & (dew_point_spread <= 1.6)
+    mist_condensation = (low_cloud >= 40.0) | ((humidity >= 93.0) & (dew_point_spread <= 1.1) & (low_cloud >= 20.0))
+    mist_radiation = mist_near_saturation & mist_condensation & (wind_speed <= 3.0) & (gust_speed <= 6.0)
+    mist_clear = (humidity >= 95.0) & (dew_point_spread <= 0.8) & (wind_speed <= 2.5) & (gust_speed <= 5.0)
+    mist_advection = (humidity >= 95.0) & (dew_point_spread <= 0.8) & (low_cloud >= 80.0) & (wind_speed <= 5.0) & (gust_speed <= 8.5)
 
-    mist_mask = dry_base_mask & (~fog_mask) & (mist_radiation | mist_advection)
+    mist_mask = dry_base_mask & (~fog_mask) & (mist_radiation | mist_clear | mist_advection)
     wmo_grid[mist_mask] = 10
 
     # Affectation : Brouillard givrant (WMO 48 si T <= 0°C) vs Brouillard standard (WMO 45 si T > 0°C)
