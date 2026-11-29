@@ -72,7 +72,9 @@ Reste donc le parsing et le service au client. Comme le parsing se fait à chaqu
 > [!NOTE]
 > Celui-ci nécessite une grande puissance de calcul (24 Go de RAM recommandés pour le traitement en mémoire vive, CPU équivalent à un Ryzen 7 H255).
 
-Et pour finir, il ne reste plus qu'à servir ces fichiers au téléphone. Pour cela, le home serveur envoie directement les 3 fichiers binaires et leurs métadonnées JSON vers un bucket **Cloudflare R2** (stockage objet compatible S3, sans frais de bande passante sortante).
+Et pour finir, il ne reste plus qu'à servir ces fichiers au téléphone. Pour cela, le home serveur envoie directement les 3 fichiers binaires et leurs métadonnées JSON vers un bucket **Cloudflare R2**.
+J'ai donc choisit ici CloudFlare R1 car il offre un quota généreux.
+<img width="2635" height="666" alt="image" src="https://github.com/user-attachments/assets/636d87ea-c0a9-41b4-a890-850c1200af92" />
 
 Côté téléphone, l'application lit le petit fichier JSON de métadonnées, applique la formule ci-dessus pour connaître l'offset exact de sa position GPS, puis envoie une simple requête **HTTP Range** (`Range: bytes=Offset-(Offset + Taille_Octets - 1)`). Le client ne télécharge ainsi que les quelques kilo-octets dont il a besoin, en temps constant $O(1)$, sans aucune API ni aucune VM à payer et maintenir.
 
