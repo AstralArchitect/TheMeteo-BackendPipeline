@@ -140,6 +140,13 @@ def interpolate_ifs_to_hourly(ifs_short_3h: np.ndarray, n_hourly_steps: int = N_
         # Temps sensible WMO (seuil au plus proche)
         target['wmo_int'] = np.where(alpha < 0.5, pt0['wmo_int'], pt1['wmo_int'])
 
+        # Cohérence stricte Brouillard (45) / Brouillard givrant (48) avec la température interpolée
+        wmo_h = target['wmo_int']
+        t_h = target['temperature']
+        is_fog_h = (~np.isnan(t_h)) & ((wmo_h == 45) | (wmo_h == 48))
+        if np.any(is_fog_h):
+            wmo_h[is_fog_h] = np.where(t_h[is_fog_h] <= 0.0, 48, 45)
+
         # Étages nuageux (non disponibles dans IFS -> NaN)
         target['low_cloud_cover'] = np.nan
         target['medium_cloud_cover'] = np.nan

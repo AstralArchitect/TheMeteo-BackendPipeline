@@ -217,8 +217,12 @@ if HAS_NUMBA:
                         else:
                             wmo_u8 = wmo_raw
 
+                    temp_u8 = to_temp_i8(s.temperature, temp_scale)
+                    if (wmo_u8 == 45 or wmo_u8 == 48) and temp_u8 != 128:
+                        wmo_u8 = 45 if (1 <= temp_u8 <= 127) else 48
+
                     out[y, step_offset + 22] = wmo_u8
-                    out[y, step_offset + 23] = to_temp_i8(s.temperature, temp_scale)
+                    out[y, step_offset + 23] = temp_u8
                     out[y, step_offset + 24] = to_temp_i8(s.apparent_temperature, temp_scale)
                     out[y, step_offset + 25] = to_press_u8(s.pressure)
                     out[y, step_offset + 26] = to_i8(s.probability_of_precip)
@@ -329,8 +333,12 @@ if HAS_NUMBA:
                         else:
                             wmo_u8 = wmo_raw
 
+                    temp_u8 = to_temp_i8(s.temperature, temp_scale)
+                    if (wmo_u8 == 45 or wmo_u8 == 48) and temp_u8 != 128:
+                        wmo_u8 = 45 if (1 <= temp_u8 <= 127) else 48
+
                     out[y, step_offset + 22] = wmo_u8
-                    out[y, step_offset + 23] = to_temp_i8(s.temperature, temp_scale)
+                    out[y, step_offset + 23] = temp_u8
                     out[y, step_offset + 24] = to_temp_i8(s.apparent_temperature, temp_scale)
                     out[y, step_offset + 25] = to_press_u8(s.pressure)
                     out[y, step_offset + 26] = to_i8(s.probability_of_precip)

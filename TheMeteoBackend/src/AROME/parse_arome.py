@@ -831,18 +831,18 @@ def set_wmo(step_data, thunderstorm_prob_2d=None, pop_2d=None, nominal_precip_2d
     # ------------------------------------------------------------------
     # 4. BROUILLARD (WMO 45 / 48) & BRUME (WMO 10) — 100% PHYSIQUE
     # ------------------------------------------------------------------
-    # A) Quasi-saturation de surface : HR >= 96% et dépression T - Td <= 0.6°C
-    fog_near_saturation = (humidity >= 96.0) & (dew_point_spread <= 0.6)
-    # B) Eau liquide condensée en basse couche (nuages bas au sol) :
-    #    Dans AROME, la présence de brouillard au sol s'accompagne d'une nébulosité basse marquée
-    fog_condensation = (low_cloud >= 50.0) | ((humidity >= 98.0) & (low_cloud >= 30.0))
-    # C) Brouillard de rayonnement (vent 0.5–2.8 m/s et rafales <= 5.5 m/s, ou calme < 0.5 m/s sous saturation extrême)
+    # A) Saturation quasi-totale de surface : HR >= 99% et dépression T - Td <= 0.20°C
+    fog_near_saturation = (humidity >= 99.0) & (dew_point_spread <= 0.20)
+    # B) Eau liquide condensée dense en basse couche (stratus/brouillard au sol) :
+    #    Seuils relevés pour éviter de masquer la brume (WMO 10)
+    fog_condensation = (low_cloud >= 85.0)
+    # C) Brouillard de rayonnement (vent 0.5–2.0 m/s et rafales <= 4.0 m/s, ou calme < 0.5 m/s sous saturation extrême)
     fog_radiation = (
-        (fog_near_saturation & fog_condensation & (wind_speed >= 0.5) & (wind_speed <= 2.8) & (gust_speed <= 5.5))
-        | ((humidity >= 98.0) & (dew_point_spread <= 0.4) & (low_cloud >= 75.0) & (wind_speed < 0.5) & (gust_speed <= 4.0))
+        (fog_near_saturation & fog_condensation & (wind_speed >= 0.5) & (wind_speed <= 2.0) & (gust_speed <= 4.0))
+        | ((humidity >= 99.5) & (dew_point_spread <= 0.15) & (low_cloud >= 90.0) & (wind_speed < 0.5) & (gust_speed <= 3.0))
     )
-    # D) Brouillard d'advection côtière / stratus au sol (vent <= 4.5 m/s et rafales <= 8.0 m/s)
-    fog_advection = (humidity >= 97.5) & (dew_point_spread <= 0.4) & (low_cloud >= 85.0) & (wind_speed <= 4.5) & (gust_speed <= 8.0)
+    # D) Brouillard d'advection côtière / stratus au sol (vent 0.5–3.2 m/s et rafales <= 5.5 m/s)
+    fog_advection = (humidity >= 99.5) & (dew_point_spread <= 0.15) & (low_cloud >= 95.0) & (wind_speed >= 0.5) & (wind_speed <= 3.2) & (gust_speed <= 5.5)
 
     fog_mask = dry_base_mask & (fog_radiation | fog_advection)
 

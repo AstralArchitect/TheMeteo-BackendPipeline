@@ -219,13 +219,13 @@ if HAS_NUMBA:
                 dew_point_spread = max(0.0, t - dew_point)
 
                 # Brouillard (WMO 45 / 48)
-                fog_near_sat = (h >= 96.0) and (dew_point_spread <= 0.6)
-                fog_cond = (lc >= 50.0) or ((h >= 98.0) and (lc >= 30.0))
+                fog_near_sat = (h >= 99.0) and (dew_point_spread <= 0.20)
+                fog_cond = (lc >= 85.0)
                 fog_rad = (
-                    (fog_near_sat and fog_cond and (w >= 0.5) and (w <= 2.8) and (g <= 5.5))
-                    or ((h >= 98.0) and (dew_point_spread <= 0.4) and (lc >= 75.0) and (w < 0.5) and (g <= 4.0))
+                    (fog_near_sat and fog_cond and (w >= 0.5) and (w <= 2.0) and (g <= 4.0))
+                    or ((h >= 99.5) and (dew_point_spread <= 0.15) and (lc >= 90.0) and (w < 0.5) and (g <= 3.0))
                 )
-                fog_adv = (h >= 97.5) and (dew_point_spread <= 0.4) and (lc >= 85.0) and (w <= 4.5) and (g <= 8.0)
+                fog_adv = (h >= 99.5) and (dew_point_spread <= 0.15) and (lc >= 95.0) and (w >= 0.5) and (w <= 3.2) and (g <= 5.5)
 
                 if fog_rad or fog_adv:
                     out_wmo[y, x] = 48 if t <= 0.0 else 45
@@ -1071,13 +1071,13 @@ if HAS_NUMBA:
                         dew_point = (243.04 * alpha) / (17.625 - alpha)
                         dew_point_spread = max(0.0, t - dew_point)
 
-                        fog_near_sat = (h >= 96.0) and (dew_point_spread <= 0.6)
-                        fog_cond = (lc >= 50.0) or ((h >= 98.0) and (lc >= 30.0))
+                        fog_near_sat = (h >= 99.0) and (dew_point_spread <= 0.20)
+                        fog_cond = (lc >= 85.0)
                         fog_rad = (
-                            (fog_near_sat and fog_cond and (w >= 0.5) and (w <= 2.8) and (g <= 5.5))
-                            or ((h >= 98.0) and (dew_point_spread <= 0.4) and (lc >= 75.0) and (w < 0.5) and (g <= 4.0))
+                            (fog_near_sat and fog_cond and (w >= 0.5) and (w <= 2.0) and (g <= 4.0))
+                            or ((h >= 99.5) and (dew_point_spread <= 0.15) and (lc >= 90.0) and (w < 0.5) and (g <= 3.0))
                         )
-                        fog_adv = (h >= 97.5) and (dew_point_spread <= 0.4) and (lc >= 85.0) and (w <= 4.5) and (g <= 8.0)
+                        fog_adv = (h >= 99.5) and (dew_point_spread <= 0.15) and (lc >= 95.0) and (w >= 0.5) and (w <= 3.2) and (g <= 5.5)
 
                         if fog_rad or fog_adv:
                             wmo_code = 48 if t <= 0.0 else 45

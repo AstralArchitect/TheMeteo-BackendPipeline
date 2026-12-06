@@ -277,10 +277,14 @@ def serialize_short_term_point_fast(
                 return -1
             return max(0, min(100, int(round(val))))
 
+        temp_i8 = to_temp_i8(float(s['temperature']))
+        if (wmo_u8 == 45 or wmo_u8 == 48) and temp_i8 != -128:
+            wmo_u8 = 48 if temp_i8 <= 0 else 45
+
         bytes_i8 = struct.pack(
             "<B2bB7b",
             wmo_u8,
-            to_temp_i8(float(s['temperature'])),
+            temp_i8,
             to_temp_i8(float(s['apparent_temperature'])),
             to_press_u8(float(s['pressure'])),
             to_i8(float(s['probability_of_precip'])),
@@ -718,6 +722,14 @@ def assemble_72h_matrix(
                     bad_still = ((mat_72['pressure'][:, :, h] < 850.0) | np.isnan(mat_72['pressure'][:, :, h])) & valid_mask
                     if np.any(bad_still):
                         mat_72['pressure'][:, :, h] = np.where(bad_still, 1013.25, mat_72['pressure'][:, :, h])
+
+    # 6. Cohérence stricte Brouillard (45) / Brouillard givrant (48) avec la température (AROME + historique + complétion IFS)
+    if 'wmo_int' in mat_72.dtype.names and 'temperature' in mat_72.dtype.names:
+        wmo_all = mat_72['wmo_int']
+        temp_all = mat_72['temperature']
+        is_fog = (~np.isnan(temp_all)) & ((wmo_all == 45) | (wmo_all == 48))
+        if np.any(is_fog):
+            wmo_all[is_fog] = np.where(temp_all[is_fog] <= 0.0, 48, 45)
 
     # 7. Sauvegarde de l'historique court terme AROME en tâche de fond (zstd multithreadé, sans bloquer le binaire)
     timestamps_72 = [base_window_ts_utc + (h * 3600) for h in range(TARGET_WINDOW_HOURS)]

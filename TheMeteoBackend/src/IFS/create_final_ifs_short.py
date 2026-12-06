@@ -173,10 +173,14 @@ def serialize_short_term_point_fast(
                 return -1
             return max(0, min(100, int(round(val))))
 
+        temp_i8 = to_temp_i8(float(s['temperature']))
+        if (wmo_u8 == 45 or wmo_u8 == 48) and temp_i8 != -128:
+            wmo_u8 = 48 if temp_i8 <= 0 else 45
+
         bytes_i8 = struct.pack(
             "<B2bB7b",
             wmo_u8,
-            to_temp_i8(float(s['temperature'])),
+            temp_i8,
             to_temp_i8(float(s['apparent_temperature'])),
             to_press_u8(float(s['pressure'])),
             to_i8(float(s['probability_of_precip'])),
@@ -462,6 +466,14 @@ def assemble_ifs_short_72h_matrix(
     finally:
         cleanup_history_temp_dir(hist_tmp_dir)
 
+    # Cohérence stricte Brouillard (45) / Brouillard givrant (48) avec la température (post-interpolation & historique)
+    if 'wmo_int' in mat_72.dtype.names and 'temperature' in mat_72.dtype.names:
+        wmo_all = mat_72['wmo_int']
+        temp_all = mat_72['temperature']
+        is_fog = (~np.isnan(temp_all)) & ((wmo_all == 45) | (wmo_all == 48))
+        if np.any(is_fog):
+            wmo_all[is_fog] = np.where(temp_all[is_fog] <= 0.0, 48, 45)
+
     # Assainissement & raccordement physique de la pression MSLP (anti-artefact 850 hPa)
     if 'pressure' in mat_72.dtype.names and start_latest_idx > 0:
         for h in range(start_latest_idx - 1, -1, -1):
@@ -696,6 +708,14 @@ def create_final_ifs_short_bin(
                             bad_still = (p_cur < 850.0) | np.isnan(p_cur)
                             if np.any(bad_still):
                                 p_cur[:] = np.where(bad_still, 1013.25, p_cur)
+
+                # Cohérence stricte Brouillard (45) / Brouillard givrant (48) avec la température (post-interpolation & historique)
+                if has_wmo and 'temperature' in sub_72.dtype.names:
+                    wmo_s = sub_72['wmo_int']
+                    temp_s = sub_72['temperature']
+                    is_fog = (~np.isnan(temp_s)) & ((wmo_s == 45) | (wmo_s == 48))
+                    if np.any(is_fog):
+                        wmo_s[is_fog] = np.where(temp_s[is_fog] <= 0.0, 48, 45)
 
                 # D. Extraction compacte (30o/pt) des 42 premières heures pour le prochain run
                 pack_compact_history_slice(sub_72[:n_hist_keep], dst=hist_compact[:, y0:y1, :])
