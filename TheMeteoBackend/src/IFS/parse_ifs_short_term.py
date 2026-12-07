@@ -5,7 +5,7 @@ Approche déterministe haute réactivité "AROME-like" (sans centiles P10/P90) :
   • Extraction des variables physiques directes à haute certitude
   • Détection directe des orages (codes 95/96) et du risque d'orage (%)
   • Averses de pluie (80/81/82) vs Pluie continue (61/63/65)
-  • Bruine (51), Brouillard (45/48), Brume (10)
+  • Bruine (51), Brouillard (45/48)
   • Chutes de neige (71/73/75/85/86), Pluie & neige mêlées (68/69/83), Pluie verglaçante (66/67)
 """
 
@@ -170,28 +170,7 @@ def set_ifs_wmo_short_term(step_data: Dict[str, np.ndarray]) -> Tuple[np.ndarray
     wmo[dry_clouds & (cloud_cover >= 35.0) & (cloud_cover < 75.0)] = 2              # Éclaircies (3-5 octas)
     wmo[dry_clouds & (cloud_cover >= 75.0)] = 3                                     # Couvert (6-8 octas)
 
-    # Brouillard (45 / 48) & Brume (10) — seuils rehaussés pour le brouillard afin de ne pas masquer la brume
-    valid_t = ~np.isnan(temp)
-    temp_clean = np.nan_to_num(temp, nan=0.0)
-    rh_clean = np.clip(np.nan_to_num(humidity, nan=0.0), 0.0, 100.0)
-    rh_safe = np.clip(rh_clean, 1.0, 100.0)
-    ws_clean = np.maximum(0.0, np.nan_to_num(wind_speed, nan=0.0))
-    gust_clean = np.maximum(0.0, np.nan_to_num(gust_speed, nan=0.0))
-    tcc_clean = np.nan_to_num(cloud_cover, nan=0.0)
-
-    alpha = (17.625 * temp_clean) / (243.04 + temp_clean) + np.log(rh_safe / 100.0)
-    dew_point = (243.04 * alpha) / (17.625 - alpha)
-    dew_point_spread = np.maximum(0.0, temp_clean - dew_point)
-
-    fog_rad = (rh_clean >= 98.0) & (dew_point_spread <= 0.35) & (tcc_clean >= 65.0) & (ws_clean <= 2.0) & (gust_clean <= 4.5)
-    fog_adv = (rh_clean >= 99.0) & (dew_point_spread <= 0.20) & (tcc_clean >= 90.0) & (ws_clean <= 3.2) & (gust_clean <= 5.5)
-    fog = dry & valid_t & (fog_rad | fog_adv)
-
-    mist_rad = (rh_clean >= 92.0) & (dew_point_spread <= 1.3) & (tcc_clean >= 30.0) & (ws_clean <= 3.0) & (gust_clean <= 6.0)
-    mist_clear = (rh_clean >= 95.0) & (dew_point_spread <= 0.8) & (ws_clean <= 2.5) & (gust_clean <= 5.0)
-    mist = dry & valid_t & (~fog) & (mist_rad | mist_clear)
-
-    wmo[mist] = 10                                                                  # Brume
+    fog = dry & (humidity >= 95.0) & (wind_speed <= 2.5)
     wmo[fog & (temp <= 0.0)] = 48                                                   # Brouillard givrant
     wmo[fog & (temp > 0.0)] = 45                                                    # Brouillard
 
