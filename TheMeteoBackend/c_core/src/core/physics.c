@@ -26,14 +26,11 @@ static inline float tm_fast_expf(float x) {
 }
 
 static inline float tm_fast_atan2f(float y, float x) {
-    if (x == 0.0f && y == 0.0f) {
-        return 0.0f;
-    }
     float ax = fabsf(x);
     float ay = fabsf(y);
     float mn = ax < ay ? ax : ay;
     float mx = ax < ay ? ay : ax;
-    float z = mn / mx;
+    float z = (mx > 0.0f) ? (mn / mx) : 0.0f;
     float z2 = z * z;
     float r = z * (0.9998660f + z2 * (-0.3302995f + z2 * (0.1801410f + z2 * (-0.0851330f + z2 * 0.0208351f))));
     if (ay > ax) {
@@ -42,7 +39,10 @@ static inline float tm_fast_atan2f(float y, float x) {
     if (x < 0.0f) {
         r = (float)M_PI - r;
     }
-    return (y < 0.0f) ? -r : r;
+    if (y < 0.0f) {
+        r = -r;
+    }
+    return (mx == 0.0f) ? 0.0f : r;
 }
 
 float tm_calc_rh_magnus(float t_c, float td_c) {

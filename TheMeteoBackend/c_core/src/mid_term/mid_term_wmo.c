@@ -18,7 +18,7 @@ int16_t tm_wmo_mid_ifs(
         if (is_snow) {
             int is_snow_showers = (total_precip_3h < 1.0f) || (cloud_cover_pct < 75.0f);
             if (is_snow_showers) {
-                return (total_precip_3h < 1.0f) ? 85 : 86;
+                return (total_precip_3h < 3.0f) ? 85 : 86;
             }
             if (total_precip_3h < 3.0f) return 71;
             if (total_precip_3h < 8.0f) return 73;

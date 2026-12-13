@@ -189,9 +189,9 @@ int tm_grib_parse_sections_fast(
 }
 
 int tm_grib_decode_ccsds_to_f32(
-    const TmGrib2FastMeta* m,
-    uint16_t* scratch_u16,
-    float* dst,
+    const TmGrib2FastMeta* restrict m,
+    uint16_t* restrict scratch_u16,
+    float* restrict dst,
     int32_t n_pts
 ) {
     if ((int32_t)m->n_pts != n_pts) {
@@ -242,9 +242,9 @@ int tm_grib_decode_ccsds_to_f32(
 }
 
 int tm_grib_fallback_eccodes_decode(
-    const TmGribSpan* span,
+    const TmGribSpan* restrict span,
     int32_t n_pts,
-    float* dst
+    float* restrict dst
 ) {
     codes_handle* h = codes_handle_new_from_message(NULL, span->ptr, span->length);
     if (!h) {

@@ -1,6 +1,8 @@
 #include "mid_term_common.h"
+#include "simd_internal.h"
 
 #include <stddef.h>
+#include <string.h>
 
 static inline void swap_f32(float* a, float* b) {
     float t = *a;
@@ -9,6 +11,55 @@ static inline void swap_f32(float* a, float* b) {
 }
 
 static float quickselect_f32(float* arr, int32_t left, int32_t right, int32_t k) {
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    float scratch_lt[136];
+    float scratch_ge[136];
+    while (right - left >= 8 && (right - left + 1) <= 128) {
+        int32_t mid = left + ((right - left) >> 1);
+        float pivot = arr[mid];
+        arr[mid] = arr[right];
+        arr[right] = pivot;
+
+        __m256 vpivot = _mm256_set1_ps(pivot);
+        int32_t n_lt = 0;
+        int32_t n_ge = 0;
+        int32_t i = left;
+        for (; i + 8 <= right; i += 8) {
+            __m256 v = _mm256_loadu_ps(arr + i);
+            unsigned mask = (unsigned)_mm256_movemask_ps(_mm256_cmp_ps(v, vpivot, _CMP_LT_OQ));
+            int32_t c_lt = __builtin_popcount(mask);
+            _mm256_storeu_ps(scratch_lt + n_lt, tm_avx2_compress_ps(v, mask));
+            _mm256_storeu_ps(scratch_ge + n_ge, tm_avx2_compress_ps(v, (~mask) & 0xFFu));
+            n_lt += c_lt;
+            n_ge += 8 - c_lt;
+        }
+        for (; i < right; ++i) {
+            float v = arr[i];
+            if (v < pivot) {
+                scratch_lt[n_lt++] = v;
+            } else {
+                scratch_ge[n_ge++] = v;
+            }
+        }
+        if (n_lt > 0) {
+            memcpy(arr + left, scratch_lt, (size_t)n_lt * sizeof(float));
+        }
+        int32_t store = left + n_lt;
+        arr[store] = pivot;
+        if (n_ge > 0) {
+            memcpy(arr + store + 1, scratch_ge, (size_t)n_ge * sizeof(float));
+        }
+
+        if (store == k) {
+            return arr[k];
+        }
+        if (store < k) {
+            left = store + 1;
+        } else {
+            right = store - 1;
+        }
+    }
+#endif
     while (left < right) {
         int32_t mid = left + ((right - left) >> 1);
         if (arr[mid] < arr[left]) swap_f32(&arr[mid], &arr[left]);
@@ -85,4 +136,3 @@ float tm_ens_median(float* vals, int32_t n) {
     }
     return quickselect_f32(vals, 0, n - 1, n / 2);
 }
-

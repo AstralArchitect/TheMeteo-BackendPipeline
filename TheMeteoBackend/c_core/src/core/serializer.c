@@ -2,6 +2,7 @@
 #include "themeteo_serializer.h"
 #include "themeteo_wmo.h"
 #include "mid_term_common.h"
+#include "simd_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -149,12 +150,69 @@ static void serialize_short_step(
         if (isnan(wdir)) {
             wdir = 0.0f;
         } else {
-            wdir = fmodf(wdir, 360.0f);
+            wdir = wdir - 360.0f * floorf(wdir * (1.0f / 360.0f));
+            if (wdir >= 360.0f) wdir -= 360.0f;
             if (wdir < 0.0f) wdir += 360.0f;
         }
         if (isnan(wg) || wg < ws) wg = ws;
     }
 
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    __m256 v_f16 = _mm256_set_ps(
+        0.0f,
+        s->precipitation_cond,
+        s->precipitation_q90,
+        s->snow_precipitation,
+        s->total_precipitation,
+        wg,
+        wdir,
+        ws
+    );
+    const __m256 precip_mask = _mm256_castsi256_ps(_mm256_setr_epi32(0, 0, 0, -1, -1, -1, -1, 0));
+    v_f16 = _mm256_blendv_ps(v_f16, tm_avx2_round_precip_ps(v_f16), precip_mask);
+    __m128i h_f16 = tm_avx2_f32_to_f16_exact(v_f16);
+    uint64_t f16_lo = (uint64_t)_mm_cvtsi128_si64(h_f16);
+    uint64_t f16_hi = (uint64_t)_mm_extract_epi64(h_f16, 1);
+    memcpy(dst + 6, &f16_lo, 8);
+    memcpy(dst + 14, &f16_hi, 6);
+
+    dst[20] = 0x1A;
+    dst[21] = 0x0B;
+
+    __m256 v_b = _mm256_set_ps(
+        s->medium_cloud_cover,
+        s->low_cloud_cover,
+        s->relative_humidity,
+        s->probability_of_thunderstorm,
+        s->probability_of_precip,
+        s->pressure,
+        s->apparent_temperature,
+        s->temperature
+    );
+    __m256i v_ti8 = tm_avx2_to_temp_i8_vec(v_b, _mm256_set1_ps(temp_scale));
+    __m256i v_pu8 = tm_avx2_to_press_u8_vec(v_b);
+    __m256i v_pi8 = tm_avx2_to_i8_vec(v_b);
+    const __m256i m_t = _mm256_setr_epi32(-1, -1, 0, 0, 0, 0, 0, 0);
+    const __m256i m_p = _mm256_setr_epi32(0, 0, -1, 0, 0, 0, 0, 0);
+    __m256i v_comb = _mm256_blendv_epi8(v_pi8, v_ti8, m_t);
+    v_comb = _mm256_blendv_epi8(v_comb, v_pu8, m_p);
+    uint64_t b8 = tm_avx2_pack_8xi32_to_u64(v_comb);
+
+    int32_t wmo_raw = s->wmo_int;
+    uint8_t wmo_u8 = 255u;
+    if (wmo_raw >= 0 && wmo_raw != 255) {
+        wmo_u8 = (wmo_raw > 99) ? 99u : (uint8_t)wmo_raw;
+    }
+    uint8_t temp_u8 = (uint8_t)(b8 & 0xFFu);
+    if ((wmo_u8 == 45u || wmo_u8 == 48u) && temp_u8 != 128u) {
+        wmo_u8 = (temp_u8 >= 1u && temp_u8 <= 127u) ? 45u : 48u;
+    }
+
+    dst[22] = wmo_u8;
+    memcpy(dst + 23, &b8, 8);
+    dst[31] = to_i8(s->high_cloud_cover);
+    dst[32] = to_i8(s->total_cloud_cover);
+#else
     write_f16_le(dst, 6, ws);
     write_f16_le(dst, 8, wdir);
     write_f16_le(dst, 10, wg);
@@ -188,6 +246,7 @@ static void serialize_short_step(
     dst[30] = to_i8(s->medium_cloud_cover);
     dst[31] = to_i8(s->high_cloud_cover);
     dst[32] = to_i8(s->total_cloud_cover);
+#endif
 }
 
 int tm_serialize_short_term_buf(
@@ -381,6 +440,68 @@ static size_t write_medium_step(
     buf[off] = 0x12;
     buf[off + 1] = 0x12;
     off += 2;
+
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    const uint8_t* sp = (const uint8_t*)s;
+    memcpy(buf + off, sp + 38, 14);
+    off += 14;
+
+    __m128i h_pr = _mm_set_epi16(0, 0, 0, 0, 0, 0, (short)s->snow_precipitation, (short)s->total_precipitation);
+    __m128 f_pr = _mm_cvtph_ps(h_pr);
+    __m256 f_pr256 = _mm256_castps128_ps256(f_pr);
+    __m256 r_pr = tm_avx2_round_precip_ps(f_pr256);
+    __m128i h_pr_out = tm_avx2_f32_to_f16_exact(r_pr);
+    uint32_t pr_u32 = (uint32_t)_mm_cvtsi128_si32(h_pr_out);
+    memcpy(buf + off, &pr_u32, 4);
+    off += 4;
+
+    buf[off] = 0x1A;
+    buf[off + 1] = 0x12;
+    off += 2;
+
+    int32_t wmo_raw = (int32_t)s->wmo_int;
+    uint8_t wmo_u8 = 255u;
+    if (wmo_raw >= 0 && wmo_raw != 255) {
+        wmo_u8 = (wmo_raw > 99) ? 99u : (uint8_t)wmo_raw;
+    }
+    buf[off] = wmo_u8;
+
+    /* Load 8 f16s at offset 14: t_p10..at_p90 (0..5), rh_p10, rh (6..7) */
+    __m256 v_a = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(sp + 14)));
+    __m256i v_ta = tm_avx2_to_temp_i8_vec(v_a, _mm256_set1_ps(1.0f));
+    __m256i v_ra = tm_avx2_to_i8_vec(v_a);
+    const __m256i m_0_5 = _mm256_setr_epi32(-1, -1, -1, -1, -1, -1, 0, 0);
+    uint64_t u64_a = tm_avx2_pack_8xi32_to_u64(_mm256_blendv_epi8(v_ra, v_ta, m_0_5));
+    memcpy(buf + off + 1, &u64_a, 6);
+    buf[off + 12] = (uint8_t)((u64_a >> 48) & 0xFFu);
+    buf[off + 13] = (uint8_t)((u64_a >> 56) & 0xFFu);
+
+    /* Load 8 f16s at offset 30: rh_p90 (0), press_p10..press_p90 (1..3), ... */
+    __m256 v_b = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(sp + 30)));
+    __m256i v_pb = tm_avx2_to_press_u8_vec(v_b);
+    __m256i v_rb = tm_avx2_to_i8_vec(v_b);
+    const __m256i m_1_3 = _mm256_setr_epi32(0, -1, -1, -1, 0, 0, 0, 0);
+    uint64_t u64_b = tm_avx2_pack_8xi32_to_u64(_mm256_blendv_epi8(v_rb, v_pb, m_1_3));
+    buf[off + 14] = (uint8_t)(u64_b & 0xFFu);
+    buf[off + 7] = (uint8_t)((u64_b >> 8) & 0xFFu);
+    buf[off + 8] = (uint8_t)((u64_b >> 16) & 0xFFu);
+    buf[off + 9] = (uint8_t)((u64_b >> 24) & 0xFFu);
+
+    /* Load pop, p_instab (off 10..13) + tcc_p10, tcc, tcc_p90 (off 60..65) */
+    __m128i h_c = _mm_set_epi16(
+        0, 0, 0,
+        (short)s->total_cloud_cover_p90, (short)s->total_cloud_cover, (short)s->total_cloud_cover_p10,
+        (short)s->probability_of_instability, (short)s->probability_of_precip
+    );
+    __m256 v_c = _mm256_cvtph_ps(h_c);
+    uint64_t u64_c = tm_avx2_pack_8xi32_to_u64(tm_avx2_to_i8_vec(v_c));
+    buf[off + 10] = (uint8_t)(u64_c & 0xFFu);
+    buf[off + 11] = (uint8_t)((u64_c >> 8) & 0xFFu);
+    buf[off + 15] = (uint8_t)((u64_c >> 24) & 0xFFu); /* tcc */
+    buf[off + 16] = (uint8_t)((u64_c >> 16) & 0xFFu); /* tcc_p10 */
+    buf[off + 17] = (uint8_t)((u64_c >> 32) & 0xFFu); /* tcc_p90 */
+    return off + 18;
+#else
     off = write_u16_le(buf, off, s->wind_speed_p10);
     off = write_u16_le(buf, off, s->wind_speed);
     off = write_u16_le(buf, off, s->wind_speed_p90);
@@ -420,6 +541,7 @@ static size_t write_medium_step(
     buf[off + 16] = to_i8(f16_bits_to_f32(s->total_cloud_cover_p10));
     buf[off + 17] = to_i8(f16_bits_to_f32(s->total_cloud_cover_p90));
     return off + 18;
+#endif
 }
 
 static size_t write_long_term_scenario(
@@ -447,6 +569,21 @@ static size_t write_long_term_scenario(
     off += 2;
 
     if (is_valid) {
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+        const float* fp = (const float*)scen;
+        /* wind_speed_p10[4]..precipitation[4] = 32 contiguous floats at offset 148 (index 37) */
+        __m256 w0 = _mm256_loadu_ps(fp + 37);
+        __m256 w1 = _mm256_loadu_ps(fp + 45);
+        __m256 w2 = _mm256_loadu_ps(fp + 53);
+        __m256 w3 = _mm256_loadu_ps(fp + 61);
+        const __m256 hi4_mask = _mm256_castsi256_ps(_mm256_setr_epi32(0, 0, 0, 0, -1, -1, -1, -1));
+        w3 = _mm256_blendv_ps(w3, tm_avx2_round_precip_ps(w3), hi4_mask);
+        _mm_storeu_si128((__m128i*)(buf + off + 0),  tm_avx2_f32_to_f16_exact(w0));
+        _mm_storeu_si128((__m128i*)(buf + off + 16), tm_avx2_f32_to_f16_exact(w1));
+        _mm_storeu_si128((__m128i*)(buf + off + 32), tm_avx2_f32_to_f16_exact(w2));
+        _mm_storeu_si128((__m128i*)(buf + off + 48), tm_avx2_f32_to_f16_exact(w3));
+        off += 64;
+#else
         for (int k = 0; k < 4; ++k) off = write_f16_le(buf, off, scen->wind_speed_p10[k]);
         for (int k = 0; k < 4; ++k) off = write_f16_le(buf, off, scen->wind_speed[k]);
         for (int k = 0; k < 4; ++k) off = write_f16_le(buf, off, scen->wind_speed_p90[k]);
@@ -455,6 +592,7 @@ static size_t write_long_term_scenario(
         for (int k = 0; k < 4; ++k) off = write_f16_le(buf, off, scen->wind_gust_speed[k]);
         for (int k = 0; k < 4; ++k) off = write_f16_le(buf, off, scen->wind_gust_speed_p90[k]);
         for (int k = 0; k < 4; ++k) off = write_f16_le(buf, off, round_precip_c(scen->precipitation[k]));
+#endif
     } else {
         memset(buf + off, 0, 64);
         off += 64;
@@ -465,6 +603,36 @@ static size_t write_long_term_scenario(
     off += 2;
 
     if (is_valid) {
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+        const float* fp = (const float*)scen;
+        for (int k = 0; k < 4; ++k) {
+            int32_t w = scen->wmo_code[k];
+            buf[off + k] = (w >= 0 && w != 255) ? (uint8_t)(w > 99 ? 99 : w) : 255u;
+        }
+        off += 4;
+
+        /* temperature_p10[4]..apparent_temperature_p90[4] = 24 floats at offset 4 (index 1) */
+        const __m256 v_one = _mm256_set1_ps(1.0f);
+        uint64_t t0_u64 = tm_avx2_pack_8xi32_to_u64(tm_avx2_to_temp_i8_vec(_mm256_loadu_ps(fp + 1), v_one));
+        uint64_t t1_u64 = tm_avx2_pack_8xi32_to_u64(tm_avx2_to_temp_i8_vec(_mm256_loadu_ps(fp + 9), v_one));
+        uint64_t t2_u64 = tm_avx2_pack_8xi32_to_u64(tm_avx2_to_temp_i8_vec(_mm256_loadu_ps(fp + 17), v_one));
+        memcpy(buf + off + 0,  &t0_u64, 8);
+        memcpy(buf + off + 8,  &t1_u64, 8);
+        memcpy(buf + off + 16, &t2_u64, 8);
+        off += 24;
+
+        /* pressure_p10[4]..pressure_p90[4] = 12 floats at offset 100 (index 25) */
+        uint64_t p0_u64 = tm_avx2_pack_8xi32_to_u64(tm_avx2_to_press_u8_vec(_mm256_loadu_ps(fp + 25)));
+        uint64_t p1_u64 = tm_avx2_pack_8xi32_to_u64(tm_avx2_to_press_u8_vec(_mm256_castps128_ps256(_mm_loadu_ps(fp + 33))));
+        memcpy(buf + off + 0, &p0_u64, 8);
+        memcpy(buf + off + 8, &p1_u64, 4);
+        off += 12;
+
+        /* precipitation_probability[4], total_cloud_cover[4] = 8 floats at offset 276 (index 69) */
+        uint64_t pr_u64 = tm_avx2_pack_8xi32_to_u64(tm_avx2_to_i8_vec(_mm256_loadu_ps(fp + 69)));
+        memcpy(buf + off, &pr_u64, 8);
+        off += 8;
+#else
         for (int k = 0; k < 4; ++k) {
             int32_t w = scen->wmo_code[k];
             buf[off + k] = (w >= 0 && w != 255) ? (uint8_t)(w > 99 ? 99 : w) : 255u;
@@ -492,6 +660,7 @@ static size_t write_long_term_scenario(
         off += 4;
         for (int k = 0; k < 4; ++k) buf[off + k] = to_i8(scen->total_cloud_cover[k]);
         off += 4;
+#endif
     } else {
         memset(buf + off, 0, 48);
         off += 48;
@@ -1013,10 +1182,16 @@ static inline float stream_lerp_f32(float a, float b, float w) {
     return a + w * (b - a);
 }
 
+static inline float stream_wrap_360_f32(float x) {
+    float r = x - 360.0f * floorf(x * (1.0f / 360.0f));
+    if (r >= 360.0f) r -= 360.0f;
+    if (r < 0.0f) r += 360.0f;
+    return r;
+}
+
 static inline float stream_lerp_angle_deg(float a_deg, float b_deg, float w) {
-    float diff = fmodf(b_deg - a_deg + 540.0f, 360.0f) - 180.0f;
-    float out = fmodf(a_deg + w * diff + 360.0f, 360.0f);
-    return (out < 0.0f) ? (out + 360.0f) : out;
+    float diff = stream_wrap_360_f32(b_deg - a_deg + 540.0f) - 180.0f;
+    return stream_wrap_360_f32(a_deg + w * diff);
 }
 
 static void lerp_mid_step_omp(
@@ -1032,6 +1207,39 @@ static void lerp_mid_step_omp(
     }
     uint16_t zero_f16 = tm_mid_f32_to_f16(0.0f);
 
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    const __m256 vw = _mm256_set1_ps(w);
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < n_points; ++p) {
+        const uint8_t* ap = (const uint8_t*)&a_arr[p];
+        const uint8_t* bp = (const uint8_t*)&b_arr[p];
+        uint8_t* op = (uint8_t*)&dst_arr[p];
+
+        memcpy(op, ap, 10);
+
+        #define STREAM_LERP_8F16(byte_off) do { \
+            __m256 va = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(ap + (byte_off)))); \
+            __m256 vb = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(bp + (byte_off)))); \
+            __m256 vo = _mm256_fmadd_ps(vw, _mm256_sub_ps(vb, va), va); \
+            _mm_storeu_si128((__m128i*)(op + (byte_off)), _mm256_cvtps_ph(vo, 0)); \
+        } while (0)
+
+        STREAM_LERP_8F16(10);
+        STREAM_LERP_8F16(26);
+        STREAM_LERP_8F16(42);
+        STREAM_LERP_8F16(50);
+
+        #undef STREAM_LERP_8F16
+
+        dst_arr[p].probability_of_instability = zero_f16;
+        float wdir = stream_lerp_angle_deg(
+            tm_mid_f16_to_f32(a_arr[p].wind_direction),
+            tm_mid_f16_to_f32(b_arr[p].wind_direction),
+            w
+        );
+        dst_arr[p].wind_direction = tm_mid_f32_to_f16(wdir);
+    }
+#else
     #pragma omp parallel for schedule(static)
     for (int32_t p = 0; p < n_points; ++p) {
         const TmMediumTermPoint* a = &a_arr[p];
@@ -1085,6 +1293,7 @@ static void lerp_mid_step_omp(
         out->wind_direction = tm_mid_f32_to_f16(wdir);
         out->wmo_int = a->wmo_int;
     }
+#endif
 }
 
 static void write_headers_and_tag6_omp(
@@ -1120,6 +1329,17 @@ static void write_headers_and_tag6_omp(
     }
 }
 
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+static inline __m256 ser_load_f16_8(const TmMediumTermPoint* pts, size_t field_off) {
+    uint16_t tmp[8];
+    const uint8_t* base = (const uint8_t*)pts + field_off;
+    for (int j = 0; j < 8; ++j) {
+        memcpy(&tmp[j], base + (size_t)j * sizeof(TmMediumTermPoint), 2);
+    }
+    return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)tmp));
+}
+#endif
+
 static void flush_target_step_omp(
     TmMediumBinStream* st,
     int32_t tgt_idx,
@@ -1136,8 +1356,47 @@ static void flush_target_step_omp(
     uint8_t* base_mmap = st->out_mmap;
     uint16_t zero_f16 = tm_mid_f32_to_f16(0.0f);
 
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    int32_t vec_points = n_points & ~7;
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < vec_points; p += 8) {
+        const TmMediumTermPoint* p_src = (next_3h != NULL) ? &next_3h[p] : NULL;
+        __m256 pop = p_src ? ser_load_f16_8(p_src, offsetof(TmMediumTermPoint, probability_of_precip)) : _mm256_setzero_ps();
+        __m256 tp = p_src ? ser_load_f16_8(p_src, offsetof(TmMediumTermPoint, total_precipitation)) : _mm256_setzero_ps();
+        __m256 sf = p_src ? ser_load_f16_8(p_src, offsetof(TmMediumTermPoint, snow_precipitation)) : _mm256_setzero_ps();
+        __m256 temp = ser_load_f16_8(&cur_3h[p], offsetof(TmMediumTermPoint, temperature));
+        __m256 tcc = ser_load_f16_8(&cur_3h[p], offsetof(TmMediumTermPoint, total_cloud_cover));
+
+        __m256i wmo_v = tm_avx2_wmo_mid_ifs(pop, tp, sf, temp, tcc);
+        __attribute__((aligned(32))) int32_t a_wmo[8];
+        _mm256_store_si256((__m256i*)a_wmo, wmo_v);
+
+        for (int j = 0; j < 8; ++j) {
+            TmMediumTermPoint tmp = cur_3h[p + j];
+            if (next_3h != NULL) {
+                const TmMediumTermPoint* nxt = &next_3h[p + j];
+                tmp.total_precipitation_p10 = nxt->total_precipitation_p10;
+                tmp.total_precipitation = nxt->total_precipitation;
+                tmp.total_precipitation_p90 = nxt->total_precipitation_p90;
+                tmp.snow_precipitation = nxt->snow_precipitation;
+                tmp.probability_of_precip = nxt->probability_of_precip;
+            } else {
+                tmp.total_precipitation_p10 = zero_f16;
+                tmp.total_precipitation = zero_f16;
+                tmp.total_precipitation_p90 = zero_f16;
+                tmp.snow_precipitation = zero_f16;
+                tmp.probability_of_precip = zero_f16;
+            }
+            tmp.wmo_int = (int16_t)a_wmo[j];
+            uint8_t* pt_buf = base_mmap + (size_t)(p + j) * (size_t)pt_size;
+            write_medium_step(pt_buf, step_off, &tmp, h_off);
+        }
+    }
+    for (int32_t p = vec_points; p < n_points; ++p) {
+#else
     #pragma omp parallel for schedule(static)
     for (int32_t p = 0; p < n_points; ++p) {
+#endif
         TmMediumTermPoint tmp = cur_3h[p];
         if (next_3h != NULL) {
             const TmMediumTermPoint* nxt = &next_3h[p];

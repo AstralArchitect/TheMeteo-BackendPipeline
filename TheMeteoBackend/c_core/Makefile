@@ -31,9 +31,9 @@ else
   EXTRA_LIB := $(shell pkg-config --libs eccodes 2>/dev/null)
 endif
 
-CFLAGS = -O3 -march=native -flto -ffast-math -fno-finite-math-only -fno-math-errno -fopenmp -shared -fPIC -Wall -Wextra -std=c11 \
+CFLAGS = -O3 -march=native -flto -fno-semantic-interposition -ffast-math -fno-finite-math-only -fno-math-errno -fopenmp -shared -fPIC -Wall -Wextra -std=c11 \
          -Iinclude -Isrc/core -Isrc/short_term -Isrc/short_term/ifs -Isrc/mid_term -Isrc/mid_term/ifs $(EXTRA_INC)
-LDFLAGS = -flto $(EXTRA_LIB) -leccodes -laec -lm
+LDFLAGS = -flto -fno-semantic-interposition $(EXTRA_LIB) -leccodes -laec -lm
 
 SRCS = \
 	src/core/context.c \
@@ -62,6 +62,7 @@ HEADERS = \
 	include/themeteo_stats.h \
 	include/themeteo_wmo.h \
 	src/core/context_internal.h \
+	src/core/simd_internal.h \
 	src/short_term/short_term_common.h \
 	src/short_term/ifs/ifs_short_internal.h \
 	src/mid_term/mid_term_common.h \

@@ -1,6 +1,7 @@
 #include "ifs_mid_internal.h"
 #include "mid_term_common.h"
 #include "themeteo_physics.h"
+#include "simd_internal.h"
 
 #include <math.h>
 #include <omp.h>
@@ -52,6 +53,93 @@ static inline void compute_percentiles_for_grid_point(
     tm_ens_percentiles_p10_p50_p90(vals, n_mem, out_p10, out_p50, out_p90);
 }
 
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+static inline void mid_percentile_indices(int32_t n, int32_t* i10, int32_t* i50, int32_t* i90) {
+    if (n <= 1) {
+        *i10 = 0; *i50 = 0; *i90 = 0;
+        return;
+    }
+    int32_t p10 = (int32_t)(0.10f * (float)n);
+    int32_t p50 = n / 2;
+    int32_t p90 = (int32_t)(0.90f * (float)(n - 1));
+    if (p10 < 0) p10 = 0;
+    if (p10 >= n) p10 = n - 1;
+    if (p90 < p50) p90 = p50;
+    if (p90 >= n) p90 = n - 1;
+    *i10 = p10;
+    *i50 = p50;
+    *i90 = p90;
+}
+
+static inline __m256 mid_load_8_f32(const float* base, const int32_t* active_idx, int32_t p) {
+    if (!active_idx) {
+        return _mm256_loadu_ps(base + p);
+    }
+    int32_t g0 = active_idx[p];
+    if (active_idx[p + 7] - g0 == 7) {
+        return _mm256_loadu_ps(base + g0);
+    }
+    __m256i idx = _mm256_loadu_si256((const __m256i*)(active_idx + p));
+    return _mm256_i32gather_ps(base, idx, 4);
+}
+
+static inline void mid_store_f16_8(TmMediumTermPoint* pts, size_t field_off, __m256 v) {
+    __m128i h = _mm256_cvtps_ph(v, 0);
+    uint16_t tmp[8];
+    _mm_storeu_si128((__m128i*)tmp, h);
+    uint8_t* base = (uint8_t*)pts + field_off;
+    for (int j = 0; j < 8; ++j) {
+        memcpy(base + (size_t)j * sizeof(TmMediumTermPoint), &tmp[j], 2);
+    }
+}
+
+static inline __m256 mid_load_f16_8(const TmMediumTermPoint* pts, size_t field_off) {
+    uint16_t tmp[8];
+    const uint8_t* base = (const uint8_t*)pts + field_off;
+    for (int j = 0; j < 8; ++j) {
+        memcpy(&tmp[j], base + (size_t)j * sizeof(TmMediumTermPoint), 2);
+    }
+    return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)tmp));
+}
+
+static inline void compute_percentiles_8pts_avx2(
+    const float* ens_buf,
+    int32_t n_mem,
+    int32_t n_pts,
+    const int32_t* active_idx,
+    int32_t p,
+    float scale,
+    float offset,
+    float clamp_lo,
+    float clamp_hi,
+    int do_clamp,
+    __m256* out_p10,
+    __m256* out_p50,
+    __m256* out_p90
+) {
+    __m256 vals[TM_MID_MAX_MEMBERS];
+    const __m256 vscale = _mm256_set1_ps(scale);
+    const __m256 voff = _mm256_set1_ps(offset);
+    const __m256 vlo = _mm256_set1_ps(clamp_lo);
+    const __m256 vhi = _mm256_set1_ps(clamp_hi);
+
+    for (int32_t m = 0; m < n_mem; ++m) {
+        __m256 v = mid_load_8_f32(ens_buf + (size_t)m * (size_t)n_pts, active_idx, p);
+        v = _mm256_fmadd_ps(v, vscale, voff);
+        if (do_clamp) {
+            v = tm_avx2_clamp_ps(v, vlo, vhi);
+        }
+        vals[m] = v;
+    }
+    tm_avx2_sort_8wide(vals, n_mem);
+    int32_t i10, i50, i90;
+    mid_percentile_indices(n_mem, &i10, &i50, &i90);
+    *out_p10 = vals[i10];
+    *out_p50 = vals[i50];
+    *out_p90 = vals[i90];
+}
+#endif
+
 int tm_ifs_mid_parse_step(
     TmContext* ctx,
     int32_t step_hours,
@@ -101,7 +189,7 @@ int tm_ifs_mid_parse_step(
         return TM_ERR_MISSING_PARAM;
     }
 
-    const int32_t* active_idx = ctx->active_indices;
+    const int32_t* active_idx = (ctx->active_indices && ctx->n_active > 0) ? ctx->active_indices : NULL;
     float* buf_a = ctx->tp_ens;
     float* buf_b = ctx->ens_buf_b;
     double decode_ms = 0.0;
@@ -122,8 +210,51 @@ int tm_ifs_mid_parse_step(
 
     double tc0 = omp_get_wtime();
     int32_t n_thermo = (n_2d > 0 && n_2d < n_2t) ? n_2d : n_2t;
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    const int32_t vec_count = out_count & ~7;
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < vec_count; p += 8) {
+        for (int j = 0; j < 8; ++j) {
+            int32_t gidx = active_idx ? active_idx[p + j] : (p + j);
+            int32_t y = gidx / n_lon;
+            int32_t x = gidx - y * n_lon;
+            out_points[p + j].latitude = ctx->lat_table[y];
+            out_points[p + j].longitude = ctx->lon_table[x];
+            out_points[p + j].probability_of_instability = tm_mid_f32_to_f16(0.0f);
+        }
+
+        __m256 t_vals[TM_MID_MAX_MEMBERS];
+        __m256 rh_vals[TM_MID_MAX_MEMBERS];
+        const __m256 v_k2c = _mm256_set1_ps(273.15f);
+        const __m256 v_rh70 = _mm256_set1_ps(70.0f);
+        for (int32_t m = 0; m < n_thermo; ++m) {
+            size_t moff = (size_t)m * (size_t)n_pts;
+            __m256 tc = _mm256_sub_ps(mid_load_8_f32(buf_a + moff, active_idx, p), v_k2c);
+            t_vals[m] = tc;
+            if (n_2d > 0) {
+                __m256 dc = _mm256_sub_ps(mid_load_8_f32(buf_b + moff, active_idx, p), v_k2c);
+                rh_vals[m] = tm_avx2_calc_rh_magnus(tc, dc);
+            } else {
+                rh_vals[m] = v_rh70;
+            }
+        }
+        tm_avx2_sort_8wide(t_vals, n_thermo);
+        tm_avx2_sort_8wide(rh_vals, n_thermo);
+        int32_t i10, i50, i90;
+        mid_percentile_indices(n_thermo, &i10, &i50, &i90);
+
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, temperature_p10), t_vals[i10]);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, temperature), t_vals[i50]);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, temperature_p90), t_vals[i90]);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, relative_humidity_p10), rh_vals[i10]);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, relative_humidity), rh_vals[i50]);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, relative_humidity_p90), rh_vals[i90]);
+    }
+    for (int32_t p = vec_count; p < out_count; ++p) {
+#else
     #pragma omp parallel for schedule(static)
     for (int32_t p = 0; p < out_count; ++p) {
+#endif
         int32_t gidx = active_idx ? active_idx[p] : p;
         int32_t y = gidx / n_lon;
         int32_t x = gidx - y * n_lon;
@@ -175,8 +306,57 @@ int tm_ifs_mid_parse_step(
 
     tc0 = omp_get_wtime();
     int32_t n_wind = (n_u < n_v) ? n_u : n_v;
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < vec_count; p += 8) {
+        __m256 wsp10 = _mm256_setzero_ps(), wsp50 = _mm256_setzero_ps(), wsp90 = _mm256_setzero_ps(), wdir = _mm256_setzero_ps();
+        if (n_wind > 0) {
+            __m256 ws_vals[TM_MID_MAX_MEMBERS];
+            __m256 u_vals[TM_MID_MAX_MEMBERS];
+            __m256 v_vals[TM_MID_MAX_MEMBERS];
+            for (int32_t m = 0; m < n_wind; ++m) {
+                size_t moff = (size_t)m * (size_t)n_pts;
+                __m256 u = mid_load_8_f32(buf_a + moff, active_idx, p);
+                __m256 v = mid_load_8_f32(buf_b + moff, active_idx, p);
+                u_vals[m] = u;
+                v_vals[m] = v;
+                ws_vals[m] = _mm256_sqrt_ps(_mm256_fmadd_ps(u, u, _mm256_mul_ps(v, v)));
+            }
+            tm_avx2_sort_8wide(ws_vals, n_wind);
+            tm_avx2_sort_8wide(u_vals, n_wind);
+            tm_avx2_sort_8wide(v_vals, n_wind);
+            int32_t i10, i50, i90;
+            mid_percentile_indices(n_wind, &i10, &i50, &i90);
+            wsp10 = ws_vals[i10];
+            wsp50 = ws_vals[i50];
+            wsp90 = ws_vals[i90];
+            __m256 unused_ws;
+            tm_avx2_calc_wind(u_vals[i50], v_vals[i50], &unused_ws, &wdir);
+        }
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, wind_speed_p10), wsp10);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, wind_speed), wsp50);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, wind_speed_p90), wsp90);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, wind_direction), wdir);
+
+        __m256 tp10 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, temperature_p10));
+        __m256 tp50 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, temperature));
+        __m256 tp90 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, temperature_p90));
+        __m256 rhp10 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, relative_humidity_p10));
+        __m256 rhp50 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, relative_humidity));
+        __m256 rhp90 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, relative_humidity_p90));
+
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, apparent_temperature_p10),
+                        tm_avx2_calc_apparent_temp(tp10, rhp10, wsp90));
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, apparent_temperature),
+                        tm_avx2_calc_apparent_temp(tp50, rhp50, wsp50));
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, apparent_temperature_p90),
+                        tm_avx2_calc_apparent_temp(tp90, rhp90, wsp10));
+    }
+    for (int32_t p = vec_count; p < out_count; ++p) {
+#else
     #pragma omp parallel for schedule(static)
     for (int32_t p = 0; p < out_count; ++p) {
+#endif
         int32_t gidx = active_idx ? active_idx[p] : p;
         float wsp10 = 0.0f, wsp50 = 0.0f, wsp90 = 0.0f, wdir = 0.0f;
         if (n_wind > 0) {
@@ -225,8 +405,22 @@ int tm_ifs_mid_parse_step(
         if (rc != TM_OK) { tm_ifs_mid_free_index(&idx); return rc; }
     }
     tc0 = omp_get_wtime();
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < vec_count; p += 8) {
+        __m256 p10 = _mm256_set1_ps(1013.25f), p50 = _mm256_set1_ps(1013.25f), p90 = _mm256_set1_ps(1013.25f);
+        if (n_msl > 0) {
+            compute_percentiles_8pts_avx2(buf_a, n_msl, n_pts, active_idx, p, 0.01f, 0.0f, 0.0f, 0.0f, 0, &p10, &p50, &p90);
+        }
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, pressure_p10), p10);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, pressure), p50);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, pressure_p90), p90);
+    }
+    for (int32_t p = vec_count; p < out_count; ++p) {
+#else
     #pragma omp parallel for schedule(static)
     for (int32_t p = 0; p < out_count; ++p) {
+#endif
         float p10 = 1013.25f, p50 = 1013.25f, p90 = 1013.25f;
         if (n_msl > 0) {
             int32_t gidx = active_idx ? active_idx[p] : p;
@@ -245,8 +439,26 @@ int tm_ifs_mid_parse_step(
         if (rc != TM_OK) { tm_ifs_mid_free_index(&idx); return rc; }
     }
     tc0 = omp_get_wtime();
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < vec_count; p += 8) {
+        __m256 p10, p50, p90;
+        if (n_fg > 0) {
+            compute_percentiles_8pts_avx2(buf_a, n_fg, n_pts, active_idx, p, 1.0f, 0.0f, 0.0f, 200.0f, 1, &p10, &p50, &p90);
+        } else {
+            p10 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, wind_speed_p10));
+            p50 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, wind_speed));
+            p90 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, wind_speed_p90));
+        }
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, wind_gust_speed_p10), p10);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, wind_gust_speed), p50);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, wind_gust_speed_p90), p90);
+    }
+    for (int32_t p = vec_count; p < out_count; ++p) {
+#else
     #pragma omp parallel for schedule(static)
     for (int32_t p = 0; p < out_count; ++p) {
+#endif
         float p10 = 0.0f, p50 = 0.0f, p90 = 0.0f;
         if (n_fg > 0) {
             int32_t gidx = active_idx ? active_idx[p] : p;
@@ -280,8 +492,22 @@ int tm_ifs_mid_parse_step(
             tcc_scale = 100.0f;
         }
     }
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < vec_count; p += 8) {
+        __m256 p10 = _mm256_setzero_ps(), p50 = _mm256_setzero_ps(), p90 = _mm256_setzero_ps();
+        if (n_tcc > 0) {
+            compute_percentiles_8pts_avx2(buf_a, n_tcc, n_pts, active_idx, p, tcc_scale, 0.0f, 0.0f, 100.0f, 1, &p10, &p50, &p90);
+        }
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_cloud_cover_p10), p10);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_cloud_cover), p50);
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_cloud_cover_p90), p90);
+    }
+    for (int32_t p = vec_count; p < out_count; ++p) {
+#else
     #pragma omp parallel for schedule(static)
     for (int32_t p = 0; p < out_count; ++p) {
+#endif
         float p10 = 0.0f, p50 = 0.0f, p90 = 0.0f;
         if (n_tcc > 0) {
             int32_t gidx = active_idx ? active_idx[p] : p;
@@ -303,8 +529,54 @@ int tm_ifs_mid_parse_step(
     }
     tc0 = omp_get_wtime();
     const int has_prev_sf = ctx->has_prev_sf_ens;
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    const float decum_scale = (dt_hours > 0.0f) ? (3000.0f / dt_hours) : 0.0f;
+    const __m256 v_decum_scale = _mm256_set1_ps(decum_scale);
+    const __m256 v_zero = _mm256_setzero_ps();
+
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < vec_count; p += 8) {
+        __m256 sf_med = v_zero;
+        if (n_sf > 0) {
+            __m256 sf_vals[TM_MID_MAX_MEMBERS];
+            int is_contig = (!active_idx) || (active_idx[p + 7] - active_idx[p] == 7);
+            int32_t base_g = active_idx ? active_idx[p] : p;
+            for (int32_t m = 0; m < n_sf; ++m) {
+                size_t moff = (size_t)m * (size_t)n_pts;
+                __m256 curr_m = mid_load_8_f32(buf_a + moff, active_idx, p);
+                __m256 prev_m = v_zero;
+                uint16_t* prev_ptr = ctx->prev_sf_ens + moff;
+                if (has_prev_sf) {
+                    __m128i hp;
+                    if (is_contig) {
+                        hp = _mm_loadu_si128((const __m128i*)(prev_ptr + base_g));
+                    } else {
+                        uint16_t tmp_h[8];
+                        for (int j = 0; j < 8; ++j) tmp_h[j] = prev_ptr[active_idx[p + j]];
+                        hp = _mm_loadu_si128((const __m128i*)tmp_h);
+                    }
+                    prev_m = _mm256_cvtph_ps(hp);
+                }
+                __m128i hc = _mm256_cvtps_ph(curr_m, 0);
+                if (is_contig) {
+                    _mm_storeu_si128((__m128i*)(prev_ptr + base_g), hc);
+                } else {
+                    uint16_t tmp_h[8];
+                    _mm_storeu_si128((__m128i*)tmp_h, hc);
+                    for (int j = 0; j < 8; ++j) prev_ptr[active_idx[p + j]] = tmp_h[j];
+                }
+                sf_vals[m] = _mm256_max_ps(v_zero, _mm256_mul_ps(_mm256_sub_ps(curr_m, prev_m), v_decum_scale));
+            }
+            tm_avx2_sort_8wide(sf_vals, n_sf);
+            sf_med = tm_avx2_round_precip_ps(sf_vals[n_sf / 2]);
+        }
+        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, snow_precipitation), sf_med);
+    }
+    for (int32_t p = vec_count; p < out_count; ++p) {
+#else
     #pragma omp parallel for schedule(static)
     for (int32_t p = 0; p < out_count; ++p) {
+#endif
         float sf_med = 0.0f;
         if (n_sf > 0) {
             int32_t gidx = active_idx ? active_idx[p] : p;
@@ -341,6 +613,160 @@ int tm_ifs_mid_parse_step(
         TmMidStatsAccum l_acc;
         tm_mid_stats_init(&l_acc);
 
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+        __m256 v_t_min = _mm256_set1_ps(1e9f);
+        __m256 v_t_max = _mm256_set1_ps(-1e9f);
+        __m256 v_pop_max = _mm256_setzero_ps();
+        __m256 v_p90_max = _mm256_setzero_ps();
+        const __m256 v_wet_thr = _mm256_set1_ps(0.1f);
+        const __m256 v_pop_scale = _mm256_set1_ps((n_tp > 0) ? (100.0f / (float)n_tp) : 0.0f);
+
+        #pragma omp for schedule(static)
+        for (int32_t p = 0; p < vec_count; p += 8) {
+            __m256 pop = v_zero, tp10 = v_zero, tp50 = v_zero, tp90 = v_zero;
+            if (n_tp > 0) {
+                __m256 tp_vals[TM_MID_MAX_MEMBERS];
+                __m256i wet_cnt = _mm256_setzero_si256();
+                int is_contig = (!active_idx) || (active_idx[p + 7] - active_idx[p] == 7);
+                int32_t base_g = active_idx ? active_idx[p] : p;
+                for (int32_t m = 0; m < n_tp; ++m) {
+                    size_t moff = (size_t)m * (size_t)n_pts;
+                    __m256 curr_m = mid_load_8_f32(buf_a + moff, active_idx, p);
+                    __m256 prev_m = v_zero;
+                    uint16_t* prev_ptr = ctx->prev_tp_ens + moff;
+                    if (has_prev_tp) {
+                        __m128i hp;
+                        if (is_contig) {
+                            hp = _mm_loadu_si128((const __m128i*)(prev_ptr + base_g));
+                        } else {
+                            uint16_t tmp_h[8];
+                            for (int j = 0; j < 8; ++j) tmp_h[j] = prev_ptr[active_idx[p + j]];
+                            hp = _mm_loadu_si128((const __m128i*)tmp_h);
+                        }
+                        prev_m = _mm256_cvtph_ps(hp);
+                    }
+                    __m128i hc = _mm256_cvtps_ph(curr_m, 0);
+                    if (is_contig) {
+                        _mm_storeu_si128((__m128i*)(prev_ptr + base_g), hc);
+                    } else {
+                        uint16_t tmp_h[8];
+                        _mm_storeu_si128((__m128i*)tmp_h, hc);
+                        for (int j = 0; j < 8; ++j) prev_ptr[active_idx[p + j]] = tmp_h[j];
+                    }
+                    __m256 mm_3h = _mm256_max_ps(v_zero, _mm256_mul_ps(_mm256_sub_ps(curr_m, prev_m), v_decum_scale));
+                    wet_cnt = _mm256_sub_epi32(wet_cnt, _mm256_castps_si256(_mm256_cmp_ps(mm_3h, v_wet_thr, _CMP_GT_OQ)));
+                    tp_vals[m] = mm_3h;
+                }
+                pop = _mm256_mul_ps(_mm256_cvtepi32_ps(wet_cnt), v_pop_scale);
+                tm_avx2_sort_8wide(tp_vals, n_tp);
+                int32_t i10, i50, i90;
+                mid_percentile_indices(n_tp, &i10, &i50, &i90);
+                tp10 = tm_avx2_round_precip_ps(tp_vals[i10]);
+                tp50 = tm_avx2_round_precip_ps(tp_vals[i50]);
+                tp90 = tm_avx2_round_precip_ps(tp_vals[i90]);
+            }
+
+            mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, probability_of_precip), pop);
+            mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_precipitation_p10), tp10);
+            mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_precipitation), tp50);
+            mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_precipitation_p90), tp90);
+
+            __m256 t_med = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, temperature));
+            __m256 tcc_med = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_cloud_cover));
+            __m256 sf_med = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, snow_precipitation));
+            __m256 sf_gt = _mm256_cmp_ps(sf_med, tp50, _CMP_GT_OQ);
+            __m256 sf_snap = _mm256_and_ps(
+                _mm256_cmp_ps(t_med, v_zero, _CMP_LE_OQ),
+                _mm256_cmp_ps(sf_med, _mm256_mul_ps(tp50, _mm256_set1_ps(0.85f)), _CMP_GE_OQ)
+            );
+            __m256 sf_adj = _mm256_or_ps(sf_gt, sf_snap);
+            if (_mm256_movemask_ps(sf_adj) != 0) {
+                sf_med = _mm256_blendv_ps(sf_med, tp50, sf_adj);
+                mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, snow_precipitation), sf_med);
+            }
+
+            __m256 pop_f16 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, probability_of_precip));
+            __m256 tp50_f16 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_precipitation));
+            __m256 tp90_f16 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_precipitation_p90));
+            __m256 sf_f16 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, snow_precipitation));
+
+            __m256i wmo_v = tm_avx2_wmo_mid_ifs(pop_f16, tp50_f16, sf_f16, t_med, tcc_med);
+            __attribute__((aligned(32))) int32_t a_wmo[8];
+            _mm256_store_si256((__m256i*)a_wmo, wmo_v);
+            for (int j = 0; j < 8; ++j) {
+                int32_t wc = a_wmo[j];
+                out_points[p + j].wmo_int = (int16_t)wc;
+                if (wc >= 0 && wc < 64) {
+                    l_acc.wmo_lo |= (1ULL << wc);
+                } else if (wc >= 64 && wc < 128) {
+                    l_acc.wmo_hi |= (1ULL << (wc - 64));
+                }
+            }
+
+            v_t_min = _mm256_min_ps(t_med, v_t_min);
+            v_t_max = _mm256_max_ps(t_med, v_t_max);
+            v_pop_max = _mm256_max_ps(pop, v_pop_max);
+            v_p90_max = _mm256_max_ps(tp90_f16, v_p90_max);
+        }
+
+        float h_tmin = tm_avx2_hmin_ps(v_t_min);
+        float h_tmax = tm_avx2_hmax_ps(v_t_max);
+        float h_popm = tm_avx2_hmax_ps(v_pop_max);
+        float h_p90m = tm_avx2_hmax_ps(v_p90_max);
+        if (h_tmin < l_acc.t_min) l_acc.t_min = h_tmin;
+        if (h_tmax > l_acc.t_max) l_acc.t_max = h_tmax;
+        if (h_popm > l_acc.pop_max) l_acc.pop_max = h_popm;
+        if (h_p90m > l_acc.p90_precip_max) l_acc.p90_precip_max = h_p90m;
+
+        #pragma omp single
+        {
+            for (int32_t p = vec_count; p < out_count; ++p) {
+                float pop = 0.0f, tp10 = 0.0f, tp50 = 0.0f, tp90 = 0.0f;
+                if (n_tp > 0) {
+                    int32_t gidx = active_idx ? active_idx[p] : p;
+                    float tp_vals[TM_MID_MAX_MEMBERS];
+                    int32_t wet_count = 0;
+                    for (int32_t m = 0; m < n_tp; ++m) {
+                        size_t off = (size_t)m * (size_t)n_pts + (size_t)gidx;
+                        float curr_m = buf_a[off];
+                        float prev_m = has_prev_tp ? tm_mid_f16_to_f32(ctx->prev_tp_ens[off]) : 0.0f;
+                        ctx->prev_tp_ens[off] = tm_mid_f32_to_f16(curr_m);
+                        float mm_h = tm_decumulate_mm_per_h(curr_m, prev_m, has_prev_tp, dt_hours);
+                        float mm_3h = mm_h * 3.0f;
+                        if (mm_3h > 0.1f) {
+                            wet_count++;
+                        }
+                        tp_vals[m] = mm_3h;
+                    }
+                    pop = ((float)wet_count / (float)n_tp) * 100.0f;
+                    tm_ens_percentiles_p10_p50_p90(tp_vals, n_tp, &tp10, &tp50, &tp90);
+                    tp10 = tm_mid_round_precip(tp10);
+                    tp50 = tm_mid_round_precip(tp50);
+                    tp90 = tm_mid_round_precip(tp90);
+                }
+                out_points[p].probability_of_precip = tm_mid_f32_to_f16(pop);
+                out_points[p].total_precipitation_p10 = tm_mid_f32_to_f16(tp10);
+                out_points[p].total_precipitation = tm_mid_f32_to_f16(tp50);
+                out_points[p].total_precipitation_p90 = tm_mid_f32_to_f16(tp90);
+
+                float t_med = tm_mid_f16_to_f32(out_points[p].temperature);
+                float tcc_med = tm_mid_f16_to_f32(out_points[p].total_cloud_cover);
+                float sf_med = tm_mid_f16_to_f32(out_points[p].snow_precipitation);
+                if (sf_med > tp50 || (t_med <= 0.0f && sf_med >= 0.85f * tp50)) {
+                    sf_med = tp50;
+                    out_points[p].snow_precipitation = tm_mid_f32_to_f16(sf_med);
+                }
+                float pop_f = tm_mid_f16_to_f32(out_points[p].probability_of_precip);
+                float tp50_f = tm_mid_f16_to_f32(out_points[p].total_precipitation);
+                float tp90_f = tm_mid_f16_to_f32(out_points[p].total_precipitation_p90);
+                float sf_f = tm_mid_f16_to_f32(out_points[p].snow_precipitation);
+                int16_t wmo = tm_wmo_mid_ifs(pop_f, tp50_f, sf_f, t_med, tcc_med, 0, 0.0f, 0.0f, 0.0f);
+                out_points[p].wmo_int = wmo;
+
+                tm_mid_stats_update(&l_acc, t_med, pop, tp90_f, wmo);
+            }
+        }
+#else
         #pragma omp for schedule(static)
         for (int32_t p = 0; p < out_count; ++p) {
             float pop = 0.0f, tp10 = 0.0f, tp50 = 0.0f, tp90 = 0.0f;
@@ -374,7 +800,7 @@ int tm_ifs_mid_parse_step(
             float t_med = tm_mid_f16_to_f32(out_points[p].temperature);
             float tcc_med = tm_mid_f16_to_f32(out_points[p].total_cloud_cover);
             float sf_med = tm_mid_f16_to_f32(out_points[p].snow_precipitation);
-            if (sf_med > tp50) {
+            if (sf_med > tp50 || (t_med <= 0.0f && sf_med >= 0.85f * tp50)) {
                 sf_med = tp50;
                 out_points[p].snow_precipitation = tm_mid_f32_to_f16(sf_med);
             }
@@ -383,6 +809,7 @@ int tm_ifs_mid_parse_step(
 
             tm_mid_stats_update(&l_acc, t_med, pop, tp90, wmo);
         }
+#endif
 
         #pragma omp critical
         {
@@ -418,4 +845,3 @@ int tm_ifs_mid_parse_step(
     tm_ifs_mid_free_index(&idx);
     return TM_OK;
 }
-

@@ -43,8 +43,13 @@ static int ensure_mid_ctx_grid(TmContext* ctx, const TmGribSpan* span) {
     }
 
     double dlon = 360.0 / (double)gm.n_lon;
+    const double inv360 = 1.0 / 360.0;
     for (int32_t x = 0; x < ctx->n_lon; ++x) {
-        double lon_v = fmod(gm.lon_first + (double)x * dlon + 180.0, 360.0);
+        double val = gm.lon_first + (double)x * dlon + 180.0;
+        double lon_v = val - 360.0 * floor(val * inv360);
+        if (lon_v >= 360.0) {
+            lon_v -= 360.0;
+        }
         if (lon_v < 0.0) {
             lon_v += 360.0;
         }
