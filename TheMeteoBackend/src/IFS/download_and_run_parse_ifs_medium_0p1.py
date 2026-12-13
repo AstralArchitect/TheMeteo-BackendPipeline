@@ -29,6 +29,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.c_bridge.mid_term import MID_TERM_POINT_DTYPE, create_mid_term_parser
+from src.c_bridge.serializer import MediumBinStream
 from src.download_scripts.download_ifs import (
     DEFAULT_MAX_RETRIES,
     FAST_STRIPED_MIRRORS,
@@ -55,6 +56,8 @@ def download_and_parse_ifs_medium_0p1(
     prefetch: int = 2,
     keep_grib: bool = False,
     force_download: bool = False,
+    direct_bin_path: Optional[Path] = None,
+    stream_to_bin: bool = True,
 ) -> Path:
     t_start = time.perf_counter()
 
@@ -95,13 +98,36 @@ def download_and_parse_ifs_medium_0p1(
 
     out_npy = run_out_dir / "data_mid_raw.npy"
     out_meta = run_out_dir / "metadata.json"
+    target_bin = Path(direct_bin_path) if direct_bin_path is not None else (ram_base / "ifs_medium_term_0p1.bin")
+    hour_offsets = [int(s + run_hour) for s in target_3h_steps]
 
-    arr_out = np.lib.format.open_memmap(
-        str(out_npy),
-        mode="w+",
-        dtype=MID_TERM_POINT_DTYPE,
-        shape=(n_steps, n_points),
-    )
+    arr_out: Optional[np.memmap] = None
+    step_buf: Optional[np.ndarray] = None
+    bin_stream: Optional[MediumBinStream] = None
+    stream_res: Optional[Dict[str, Any]] = None
+
+    if stream_to_bin:
+        step_buf = np.empty(n_points, dtype=MID_TERM_POINT_DTYPE)
+        bin_stream = MediumBinStream(
+            target_bin,
+            n_points=n_points,
+            reference_00z_ts=reference_00z_ts,
+            target_steps=target_3h_steps,
+            hour_offsets=hour_offsets,
+            n_threads=c_threads,
+        )
+        print(
+            f"⚡ Streaming direct dans .bin active : {target_bin} "
+            f"({bin_stream.layout['total_bytes'] / (1024**3):.2f} Go, zero data_mid_raw.npy)",
+            flush=True,
+        )
+    else:
+        arr_out = np.lib.format.open_memmap(
+            str(out_npy),
+            mode="w+",
+            dtype=MID_TERM_POINT_DTYPE,
+            shape=(n_steps, n_points),
+        )
 
     logger = logging.getLogger("ifs_mid_0p1_dl")
     controller = AdaptiveBandwidthController(
@@ -252,8 +278,14 @@ def download_and_parse_ifs_medium_0p1(
 
                     dt_h = float(s - prev_s) if prev_s is not None else 3.0
                     prev_s = s
-                    _, st = parser.parse_step(s, dt_h, {"enfo": enfo_buf}, out=arr_out[target_idx])
-                    del enfo_buf
+                    if bin_stream is not None and step_buf is not None:
+                        _, st = parser.parse_step(s, dt_h, {"enfo": enfo_buf}, out=step_buf)
+                        del enfo_buf
+                        bin_stream.push_step(s, step_buf)
+                    else:
+                        assert arr_out is not None
+                        _, st = parser.parse_step(s, dt_h, {"enfo": enfo_buf}, out=arr_out[target_idx])
+                        del enfo_buf
 
                     t_c_sum += st["total_ms"] / 1000.0
                     step_timings.append({
@@ -275,10 +307,16 @@ def download_and_parse_ifs_medium_0p1(
                     )
             except Exception:
                 abort_event.set()
+                if bin_stream is not None:
+                    bin_stream.abort()
                 raise
 
-    arr_out.flush()
-    del arr_out
+    if bin_stream is not None:
+        stream_res = bin_stream.finish()
+        del step_buf
+    elif arr_out is not None:
+        arr_out.flush()
+        del arr_out
 
     if not keep_grib:
         try:
@@ -306,16 +344,23 @@ def download_and_parse_ifs_medium_0p1(
         "total_dl_gb": total_dl_bytes / (1024.0 ** 3),
         "c_parse_s": t_c_sum,
         "wall_s": time.perf_counter() - t_start,
+        "streamed_bin": bool(stream_res is not None),
     }
+    if stream_res is not None:
+        meta_dict["bin_path"] = str(target_bin)
+        meta_dict["point_byte_size"] = int(stream_res["point_byte_size"])
+        meta_dict["total_file_size_bytes"] = int(stream_res["total_bytes"])
+        meta_dict["stream_write_s"] = float(stream_res["elapsed_ms"]) / 1000.0
     if use_interm_fallback and base_ymd is not None and base_run is not None:
         meta_dict["fallback_parent_run"] = f"{base_ymd}_{base_run:02d}z"
     with open(out_meta, "w", encoding="utf-8") as f:
         json.dump(meta_dict, f, indent=2, ensure_ascii=False)
 
     wall_s = time.perf_counter() - t_start
+    dest_label = str(target_bin) if stream_res is not None else str(out_npy)
     print(
         f"✓ Parsing IFS Moyen Terme 0.1° termine en {wall_s:.2f}s "
-        f"(Volume={total_dl_bytes/(1024**3):.2f} Go | Parse C={t_c_sum:.2f}s) -> {out_npy}",
+        f"(Volume={total_dl_bytes/(1024**3):.2f} Go | Parse C={t_c_sum:.2f}s) -> {dest_label}",
         flush=True,
     )
     return run_out_dir
@@ -334,6 +379,8 @@ def main() -> int:
     ap.add_argument("--prefetch", type=int, default=2)
     ap.add_argument("--keep-grib", action="store_true")
     ap.add_argument("--force-download", action="store_true")
+    ap.add_argument("--output-bin", type=str, default=None)
+    ap.add_argument("--write-raw-npy", action="store_true", help="Desactive le streaming .bin et ecrit data_mid_raw.npy")
     args = ap.parse_args()
 
     download_and_parse_ifs_medium_0p1(
@@ -348,6 +395,8 @@ def main() -> int:
         prefetch=args.prefetch,
         keep_grib=args.keep_grib,
         force_download=args.force_download,
+        direct_bin_path=Path(args.output_bin) if args.output_bin else None,
+        stream_to_bin=not args.write_raw_npy,
     )
     return 0
 

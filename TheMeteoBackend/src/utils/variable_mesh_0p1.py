@@ -1,40 +1,47 @@
 #!/usr/bin/env python3
 """
-Generateur de masque maillage variable pour ECMWF IFS 0.1° (Terres + Iles en 0.1° / Oceans en 0.5°) :
+Generateur de masque maillage variable pour ECMWF IFS 0.1° (Zones habitees + Iles en 0.1° / Reste en 0.5°) :
   - Grille tuilee 1° x 1° (180 x 360 = 64 800 tuiles)
-  - Tuile HR (bit=1) : 10 x 10 = 100 points natifs 0.1° (terres, cotes, iles, archipels)
-  - Tuile LR (bit=0) :  2 x  2 =   4 points natifs 0.1° (grand large pur, pas de 0.5°)
-  - Protection stricte des iles via 3 sources :
-      1. Masque LSM natif 0p1 ECMWF (dilate de +-1 maille 0.1°)
-      2. Sommets cotiers de globe_web/static/coastlines.json
-      3. Liste de garde explicite d'iles et micro-atolls isoles (ISLAND_GUARD_COORDS)
+  - Tuile HR (bit=1) : 10 x 10 = 100 points natifs 0.1° (villes, zones habitees, cotes, iles, archipels)
+  - Tuile LR (bit=0) :  2 x  2 =   4 points natifs 0.1° (oceans, Antarctique, deserts/glaciers inhabites)
+  - Protection stricte des zones habitees et iles via 3 sources :
+      1. GeoNames cities500 (~238k lieux peuples mondiaux) + halo terrestre 0.40° filtre sur LSM ECMWF
+      2. Comblement des poches terrestres enclavees (massifs montagneux, vallees)
+      3. Liste de garde explicite d'iles, micro-atolls et avant-postes arctiques/austraux (ISLAND_GUARD_COORDS)
 """
 
 import argparse
 import base64
 import json
+import math
+import re
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import eccodes
 import numpy as np
 import requests
 
 try:
-    from src.utils.rounding import round_half_up_int
+    from src.utils.rounding import round_half_up_int, round_half_up_scalar
 except ImportError:
     try:
-        from utils.rounding import round_half_up_int
+        from utils.rounding import round_half_up_int, round_half_up_scalar
     except ImportError:
-        from .rounding import round_half_up_int
+        from .rounding import round_half_up_int, round_half_up_scalar
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 BACKEND_ROOT = PROJECT_ROOT / "TheMeteoBackend"
 DEFAULT_CACHE_PATH = BACKEND_ROOT / "data" / "ifs_0p1_mesh_mask.npz"
+DEFAULT_GEONAMES_CACHE = BACKEND_ROOT / "data" / "geonames_cities500.zip"
 DEFAULT_COASTLINES_PATH = PROJECT_ROOT / "globe_web" / "static" / "coastlines.json"
 DEFAULT_PLOT_PATH = PROJECT_ROOT / "poc_ifs_0p1_c" / "ifs_0p1_variable_mesh_plot.png"
+
+MESH_SCHEMA_VERSION = 2
+GEONAMES_CITIES500_URL = "https://download.geonames.org/export/dump/cities500.zip"
 
 N_LAT_GRID = 1801
 N_LON_GRID = 3600
@@ -121,11 +128,28 @@ ISLAND_GUARD_COORDS: List[Tuple[str, float, float]] = [
     ("Fernando de Noronha", -3.85, -32.42),
     ("Malouines (Stanley)", -51.70, -57.85),
     ("Georgie du Sud", -54.28, -36.51),
-    # Atlantique Nord & Arctique
+    # Atlantique Nord & Arctique & Avant-postes < 500 hab
     ("Torshavn (Feroe)", 62.01, -6.77),
     ("Reykjavik (Islande)", 64.14, -21.94),
+    ("Vik i Myrdal (Islande)", 63.42, -19.01),
+    ("Kirkjubaejarklaustur (Islande)", 63.79, -18.06),
+    ("Hofn (Islande)", 64.25, -15.21),
     ("Jan Mayen", 70.98, -8.49),
     ("Svalbard (Longyearbyen)", 78.22, 15.65),
+    ("Ittoqqortoormiit (Groenland)", 70.49, -21.96),
+    ("Qaanaaq (Groenland)", 77.47, -69.23),
+    ("Upernavik (Groenland)", 72.79, -56.15),
+    ("Tasiilaq (Groenland)", 65.61, -37.64),
+    ("Resolute (Nunavut)", 74.70, -94.83),
+    ("Grise Fiord (Nunavut)", 76.42, -82.89),
+    ("Pond Inlet (Nunavut)", 72.70, -77.96),
+    ("Dikson (Arctique)", 73.51, 80.52),
+    ("Khatanga (Siberie)", 71.98, 102.47),
+    ("Shetland (Lerwick)", 60.15, -1.15),
+    ("Orkney (Kirkwall)", 58.98, -2.96),
+    ("Stornoway (Hebrides)", 58.21, -6.39),
+    ("Lord Howe Island", -31.55, 159.08),
+    ("Norfolk Island", -29.04, 167.95),
     ("Madagascar (Antananarivo)", -18.88, 47.51),
     ("Paris", 48.85, 2.35),
     ("Point Nemo (Ocean pur)", -48.87, -123.39),
@@ -184,54 +208,100 @@ def _fetch_ecmwf_0p1_lsm() -> np.ndarray:
     raise RuntimeError("Impossible de recuperer le masque LSM 0p1 depuis les miroirs ECMWF.")
 
 
-def _mark_lat_lon_on_tiles(tile_mask: np.ndarray, lat: float, lon: float, pad_deg: float = 0.25) -> None:
-    """Marque la tuile 1°x1° (et ses voisines si proche d'un bord) comme Haute Resolution."""
-    for dlat in (-pad_deg, 0.0, pad_deg):
-        la = max(-89.99, min(89.99, lat + dlat))
-        ty = min(N_TILES_Y - 1, max(0, int(np.floor(90.0 - la))))
-        for dlon in (-pad_deg, 0.0, pad_deg):
-            lo = ((lon + dlon + 180.0) % 360.0) - 180.0
-            tx = min(N_TILES_X - 1, max(0, int(np.floor(lo + 180.0))))
-            tile_mask[ty, tx] = 1
+def _load_geonames_cities500(
+    cache_path: Path = DEFAULT_GEONAMES_CACHE,
+) -> List[Tuple[float, float]]:
+    """Charge toutes les localites peuplees (>= 500 hab) depuis GeoNames cities500.zip."""
+    if not cache_path.exists() or cache_path.stat().st_size == 0:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"📥 [Maillage 0.1°] Telechargement GeoNames cities500 -> {cache_path}...", flush=True)
+        r = requests.get(GEONAMES_CITIES500_URL, timeout=60)
+        r.raise_for_status()
+        with tempfile.NamedTemporaryFile(dir=cache_path.parent, delete=False, suffix=".tmp") as tf:
+            tf.write(r.content)
+            tmp_path = Path(tf.name)
+        tmp_path.replace(cache_path)
+
+    coords: List[Tuple[float, float]] = []
+    with zipfile.ZipFile(cache_path, "r") as zf:
+        with zf.open("cities500.txt") as f:
+            for raw_line in f:
+                parts = raw_line.decode("utf-8").split("\t")
+                if len(parts) < 15:
+                    continue
+                coords.append((float(parts[4]), float(parts[5])))
+
+    if not coords:
+        raise RuntimeError(f"Aucune localite extraite de {cache_path}")
+    return coords
+
+
+def _mark_coords_on_tiles(coords: Iterable[Tuple[float, float]], pad_deg: float = 0.0) -> np.ndarray:
+    """Retourne un masque booleen (180, 360) des tuiles 1°x1° touchees par les coordonnees."""
+    mask = np.zeros((N_TILES_Y, N_TILES_X), dtype=bool)
+    offsets = (0.0,) if pad_deg <= 0.0 else (-pad_deg, 0.0, pad_deg)
+    for lat, lon in coords:
+        for dlat in offsets:
+            la = max(-89.99, min(89.99, lat + dlat))
+            ty = min(N_TILES_Y - 1, max(0, int(np.floor(90.0 - la))))
+            for dlon in offsets:
+                lo = ((lon + dlon + 180.0) % 360.0) - 180.0
+                tx = min(N_TILES_X - 1, max(0, int(np.floor(lo + 180.0))))
+                mask[ty, tx] = True
+    return mask
+
+
+def _fill_enclosed_land_holes(
+    mask: np.ndarray,
+    land_mask: np.ndarray,
+    min_neighbors: int = 3,
+    iterations: int = 2,
+) -> np.ndarray:
+    """Comble les tuiles terrestres enclavees (ex: massifs montagneux) entourees de >= min_neighbors tuiles HR."""
+    out = mask.copy()
+    for _ in range(iterations):
+        up = np.roll(out, 1, axis=0).astype(np.int32)
+        up[0, :] = 0
+        down = np.roll(out, -1, axis=0).astype(np.int32)
+        down[-1, :] = 0
+        left = np.roll(out, 1, axis=1).astype(np.int32)
+        right = np.roll(out, -1, axis=1).astype(np.int32)
+        nb = up + down + left + right
+        out |= (nb >= min_neighbors) & land_mask
+    return out
 
 
 def build_variable_mesh_0p1(
     cache_path: Path = DEFAULT_CACHE_PATH,
     coastlines_path: Path = DEFAULT_COASTLINES_PATH,
+    geonames_cache: Path = DEFAULT_GEONAMES_CACHE,
 ) -> Dict[str, Any]:
-    """Construit le masque maillage variable 1°x1° et le sauvegarde en cache .npz."""
+    """Construit le masque maillage variable 1°x1° (v2 zones habitees + iles) et le sauvegarde en cache .npz."""
+    del coastlines_path  # Conserve dans la signature pour compatibilite d'appel
     lsm = _fetch_ecmwf_0p1_lsm()
     if lsm.shape != (N_LAT_GRID, N_LON_GRID):
         raise RuntimeError(f"Forme LSM inattendue : {lsm.shape} (attendu {(N_LAT_GRID, N_LON_GRID)})")
 
-    # 1. Source LSM ECMWF 0.1° (tout pixel > 0.0 dilate de +-1 maille 0.1°)
-    land_0p1 = (lsm > 0.0)
-    dilated = land_0p1.copy()
-    for dy in (-1, 0, 1):
-        shifted_y = np.roll(land_0p1, dy, axis=0)
-        if dy == -1:
-            shifted_y[-1, :] = False
-        elif dy == 1:
-            shifted_y[0, :] = False
-        for dx in (-1, 0, 1):
-            dilated |= np.roll(shifted_y, dx, axis=1)
+    # 1. Projection exacte du LSM ECMWF 0.1° sur les 180 x 360 tuiles de 1° x 1° (sans sur-dilatation oceanique)
+    tile_lsm = (lsm[:1800, :] > 0.0).reshape(N_TILES_Y, 10, N_TILES_X, 10).any(axis=(1, 3))
 
-    # Projection sur les 180 x 360 tuiles de 1° x 1° (y=0..1799)
-    tile_mask = dilated[:1800, :].reshape(N_TILES_Y, 10, N_TILES_X, 10).any(axis=(1, 3)).astype(np.uint8)
+    # 2. Localites peuplees GeoNames cities500 + halo terrestre 0.40° (~44 km) filtre par LSM
+    cities = _load_geonames_cities500(geonames_cache)
+    pop_exact = _mark_coords_on_tiles(cities, pad_deg=0.0)
+    pop_halo = _mark_coords_on_tiles(cities, pad_deg=0.40) & tile_lsm
 
-    # 2. Source coastlines.json (traits de cote mondiaux)
-    if coastlines_path.exists():
-        coast_data = json.loads(coastlines_path.read_text(encoding="utf-8"))
-        for poly in coast_data:
-            for pt in poly:
-                if len(pt) >= 2:
-                    _mark_lat_lon_on_tiles(tile_mask, float(pt[0]), float(pt[1]), pad_deg=0.15)
+    # 3. Liste de garde explicite (micro-iles, atolls, avant-postes arctiques/austraux < 500 hab)
+    guard_coords = [(la, lo) for name, la, lo in ISLAND_GUARD_COORDS if "Point Nemo" not in name]
+    guard_mask = _mark_coords_on_tiles(guard_coords, pad_deg=0.15)
 
-    # 3. Source liste de garde explicite des micro-iles
-    for name, lat, lon in ISLAND_GUARD_COORDS:
-        if "Point Nemo" in name:
-            continue
-        _mark_lat_lon_on_tiles(tile_mask, lat, lon, pad_deg=0.25)
+    # 4. Union + comblement des poches terrestres enclavees
+    tile_mask_bool = _fill_enclosed_land_holes(
+        pop_exact | pop_halo | guard_mask,
+        tile_lsm,
+        min_neighbors=3,
+        iterations=2,
+    )
+    tile_mask = tile_mask_bool.astype(np.uint8)
 
     # Construction de active_indices et tile_offsets
     tile_offsets = np.zeros((N_TILES_Y, N_TILES_X), dtype=np.int32)
@@ -262,6 +332,7 @@ def build_variable_mesh_0p1(
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         cache_path,
+        mesh_version=np.int32(MESH_SCHEMA_VERSION),
         tile_mask=tile_mask,
         tile_offsets=tile_offsets,
         active_indices=active_indices,
@@ -280,11 +351,17 @@ def load_or_build_variable_mesh_0p1(
 ) -> Dict[str, Any]:
     if not rebuild and cache_path.exists():
         data = np.load(cache_path)
-        return {
-            "tile_mask": data["tile_mask"],
-            "tile_offsets": data["tile_offsets"],
-            "active_indices": data["active_indices"],
-        }
+        cached_ver = int(data["mesh_version"]) if "mesh_version" in data.files else 1
+        if cached_ver == MESH_SCHEMA_VERSION:
+            return {
+                "tile_mask": data["tile_mask"],
+                "tile_offsets": data["tile_offsets"],
+                "active_indices": data["active_indices"],
+            }
+        print(
+            f"♻️ [Maillage 0.1°] Masque cache v{cached_ver} obsolete -> reconstruction v{MESH_SCHEMA_VERSION}...",
+            flush=True,
+        )
     return build_variable_mesh_0p1(cache_path=cache_path)
 
 
@@ -342,8 +419,306 @@ def lookup_point_index(
     return base_off + local_idx, grid_lat, grid_lon, is_hr
 
 
+DEFAULT_LOOKUP_PROGRAM = "; ".join([
+    "lat_c = clamp(lat, -89.99, 89.99)",
+    "lon_w = mod(lon + 180, 360) - 180",
+    "gy = clamp(round((90 - lat_c) * 10), 0, 1799)",
+    "gx = mod(round((lon_w + 180) * 10), 3600)",
+    "tid_hr = (gy // 10) * 360 + (gx // 10)",
+    "ty = clamp(floor(90 - lat_c), 0, 179)",
+    "tx = clamp(floor(lon_w + 180), 0, 359)",
+    "tid = ty * 360 + tx",
+    "lat_t = (90 - lat_c) - ty",
+    "lon_t = (lon_w + 180) - tx",
+    "idx_hr_fb = tile_offset(tid) + clamp(round(lat_t * 10), 0, 9) * 10 + clamp(round(lon_t * 10), 0, 9)",
+    "idx_lr = tile_offset(tid) + (lat_t < 0.5 ? 0 : 1) * 2 + (lon_t < 0.5 ? 0 : 1)",
+    "is_hr = tile_tier(tid_hr) > 0 ? 1 : (tile_tier(tid) > 0 ? 1 : 0)",
+    "idx = tile_tier(tid_hr) > 0 ? (tile_offset(tid_hr) + (gy % 10) * 10 + (gx % 10)) : (tile_tier(tid) > 0 ? idx_hr_fb : idx_lr)",
+])
+
+
+class _FormulaParser:
+    """Evaluateur de reference du DSL `lookup_program` (identique a MeshFormulaEvaluator.kt)."""
+
+    _TOKEN_RE = re.compile(
+        r"\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|(//|==|!=|<=|>=|&&|\|\||[+\-*/%()?:,<>!]))"
+    )
+
+    def __init__(self, expr: str, env: Dict[str, float], funcs: Dict[str, Any]) -> None:
+        self.tokens: List[Tuple[str, str]] = []
+        pos = 0
+        while pos < len(expr):
+            if expr[pos].isspace():
+                pos += 1
+                continue
+            m = self._TOKEN_RE.match(expr, pos)
+            if not m:
+                raise ValueError(f"Jeton invalide dans lookup_program a pos {pos}: {expr[pos:]!r}")
+            pos = m.end()
+            if m.group(1) is not None:
+                self.tokens.append(("NUM", m.group(1)))
+            elif m.group(2) is not None:
+                self.tokens.append(("ID", m.group(2)))
+            else:
+                self.tokens.append(("OP", m.group(3)))
+        self.pos = 0
+        self.env = env
+        self.funcs = funcs
+
+    def _peek(self) -> Optional[Tuple[str, str]]:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def _consume(self, expected: Optional[str] = None) -> Tuple[str, str]:
+        tok = self._peek()
+        if tok is None or (expected is not None and tok[1] != expected):
+            raise ValueError(f"Attendu {expected!r}, recu {tok!r}")
+        self.pos += 1
+        return tok
+
+    def parse(self) -> float:
+        val = self._parse_ternary()
+        if self._peek() is not None:
+            raise ValueError(f"Jeton inattendu en fin d'expression: {self._peek()!r}")
+        return val
+
+    def _skip_ternary(self) -> None:
+        depth = 0
+        while self.pos < len(self.tokens):
+            t, v = self.tokens[self.pos]
+            if v == "(":
+                depth += 1
+            elif v == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and v == ":":
+                break
+            self.pos += 1
+
+    def _parse_ternary(self) -> float:
+        cond = self._parse_or()
+        if self._peek() == ("OP", "?"):
+            self._consume("?")
+            if cond != 0.0:
+                then_val = self._parse_ternary()
+                self._consume(":")
+                # Sauter la branche else sans l'evaluer (court-circuit)
+                depth = 0
+                while self.pos < len(self.tokens):
+                    _, v = self.tokens[self.pos]
+                    if v == "(":
+                        depth += 1
+                    elif v == ")":
+                        if depth == 0:
+                            break
+                        depth -= 1
+                    elif depth == 0 and v in (":", ","):
+                        break
+                    self.pos += 1
+                return then_val
+            else:
+                # Sauter la branche then jusqu'au ':' de meme niveau
+                depth = 0
+                q_depth = 0
+                while self.pos < len(self.tokens):
+                    _, v = self.tokens[self.pos]
+                    if v == "(":
+                        depth += 1
+                    elif v == ")":
+                        depth -= 1
+                    elif depth == 0:
+                        if v == "?":
+                            q_depth += 1
+                        elif v == ":":
+                            if q_depth == 0:
+                                break
+                            q_depth -= 1
+                    self.pos += 1
+                self._consume(":")
+                return self._parse_ternary()
+        return cond
+
+    def _parse_or(self) -> float:
+        val = self._parse_and()
+        while self._peek() == ("OP", "||"):
+            self._consume("||")
+            rhs = self._parse_and()
+            val = 1.0 if (val != 0.0 or rhs != 0.0) else 0.0
+        return val
+
+    def _parse_and(self) -> float:
+        val = self._parse_eq()
+        while self._peek() == ("OP", "&&"):
+            self._consume("&&")
+            rhs = self._parse_eq()
+            val = 1.0 if (val != 0.0 and rhs != 0.0) else 0.0
+        return val
+
+    def _parse_eq(self) -> float:
+        val = self._parse_rel()
+        while self._peek() in (("OP", "=="), ("OP", "!=")):
+            _, op = self._consume()
+            rhs = self._parse_rel()
+            val = 1.0 if ((val == rhs) if op == "==" else (val != rhs)) else 0.0
+        return val
+
+    def _parse_rel(self) -> float:
+        val = self._parse_add()
+        while self._peek() in (("OP", "<"), ("OP", "<="), ("OP", ">"), ("OP", ">=")):
+            _, op = self._consume()
+            rhs = self._parse_add()
+            if op == "<":
+                val = 1.0 if val < rhs else 0.0
+            elif op == "<=":
+                val = 1.0 if val <= rhs else 0.0
+            elif op == ">":
+                val = 1.0 if val > rhs else 0.0
+            else:
+                val = 1.0 if val >= rhs else 0.0
+        return val
+
+    def _parse_add(self) -> float:
+        val = self._parse_mul()
+        while self._peek() in (("OP", "+"), ("OP", "-")):
+            _, op = self._consume()
+            rhs = self._parse_mul()
+            val = val + rhs if op == "+" else val - rhs
+        return val
+
+    def _parse_mul(self) -> float:
+        val = self._parse_unary()
+        while self._peek() in (("OP", "*"), ("OP", "/"), ("OP", "//"), ("OP", "%")):
+            _, op = self._consume()
+            rhs = self._parse_unary()
+            if op == "*":
+                val *= rhs
+            elif op == "/":
+                val /= rhs
+            elif op == "//":
+                val = math.floor(val / rhs)
+            else:
+                val %= rhs
+        return val
+
+    def _parse_unary(self) -> float:
+        tok = self._peek()
+        if tok in (("OP", "-"), ("OP", "+"), ("OP", "!")):
+            _, op = self._consume()
+            v = self._parse_unary()
+            if op == "-":
+                return -v
+            if op == "!":
+                return 1.0 if v == 0.0 else 0.0
+            return v
+        return self._parse_primary()
+
+    def _parse_primary(self) -> float:
+        tok = self._peek()
+        if tok is None:
+            raise ValueError("Fin d'expression inattendue")
+        kind, val = tok
+        if kind == "NUM":
+            self._consume()
+            return float(val)
+        if kind == "OP" and val == "(":
+            self._consume("(")
+            res = self._parse_ternary()
+            self._consume(")")
+            return res
+        if kind == "ID":
+            self._consume()
+            if self._peek() == ("OP", "("):
+                self._consume("(")
+                args: List[float] = []
+                if self._peek() != ("OP", ")"):
+                    args.append(self._parse_ternary())
+                    while self._peek() == ("OP", ","):
+                        self._consume(",")
+                        args.append(self._parse_ternary())
+                self._consume(")")
+                if val not in self.funcs:
+                    raise ValueError(f"Fonction inconnue: {val}")
+                return float(self.funcs[val](*args))
+            if val not in self.env:
+                raise ValueError(f"Variable inconnue: {val}")
+            return float(self.env[val])
+        raise ValueError(f"Jeton inattendu: {tok!r}")
+
+
+def eval_lookup_program(
+    program: str,
+    lat: float,
+    lon: float,
+    tile_mask: np.ndarray,
+    tile_offsets: np.ndarray,
+) -> Tuple[int, bool]:
+    """Evalue un `lookup_program` sur un point (lat, lon) avec le meme DSL que le client Android."""
+    flat_mask = tile_mask.ravel()
+    flat_offs = tile_offsets.ravel()
+    n_tiles = int(flat_mask.size)
+
+    def _tile_tier(tid: float) -> float:
+        i = int(tid)
+        if 0 <= i < n_tiles:
+            return float(int(flat_mask[i]))
+        return 0.0
+
+    def _tile_offset(tid: float) -> float:
+        i = int(tid)
+        if 0 <= i < n_tiles:
+            return float(int(flat_offs[i]))
+        return 0.0
+
+    env: Dict[str, float] = {
+        "lat": float(lat),
+        "lon": float(lon),
+        "n_tiles_lat": float(tile_mask.shape[0]),
+        "n_tiles_lon": float(tile_mask.shape[1]),
+        "tile_deg": 1.0,
+        "hr_step_deg": 0.1,
+        "lr_step_deg": 0.5,
+        "origin_lat": 90.0,
+        "origin_lon": -180.0,
+    }
+    funcs: Dict[str, Any] = {
+        "floor": math.floor,
+        "ceil": math.ceil,
+        "round": round_half_up_scalar,
+        "round_even": round,
+        "clamp": lambda x, lo, hi: min(hi, max(lo, x)),
+        "min": min,
+        "max": max,
+        "abs": abs,
+        "sqrt": math.sqrt,
+        "sin": math.sin,
+        "cos": math.cos,
+        "rad": math.radians,
+        "mod": lambda a, b: (lambda r: r + b if r < 0.0 else r)(a % b),
+        "tile_tier": _tile_tier,
+        "is_hr": lambda tid: 1.0 if _tile_tier(tid) > 0.0 else 0.0,
+        "tile_offset": _tile_offset,
+    }
+
+    last_val = 0.0
+    for raw_stmt in program.split(";"):
+        stmt = raw_stmt.strip()
+        if not stmt:
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+)$", stmt)
+        if m:
+            var_name, rhs = m.group(1), m.group(2)
+            last_val = _FormulaParser(rhs, env, funcs).parse()
+            env[var_name] = last_val
+        else:
+            last_val = _FormulaParser(stmt, env, funcs).parse()
+
+    idx = int(env.get("idx", last_val))
+    is_hr = bool(env.get("is_hr", 0.0) != 0.0)
+    return idx, is_hr
+
+
 def build_metadata_mesh_descriptor(tile_mask: np.ndarray, active_indices: np.ndarray) -> Dict[str, Any]:
-    """Genere le descripteur JSON + bitmask 8100 octets + formule de lecture pour Android."""
+    """Genere le descripteur JSON + bitmask 8100 octets + programme executable de lecture pour Android."""
     flat_bits = tile_mask.ravel()
     packed = np.packbits(flat_bits, bitorder="little")
     b64_mask = base64.b64encode(packed.tobytes()).decode("ascii")
@@ -358,9 +733,15 @@ def build_metadata_mesh_descriptor(tile_mask: np.ndarray, active_indices: np.nda
         "lr_step_deg": 0.5,
         "lr_offsets_in_tile": [2, 7],
         "lr_points_per_tile": 4,
+        "bits_per_tile": 1,
+        "tier_points_per_tile": [4, 100],
+        "origin_lat": 90.0,
+        "origin_lon": -180.0,
+        "wrap_lon": True,
         "total_points": int(active_indices.size),
         "tile_mask_bitorder": "little",
         "tile_mask_bitset_b64": b64_mask,
+        "lookup_program": DEFAULT_LOOKUP_PROGRAM,
         "lookup_formula": (
             "gy = clamp(round((90 - lat_c) * 10), 0, 1799); "
             "gx = round((lon_w + 180) * 10) mod 3600; "
@@ -388,17 +769,18 @@ def plot_variable_mesh(
     n_hr_tiles = int(tile_mask.sum())
     n_lr_tiles = int(N_TILES - n_hr_tiles)
     n_pts = int(active_indices.size)
-    est_bin_gb = (n_pts * 2397) / (1024 ** 3)
+    est_short_gb = (n_pts * 2397) / (1024 ** 3)
+    est_med_gb = (n_pts * 2601) / (1024 ** 3)
 
     cmap = ListedColormap(["#0b3954", "#f4a261"])
     extent_world = [-180.0, 180.0, -90.0, 90.0]
 
     fig, axes = plt.subplots(2, 2, figsize=(16, 10), dpi=160)
     fig.suptitle(
-        f"Maillage Variable IFS 0.1° (Terres+Iles) / 0.5° (Oceans) — "
-        f"{n_pts:,} pts ({n_pts / 6_480_000 * 100:.1f}% de la grille 0.1°) | "
-        f"Tuiles HR: {n_hr_tiles:,}/{N_TILES:,} | .bin 72h estime: {est_bin_gb:.2f} Go",
-        fontsize=12,
+        f"Maillage Variable IFS 0.1° v{MESH_SCHEMA_VERSION} (Zones habitees+Iles) / 0.5° (Oceans+Deserts+Poles) — "
+        f"{n_pts:,} pts ({n_pts / 6_480_000 * 100:.1f}% de 0.1°) | "
+        f"HR: {n_hr_tiles:,}/{N_TILES:,} | Short: {est_short_gb:.2f} Go | Med: {est_med_gb:.2f} Go",
+        fontsize=11.5,
         fontweight="bold",
     )
 
@@ -451,15 +833,18 @@ def main() -> int:
 
     n_hr = int(tile_mask.sum())
     n_pts = int(active_indices.size)
-    est_bin_gb = (n_pts * 2397) / (1024 ** 3)
+    est_short_gb = (n_pts * 2397) / (1024 ** 3)
+    est_med_gb = (n_pts * 2601) / (1024 ** 3)
+    est_mid_raw_gb = (n_pts * 49 * 66) / (1024 ** 3)
     desc = build_metadata_mesh_descriptor(tile_mask, active_indices)
 
     print("=" * 88)
-    print("MAILLAGE VARIABLE IFS 0.1° (TERRES + ILES) / 0.5° (OCEANS)")
+    print(f"MAILLAGE VARIABLE IFS 0.1° v{MESH_SCHEMA_VERSION} (ZONES HABITEES + ILES) / 0.5° (RESTE)")
     print("=" * 88)
     print(f"  • Tuiles 1°x1° HR (0.1°) : {n_hr:,} / {N_TILES:,} ({n_hr / N_TILES * 100:.1f}%)")
     print(f"  • Points actifs totaux   : {n_pts:,} (vs 6,483,600 -> {(1 - n_pts / 6_483_600) * 100:.1f}% d'economie)")
-    print(f"  • Taille .bin 72h estimee: {est_bin_gb:.2f} Go (vs ~14.5 Go brut)")
+    print(f"  • Taille Short .bin (72h): {est_short_gb:.2f} Go (vs ~14.5 Go brut)")
+    print(f"  • Taille Med .bin (192h) : {est_med_gb:.2f} Go | data_mid_raw.npy: {est_mid_raw_gb:.2f} Go")
     print(f"  • Bitmask metadata.json  : {len(desc['tile_mask_bitset_b64'])} chars base64 (8,100 octets bruts)")
 
     # Verification stricte des iles et du Point Nemo
@@ -473,6 +858,57 @@ def main() -> int:
         if name in ("Tahiti", "Bora-Bora", "La Reunion", "Acores (Flores)", "Paris", "Point Nemo (Ocean pur)"):
             print(f"  • {name:26s} -> idx={idx:7d} | grille=({gla:6.1f}, {glo:6.1f}) | {'0.1° HR' if is_hr else '0.5° LR'}")
     print("  ✓ Toutes les iles de garde sont 100% couvertes en 0.1° HR !")
+
+    # Verification stricte des zones habitees reculees (HR) et zones inhabitees (LR)
+    inhabited_checks = [
+        ("Chamonix", 45.92, 6.87),
+        ("Ushuaia", -54.80, -68.30),
+        ("Tromso", 69.65, 18.96),
+        ("Reykjavik", 64.14, -21.94),
+        ("Nuuk", 64.18, -51.72),
+        ("Tamanrasset", 22.78, 5.52),
+        ("Alice Springs", -23.70, 133.88),
+        ("Lhasa", 29.65, 91.10),
+        ("Yakutsk", 62.03, 129.73),
+        ("Manaus", -3.12, -60.02),
+        ("Queenstown", -45.03, 168.66),
+        ("Banff", 51.18, -115.57),
+    ]
+    for name, la, lo in inhabited_checks:
+        _, _, _, is_hr = lookup_point_index(la, lo, tile_mask, tile_offsets)
+        assert is_hr, f"Zone habitee manquee en 0.1° : {name} ({la}, {lo})"
+
+    uninhabited_checks = [
+        ("Antarctique (McMurdo)", -77.85, 166.67),
+        ("Centre Groenland (glace)", 72.50, -40.00),
+        ("Centre Sahara Tanezrouft", 24.50, -3.50),
+    ]
+    for name, la, lo in uninhabited_checks:
+        _, _, _, is_hr = lookup_point_index(la, lo, tile_mask, tile_offsets)
+        assert not is_hr, f"Zone inhabitee attendue en 0.5° LR : {name} ({la}, {lo})"
+    print("  ✓ Verifications zones habitees (12/12 HR) et zones inhabitees (3/3 LR) OK !")
+
+    # Verification parite stricte entre lookup_point_index et eval_lookup_program (DSL)
+    parity_coords = (
+        [(la, lo) for _, la, lo in ISLAND_GUARD_COORDS]
+        + [(la, lo) for _, la, lo in inhabited_checks]
+        + [(la, lo) for _, la, lo in uninhabited_checks]
+        + [
+            (49.014, 1.944),
+            (49.014, -179.96),
+            (0.0, 180.0),
+            (0.0, -180.0),
+            (89.99, 0.0),
+            (-89.99, 179.99),
+        ]
+    )
+    for la, lo in parity_coords:
+        ref_idx, _, _, ref_hr = lookup_point_index(la, lo, tile_mask, tile_offsets)
+        dsl_idx, dsl_hr = eval_lookup_program(desc["lookup_program"], la, lo, tile_mask, tile_offsets)
+        assert dsl_idx == ref_idx and dsl_hr == ref_hr, (
+            f"Divergence DSL sur ({la}, {lo}): ref=({ref_idx}, {ref_hr}) != dsl=({dsl_idx}, {dsl_hr})"
+        )
+    print(f"  ✓ Parite DSL lookup_program 100% identique ({len(parity_coords)}/{len(parity_coords)} points) !")
 
     if args.plot or args.show:
         plot_variable_mesh(tile_mask, active_indices, DEFAULT_PLOT_PATH, show=args.show)

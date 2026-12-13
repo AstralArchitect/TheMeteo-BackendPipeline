@@ -86,6 +86,38 @@ int tm_serialize_extended_bin(
     TmSerializeResult* out_res
 );
 
+typedef struct TmMediumBinStream TmMediumBinStream;
+
+/**
+ * Ouvre un flux d'ecriture directe au fil de l'eau vers un .bin Moyen Terme (mmap).
+ * Elimine completement data_mid_raw.npy en interpolant (6h->3h), decalant les precipitations
+ * de 3h et recalculant le WMO directement dans le .bin.
+ */
+TmMediumBinStream* tm_med_stream_open(
+    const char* out_bin_path,
+    int32_t n_points,
+    int64_t reference_00z_ts,
+    const int32_t* target_steps,
+    const int32_t* hour_offsets,
+    int32_t n_target_steps,
+    int32_t n_threads,
+    TmSerializeResult* out_layout
+);
+
+int tm_med_stream_push_step(
+    TmMediumBinStream* st,
+    int32_t step_hours,
+    const TmMediumTermPoint* pts,
+    int32_t n_points
+);
+
+int tm_med_stream_finish(
+    TmMediumBinStream* st,
+    TmSerializeResult* out_res
+);
+
+void tm_med_stream_abort(TmMediumBinStream* st);
+
 #ifdef __cplusplus
 }
 #endif

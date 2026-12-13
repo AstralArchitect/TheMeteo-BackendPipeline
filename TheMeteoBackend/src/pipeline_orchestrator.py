@@ -884,22 +884,35 @@ class DynamicPipelineOrchestrator:
 
             self._cleanup_ifs_0p1_ram()
 
-    def _resolve_ifs_med_0p1_work_dir(self) -> Path:
+    def _resolve_ifs_med_0p1_work_dir(self) -> Tuple[Path, float, float]:
         """
-        data_mid_raw.npy fait ~8.6 Go et le .bin final ~6.9 Go (15.5 Go cumules).
-        Si /tmp tmpfs dispose de < 17 Go libres, bascule le .npy intermediaire
-        sur disque (output_dir/.tmp_ifs_medium_0p1) pour eviter tout ENOSPC.
+        En mode streaming direct vers .bin, data_mid_raw.npy n'existe plus :
+        seul ifs_medium_term_0p1.bin (~3.73 Go) + ~2.5 Go de marge prefetch/tampons sont requis en tmpfs.
         """
         import shutil
+        from src.utils.variable_mesh_0p1 import load_or_build_variable_mesh_0p1
+
+        needed_bytes = int(6.5 * (1024 ** 3))
+        bin_gb = 3.8
+        try:
+            mesh = load_or_build_variable_mesh_0p1()
+            n_points = int(mesh["active_indices"].size)
+            bin_bytes = n_points * 2601
+            needed_bytes = bin_bytes + int(2.5 * (1024 ** 3))
+            bin_gb = bin_bytes / (1024 ** 3)
+        except Exception:
+            pass
+
+        needed_gb = needed_bytes / (1024 ** 3)
         try:
             free_bytes = shutil.disk_usage(self.ram_dir).free
-            if free_bytes >= 17 * (1024 ** 3):
-                return self.ram_dir / "ifs_medium_0p1"
+            if free_bytes >= needed_bytes:
+                return self.ram_dir / "ifs_medium_0p1", needed_gb, bin_gb
         except Exception:
             pass
         disk_tmp = self.output_dir / ".tmp_ifs_medium_0p1"
         disk_tmp.mkdir(parents=True, exist_ok=True)
-        return disk_tmp
+        return disk_tmp, needed_gb, bin_gb
 
     def _cleanup_ifs_med_0p1_ram(self):
         """Libere 100% de la RAM/disque temporaire allouee pour IFS Moyen Terme 0.1°."""
@@ -943,10 +956,16 @@ class DynamicPipelineOrchestrator:
                 reason=f"Le run détecté ({detected_iso}) a DÉJÀ été traité et validé localement ({latest_local}). Skip.",
             )
 
-        self.ram_ifs_med_0p1_dir = self._resolve_ifs_med_0p1_work_dir()
-        if self.ram_ifs_med_0p1_dir.parent == self.output_dir:
+        self.ram_ifs_med_0p1_dir, needed_gb, bin_gb = self._resolve_ifs_med_0p1_work_dir()
+        use_disk_bin = (self.ram_ifs_med_0p1_dir.parent == self.output_dir)
+        target_med_bin = (
+            (self.ram_ifs_med_0p1_dir / "ifs_medium_term_0p1.bin")
+            if use_disk_bin
+            else self.ram_bin_ifs_med_0p1
+        )
+        if use_disk_bin:
             print(
-                f"💾 [IFS Moyen Terme 0.1°] tmpfs < 17 Go libres : stockage temporaire de data_mid_raw.npy sur disque ({self.ram_ifs_med_0p1_dir}) pour garder la RAM libre pour le .bin (6.88 Go).",
+                f"💾 [IFS Moyen Terme 0.1°] tmpfs < {needed_gb:.1f} Go libres : streaming du .bin ({bin_gb:.2f} Go) sur disque ({target_med_bin}).",
                 flush=True,
             )
 
@@ -957,6 +976,8 @@ class DynamicPipelineOrchestrator:
             time_arg=run_hour,
             dl_threads=min(6, self.threads),
             c_threads=self.threads,
+            direct_bin_path=target_med_bin,
+            stream_to_bin=True,
         )
         meta_path = run_out_dir / "metadata.json"
         if meta_path.exists():
@@ -974,7 +995,7 @@ class DynamicPipelineOrchestrator:
             n_threads=self.threads,
         )
         cleanup_ram_path(self.ram_ifs_med_0p1_dir)
-        print("🧹 [RAM tmpfs] Matrice brute IFS Moyen Terme 0.1° (data_mid_raw.npy) purgée de la RAM (binaire prêt).", flush=True)
+        print("🧹 [RAM tmpfs] Dossier temporaire IFS Moyen Terme 0.1° purgé (binaire prêt).", flush=True)
 
     def _action_upload_ifs_med_0p1(self):
         from src.upload_scripts.upload_to_r2 import run_r2_upload

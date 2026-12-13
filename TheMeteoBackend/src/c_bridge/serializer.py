@@ -8,6 +8,7 @@ Bridge Python (ctypes) vers le serialiseur Protobuf 3 universel en C (libthemete
 """
 
 import ctypes
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Union
 
@@ -108,6 +109,35 @@ def _configure_serializer_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
         ctypes.POINTER(TmSerializeResult),
     ]
     lib.tm_serialize_medium_term_buf.restype = ctypes.c_int
+
+    lib.tm_med_stream_open.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(TmSerializeResult),
+    ]
+    lib.tm_med_stream_open.restype = ctypes.c_void_p
+
+    lib.tm_med_stream_push_step.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+    ]
+    lib.tm_med_stream_push_step.restype = ctypes.c_int
+
+    lib.tm_med_stream_finish.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(TmSerializeResult),
+    ]
+    lib.tm_med_stream_finish.restype = ctypes.c_int
+
+    lib.tm_med_stream_abort.argtypes = [ctypes.c_void_p]
+    lib.tm_med_stream_abort.restype = None
 
     lib._tm_serializer_configured = True
     return lib
@@ -346,3 +376,107 @@ def serialize_medium_term_buf(
         msg = lib.tm_strerror(rc).decode("utf-8", errors="replace")
         raise RuntimeError(f"tm_serialize_medium_term_buf erreur {rc}: {msg}")
     return res.to_dict()
+
+
+class MediumBinStream:
+    """
+    Flux d'ecriture directe au fil de l'eau dans un .bin Moyen Terme (mmap + C OpenMP + F16C).
+    Elimine completement le fichier intermediaire data_mid_raw.npy.
+    """
+
+    def __init__(
+        self,
+        out_bin_path: Union[str, Path],
+        n_points: int,
+        reference_00z_ts: int,
+        target_steps: Sequence[int],
+        hour_offsets: Sequence[int],
+        n_threads: int = 0,
+        so_path: Optional[Path] = None,
+    ) -> None:
+        self.out_path = Path(out_bin_path)
+        self.tmp_path = Path(f"{self.out_path}.tmp")
+        self.out_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.tmp_path.exists():
+            self.tmp_path.unlink()
+
+        tgt_arr = np.ascontiguousarray(target_steps, dtype=np.int32)
+        off_arr = np.ascontiguousarray(hour_offsets, dtype=np.int32)
+        if tgt_arr.size == 0 or tgt_arr.size != off_arr.size:
+            raise ValueError(
+                f"target_steps ({tgt_arr.size}) et hour_offsets ({off_arr.size}) invalides"
+            )
+
+        self._lib = _configure_serializer_lib(so_path)
+        self._n_points = int(n_points)
+        self._finished = False
+
+        layout_res = TmSerializeResult()
+        handle = self._lib.tm_med_stream_open(
+            str(self.tmp_path).encode("utf-8"),
+            ctypes.c_int32(self._n_points),
+            ctypes.c_int64(reference_00z_ts),
+            tgt_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            off_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.c_int32(int(tgt_arr.size)),
+            ctypes.c_int32(n_threads),
+            ctypes.byref(layout_res),
+        )
+        if not handle:
+            raise RuntimeError(f"tm_med_stream_open echec pour {self.tmp_path}")
+
+        self._handle: Optional[ctypes.c_void_p] = ctypes.c_void_p(handle)
+        self.layout = layout_res.to_dict()
+
+    def push_step(self, step_hours: int, pts: np.ndarray) -> None:
+        if self._handle is None or self._finished:
+            raise RuntimeError("MediumBinStream deja ferme")
+        if pts.ndim != 1 or pts.shape[0] != self._n_points or pts.dtype.itemsize != 66:
+            raise TypeError(
+                f"pts doit etre 1D ({self._n_points},) 66B/pt, recu {pts.shape} ({pts.dtype.itemsize}B)"
+            )
+        if not pts.flags["C_CONTIGUOUS"]:
+            pts = np.ascontiguousarray(pts)
+
+        rc = self._lib.tm_med_stream_push_step(
+            self._handle,
+            ctypes.c_int32(int(step_hours)),
+            pts.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int32(self._n_points),
+        )
+        if rc != 0:
+            msg = self._lib.tm_strerror(rc).decode("utf-8", errors="replace")
+            raise RuntimeError(f"tm_med_stream_push_step(H+{step_hours}) erreur {rc}: {msg}")
+
+    def finish(self) -> Dict[str, Any]:
+        if self._handle is None or self._finished:
+            raise RuntimeError("MediumBinStream deja ferme")
+        res = TmSerializeResult()
+        rc = self._lib.tm_med_stream_finish(self._handle, ctypes.byref(res))
+        self._handle = None
+        if rc != 0:
+            if self.tmp_path.exists():
+                self.tmp_path.unlink()
+            msg = self._lib.tm_strerror(rc).decode("utf-8", errors="replace")
+            raise RuntimeError(f"tm_med_stream_finish erreur {rc}: {msg}")
+        os.replace(self.tmp_path, self.out_path)
+        self._finished = True
+        return res.to_dict()
+
+    def abort(self) -> None:
+        if self._handle is not None:
+            self._lib.tm_med_stream_abort(self._handle)
+            self._handle = None
+        if self.tmp_path.exists():
+            try:
+                self.tmp_path.unlink()
+            except Exception:
+                pass
+        self._finished = True
+
+    def __enter__(self) -> "MediumBinStream":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if not self._finished:
+            self.abort()

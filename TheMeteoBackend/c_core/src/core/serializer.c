@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "themeteo_serializer.h"
+#include "themeteo_wmo.h"
+#include "mid_term_common.h"
 
 #include <fcntl.h>
 #include <immintrin.h>
@@ -697,4 +699,389 @@ int tm_serialize_medium_term_buf(
         out_res->elapsed_ms = elapsed_ms;
     }
     return TM_OK;
+}
+
+/* ============================================================================
+ *  Ecriture directe au fil de l'eau dans ifs_medium_term_0p1.bin (zero .npy)
+ * ==========================================================================*/
+
+struct TmMediumBinStream {
+    char* out_path;
+    int fd;
+    uint8_t* out_mmap;
+    size_t total_bytes;
+    int32_t n_points;
+    int32_t n_target_steps;
+    int32_t n_threads;
+    int64_t reference_00z_ts;
+    int32_t header_len;
+    int32_t pt_size;
+    size_t tag6_offset;
+    int32_t* target_steps;
+    int32_t* hour_offsets;
+    size_t* step_byte_offsets;
+    TmMediumTermPoint* prev_src;
+    TmMediumTermPoint* pending_3h;
+    TmMediumTermPoint* interp_buf;
+    int32_t has_first_step;
+    int32_t prev_src_step;
+    int32_t pending_tgt_idx;
+    int32_t next_tgt_idx;
+    double total_write_ms;
+};
+
+static inline float stream_lerp_f32(float a, float b, float w) {
+    return a + w * (b - a);
+}
+
+static inline float stream_lerp_angle_deg(float a_deg, float b_deg, float w) {
+    float diff = fmodf(b_deg - a_deg + 540.0f, 360.0f) - 180.0f;
+    float out = fmodf(a_deg + w * diff + 360.0f, 360.0f);
+    return (out < 0.0f) ? (out + 360.0f) : out;
+}
+
+static void lerp_mid_step_omp(
+    const TmMediumTermPoint* a_arr,
+    const TmMediumTermPoint* b_arr,
+    float w,
+    TmMediumTermPoint* dst_arr,
+    int32_t n_points,
+    int32_t n_threads
+) {
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+    uint16_t zero_f16 = tm_mid_f32_to_f16(0.0f);
+
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < n_points; ++p) {
+        const TmMediumTermPoint* a = &a_arr[p];
+        const TmMediumTermPoint* b = &b_arr[p];
+        TmMediumTermPoint* out = &dst_arr[p];
+
+        out->latitude = a->latitude;
+        out->longitude = a->longitude;
+        out->probability_of_instability = zero_f16;
+
+        #define STREAM_LERP_F16(field) do { \
+            float va = tm_mid_f16_to_f32(a->field); \
+            float vb = tm_mid_f16_to_f32(b->field); \
+            out->field = tm_mid_f32_to_f16(stream_lerp_f32(va, vb, w)); \
+        } while (0)
+
+        STREAM_LERP_F16(probability_of_precip);
+        STREAM_LERP_F16(temperature_p10);
+        STREAM_LERP_F16(temperature);
+        STREAM_LERP_F16(temperature_p90);
+        STREAM_LERP_F16(apparent_temperature_p10);
+        STREAM_LERP_F16(apparent_temperature);
+        STREAM_LERP_F16(apparent_temperature_p90);
+        STREAM_LERP_F16(relative_humidity_p10);
+        STREAM_LERP_F16(relative_humidity);
+        STREAM_LERP_F16(relative_humidity_p90);
+        STREAM_LERP_F16(pressure_p10);
+        STREAM_LERP_F16(pressure);
+        STREAM_LERP_F16(pressure_p90);
+        STREAM_LERP_F16(wind_speed_p10);
+        STREAM_LERP_F16(wind_speed);
+        STREAM_LERP_F16(wind_speed_p90);
+        STREAM_LERP_F16(wind_gust_speed_p10);
+        STREAM_LERP_F16(wind_gust_speed);
+        STREAM_LERP_F16(wind_gust_speed_p90);
+        STREAM_LERP_F16(total_precipitation_p10);
+        STREAM_LERP_F16(total_precipitation);
+        STREAM_LERP_F16(total_precipitation_p90);
+        STREAM_LERP_F16(snow_precipitation);
+        STREAM_LERP_F16(total_cloud_cover_p10);
+        STREAM_LERP_F16(total_cloud_cover);
+        STREAM_LERP_F16(total_cloud_cover_p90);
+
+        #undef STREAM_LERP_F16
+
+        float wdir = stream_lerp_angle_deg(
+            tm_mid_f16_to_f32(a->wind_direction),
+            tm_mid_f16_to_f32(b->wind_direction),
+            w
+        );
+        out->wind_direction = tm_mid_f32_to_f16(wdir);
+        out->wmo_int = a->wmo_int;
+    }
+}
+
+static void write_headers_and_tag6_omp(
+    TmMediumBinStream* st,
+    const TmMediumTermPoint* first_pts
+) {
+    if (st->n_threads > 0) {
+        omp_set_num_threads(st->n_threads);
+    }
+    int32_t n_points = st->n_points;
+    int32_t pt_size = st->pt_size;
+    size_t tag6_off = st->tag6_offset;
+    int64_t ref_ts = st->reference_00z_ts;
+    uint8_t* base_mmap = st->out_mmap;
+
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < n_points; ++p) {
+        const TmMediumTermPoint* sample = &first_pts[p];
+        uint8_t* buf = base_mmap + (size_t)p * (size_t)pt_size;
+        size_t off = 0;
+
+        buf[off++] = 0x0D;
+        off = write_f32_le(buf, off, sample->latitude);
+        buf[off++] = 0x15;
+        off = write_f32_le(buf, off, sample->longitude);
+        buf[off++] = 0x18;
+        write_varint_u64(buf, off, (uint64_t)ref_ts);
+
+        /* Tag 6: medium_term_daily_precipitation (deprecated, 30 octets) */
+        buf[tag6_off] = 0x32;
+        buf[tag6_off + 1] = 0x1C;
+        memset(buf + tag6_off + 2, 0, 28);
+    }
+}
+
+static void flush_target_step_omp(
+    TmMediumBinStream* st,
+    int32_t tgt_idx,
+    const TmMediumTermPoint* cur_3h,
+    const TmMediumTermPoint* next_3h
+) {
+    if (st->n_threads > 0) {
+        omp_set_num_threads(st->n_threads);
+    }
+    int32_t n_points = st->n_points;
+    int32_t pt_size = st->pt_size;
+    size_t step_off = st->step_byte_offsets[tgt_idx];
+    int32_t h_off = st->hour_offsets[tgt_idx];
+    uint8_t* base_mmap = st->out_mmap;
+    uint16_t zero_f16 = tm_mid_f32_to_f16(0.0f);
+
+    #pragma omp parallel for schedule(static)
+    for (int32_t p = 0; p < n_points; ++p) {
+        TmMediumTermPoint tmp = cur_3h[p];
+        if (next_3h != NULL) {
+            const TmMediumTermPoint* nxt = &next_3h[p];
+            tmp.total_precipitation_p10 = nxt->total_precipitation_p10;
+            tmp.total_precipitation = nxt->total_precipitation;
+            tmp.total_precipitation_p90 = nxt->total_precipitation_p90;
+            tmp.snow_precipitation = nxt->snow_precipitation;
+            tmp.probability_of_precip = nxt->probability_of_precip;
+        } else {
+            tmp.total_precipitation_p10 = zero_f16;
+            tmp.total_precipitation = zero_f16;
+            tmp.total_precipitation_p90 = zero_f16;
+            tmp.snow_precipitation = zero_f16;
+            tmp.probability_of_precip = zero_f16;
+        }
+
+        tmp.wmo_int = tm_wmo_mid_ifs(
+            tm_mid_f16_to_f32(tmp.probability_of_precip),
+            tm_mid_f16_to_f32(tmp.total_precipitation),
+            tm_mid_f16_to_f32(tmp.snow_precipitation),
+            tm_mid_f16_to_f32(tmp.temperature),
+            tm_mid_f16_to_f32(tmp.total_cloud_cover),
+            0,
+            0.0f,
+            0.0f,
+            0.0f
+        );
+
+        uint8_t* pt_buf = base_mmap + (size_t)p * (size_t)pt_size;
+        write_medium_step(pt_buf, step_off, &tmp, h_off);
+    }
+}
+
+static void emit_target_3h(TmMediumBinStream* st, const TmMediumTermPoint* cur_3h) {
+    size_t pts_bytes = (size_t)st->n_points * sizeof(TmMediumTermPoint);
+    if (st->pending_tgt_idx < 0) {
+        memcpy(st->pending_3h, cur_3h, pts_bytes);
+        st->pending_tgt_idx = 0;
+    } else {
+        flush_target_step_omp(st, st->pending_tgt_idx, st->pending_3h, cur_3h);
+        memcpy(st->pending_3h, cur_3h, pts_bytes);
+        st->pending_tgt_idx++;
+    }
+}
+
+static void free_stream_resources(TmMediumBinStream* st) {
+    if (!st) return;
+    free(st->out_path);
+    free(st->target_steps);
+    free(st->hour_offsets);
+    free(st->step_byte_offsets);
+    free(st->prev_src);
+    free(st->pending_3h);
+    free(st->interp_buf);
+    free(st);
+}
+
+TmMediumBinStream* tm_med_stream_open(
+    const char* out_bin_path,
+    int32_t n_points,
+    int64_t reference_00z_ts,
+    const int32_t* target_steps,
+    const int32_t* hour_offsets,
+    int32_t n_target_steps,
+    int32_t n_threads,
+    TmSerializeResult* out_layout
+) {
+    if (!out_bin_path || !target_steps || !hour_offsets || n_points <= 0 || n_target_steps <= 0) {
+        return NULL;
+    }
+
+    TmMediumBinStream* st = (TmMediumBinStream*)calloc(1, sizeof(TmMediumBinStream));
+    if (!st) return NULL;
+    st->fd = -1;
+    st->pending_tgt_idx = -1;
+    st->n_points = n_points;
+    st->n_target_steps = n_target_steps;
+    st->n_threads = n_threads;
+    st->reference_00z_ts = reference_00z_ts;
+
+    size_t path_len = strlen(out_bin_path);
+    st->out_path = (char*)malloc(path_len + 1);
+    st->target_steps = (int32_t*)malloc((size_t)n_target_steps * sizeof(int32_t));
+    st->hour_offsets = (int32_t*)malloc((size_t)n_target_steps * sizeof(int32_t));
+    st->step_byte_offsets = (size_t*)malloc((size_t)n_target_steps * sizeof(size_t));
+    size_t step_buf_bytes = (size_t)n_points * sizeof(TmMediumTermPoint);
+    st->prev_src = (TmMediumTermPoint*)malloc(step_buf_bytes);
+    st->pending_3h = (TmMediumTermPoint*)malloc(step_buf_bytes);
+    st->interp_buf = (TmMediumTermPoint*)malloc(step_buf_bytes);
+
+    if (!st->out_path || !st->target_steps || !st->hour_offsets || !st->step_byte_offsets ||
+        !st->prev_src || !st->pending_3h || !st->interp_buf) {
+        free_stream_resources(st);
+        return NULL;
+    }
+
+    memcpy(st->out_path, out_bin_path, path_len + 1);
+    memcpy(st->target_steps, target_steps, (size_t)n_target_steps * sizeof(int32_t));
+    memcpy(st->hour_offsets, hour_offsets, (size_t)n_target_steps * sizeof(int32_t));
+
+    size_t header_len = 1 + 4 + 1 + 4 + 1 + varint_len_u64((uint64_t)reference_00z_ts);
+    size_t cur_off = header_len;
+    for (int32_t s = 0; s < n_target_steps; ++s) {
+        st->step_byte_offsets[s] = cur_off;
+        uint32_t zz = zigzag32(hour_offsets[s]);
+        size_t zz_len = varint_len_u64((uint64_t)zz);
+        cur_off += 2 + 1 + zz_len + 20 + 20;
+    }
+
+    st->header_len = (int32_t)header_len;
+    st->tag6_offset = cur_off;
+    st->pt_size = (int32_t)(cur_off + 30);
+    st->total_bytes = (size_t)n_points * (size_t)st->pt_size;
+
+    st->out_mmap = open_mmap_out(out_bin_path, st->total_bytes, &st->fd);
+    if (!st->out_mmap) {
+        free_stream_resources(st);
+        return NULL;
+    }
+
+    if (out_layout) {
+        out_layout->point_byte_size = st->pt_size;
+        out_layout->header_len = st->header_len;
+        out_layout->n_points = n_points;
+        out_layout->total_bytes = (int64_t)st->total_bytes;
+        out_layout->elapsed_ms = 0.0;
+    }
+    return st;
+}
+
+int tm_med_stream_push_step(
+    TmMediumBinStream* st,
+    int32_t step_hours,
+    const TmMediumTermPoint* pts,
+    int32_t n_points
+) {
+    if (!st || !pts || n_points != st->n_points) {
+        return TM_ERR_INVALID_ARG;
+    }
+    double t0 = omp_get_wtime();
+
+    if (!st->has_first_step) {
+        write_headers_and_tag6_omp(st, pts);
+        while (st->next_tgt_idx < st->n_target_steps && st->target_steps[st->next_tgt_idx] <= step_hours) {
+            emit_target_3h(st, pts);
+            st->next_tgt_idx++;
+        }
+        memcpy(st->prev_src, pts, (size_t)n_points * sizeof(TmMediumTermPoint));
+        st->prev_src_step = step_hours;
+        st->has_first_step = 1;
+    } else {
+        if (step_hours <= st->prev_src_step) {
+            return TM_ERR_INVALID_ARG;
+        }
+        while (st->next_tgt_idx < st->n_target_steps && st->target_steps[st->next_tgt_idx] <= step_hours) {
+            int32_t ts = st->target_steps[st->next_tgt_idx];
+            if (ts == step_hours) {
+                emit_target_3h(st, pts);
+            } else {
+                float w = (float)(ts - st->prev_src_step) / (float)(step_hours - st->prev_src_step);
+                lerp_mid_step_omp(st->prev_src, pts, w, st->interp_buf, st->n_points, st->n_threads);
+                emit_target_3h(st, st->interp_buf);
+            }
+            st->next_tgt_idx++;
+        }
+        memcpy(st->prev_src, pts, (size_t)n_points * sizeof(TmMediumTermPoint));
+        st->prev_src_step = step_hours;
+    }
+
+    st->total_write_ms += (omp_get_wtime() - t0) * 1000.0;
+    return TM_OK;
+}
+
+int tm_med_stream_finish(
+    TmMediumBinStream* st,
+    TmSerializeResult* out_res
+) {
+    if (!st) {
+        return TM_ERR_INVALID_ARG;
+    }
+    if (!st->has_first_step) {
+        tm_med_stream_abort(st);
+        return TM_ERR_INVALID_ARG;
+    }
+
+    double t0 = omp_get_wtime();
+
+    while (st->next_tgt_idx < st->n_target_steps) {
+        emit_target_3h(st, st->prev_src);
+        st->next_tgt_idx++;
+    }
+    flush_target_step_omp(st, st->pending_tgt_idx, st->pending_3h, NULL);
+
+    double total_ms = st->total_write_ms + (omp_get_wtime() - t0) * 1000.0;
+
+    if (out_res) {
+        out_res->point_byte_size = st->pt_size;
+        out_res->header_len = st->header_len;
+        out_res->n_points = st->n_points;
+        out_res->total_bytes = (int64_t)st->total_bytes;
+        out_res->elapsed_ms = total_ms;
+    }
+
+    if (st->out_mmap && st->total_bytes > 0) {
+        munmap(st->out_mmap, st->total_bytes);
+    }
+    if (st->fd >= 0) {
+        close(st->fd);
+    }
+    free_stream_resources(st);
+    return TM_OK;
+}
+
+void tm_med_stream_abort(TmMediumBinStream* st) {
+    if (!st) return;
+    if (st->out_mmap && st->total_bytes > 0) {
+        munmap(st->out_mmap, st->total_bytes);
+    }
+    if (st->fd >= 0) {
+        close(st->fd);
+    }
+    if (st->out_path) {
+        unlink(st->out_path);
+    }
+    free_stream_resources(st);
 }
