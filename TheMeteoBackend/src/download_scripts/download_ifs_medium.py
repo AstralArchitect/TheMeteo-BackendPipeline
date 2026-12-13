@@ -131,14 +131,16 @@ def _fast_download_grib_subset_medium(
     run_time: int,
     step: int,
     params: Sequence[str],
-    target_path: str,
+    target_path: Optional[str],
     resolution: str = "0p25",
-    span_workers: int = 4,
+    span_workers: int = 20,
+    extra_mirrors: Optional[Sequence[str]] = None,
     abort_event: Optional[threading.Event] = None,
-) -> Tuple[int, int, int]:
+) -> Tuple[int, int, int, Optional[bytes]]:
     """
-    Telecharge directement un sous-ensemble GRIB2 enfo/pf depuis un miroir public.
-    Retourne (n_bytes, n_spans, n_messages).
+    Telecharge directement un sous-ensemble GRIB2 enfo/pf depuis un ou plusieurs miroirs publics
+    (striping dynamique intra-pas par file de spans) et ecrit sur disque ou retourne le buffer RAM.
+    Retourne (n_bytes, n_spans, n_messages, data_bytes_or_none).
     """
     url_base = _build_direct_grib_base_url_medium(mirror, ymd, run_time, step, resolution=resolution)
     if not url_base:
@@ -184,45 +186,102 @@ def _fast_download_grib_subset_medium(
 
     spans = _coalesce_grib_ranges(matched_ranges, gap_bytes=1024 * 1024)
 
-    def _fetch_one_span(span_idx: int, span_start: int, span_end: int, msgs: List[Tuple[int, int]]) -> Tuple[int, bytes]:
+    # Verification rapide d'un miroir secondaire pour le striping intra-pas (work-stealing)
+    active_mirrors: List[Tuple[str, Any, str]] = [(mirror, sess, grib_url)]
+    if extra_mirrors and len(spans) >= 16:
+        for sec_m in extra_mirrors:
+            if sec_m == mirror or sec_m == "aws" or sec_m not in DIRECT_MIRROR_BASES:
+                continue
+            sec_base = _build_direct_grib_base_url_medium(sec_m, ymd, run_time, step, resolution=resolution)
+            if not sec_base:
+                continue
+            try:
+                sec_sess = _get_mirror_session(sec_m)
+                sec_grib = sec_base + ".grib2"
+                if sec_sess.head(sec_grib, timeout=2.5).status_code == 200:
+                    active_mirrors.append((sec_m, sec_sess, sec_grib))
+                    if len(active_mirrors) >= 2:
+                        break
+            except Exception:
+                continue
+
+    def _fetch_one_span_on(
+        m_name: str,
+        m_sess: Any,
+        m_url: str,
+        span_start: int,
+        span_end: int,
+        msgs: List[Tuple[int, int]],
+    ) -> bytes:
         if abort_event is not None and abort_event.is_set():
             raise RuntimeError("Telechargement annule (abort_event)")
         expected_len = span_end - span_start
         headers = {"Range": f"bytes={span_start}-{span_end - 1}"}
-        resp = sess.get(grib_url, headers=headers, timeout=(8.0, 60.0))
+        resp = m_sess.get(m_url, headers=headers, timeout=(8.0, 60.0))
         if resp.status_code not in (200, 206):
             resp.raise_for_status()
         data = resp.content
         if resp.status_code == 206:
             if len(data) != expected_len:
-                raise IOError(f"Longueur Range inattendue sur {mirror} ({len(data)} != {expected_len})")
+                raise IOError(f"Longueur Range inattendue sur {m_name} ({len(data)} != {expected_len})")
             base_buf = data
         else:
             if len(data) < span_end:
-                raise IOError(f"Reponse 200 tronquee sur {mirror} ({len(data)} < {span_end})")
+                raise IOError(f"Reponse 200 tronquee sur {m_name} ({len(data)} < {span_end})")
             base_buf = data[span_start:span_end]
 
         if len(msgs) == 1 and msgs[0][0] == 0 and msgs[0][1] == expected_len:
-            return span_idx, base_buf
+            return base_buf
         mv = memoryview(base_buf)
-        return span_idx, b"".join(mv[rel_off:rel_off + msg_len] for rel_off, msg_len in msgs)
+        return b"".join(mv[rel_off:rel_off + msg_len] for rel_off, msg_len in msgs)
 
-    intra_workers = min(2 if mirror == "aws" else max(1, span_workers), len(spans))
+    intra_workers = min(2 if (mirror == "aws" and len(active_mirrors) == 1) else max(1, span_workers), len(spans))
     ordered_chunks: List[Optional[bytes]] = [None] * len(spans)
 
     if intra_workers <= 1:
         for idx_i, (s_start, s_end, s_msgs) in enumerate(spans):
-            _, chunk_bytes = _fetch_one_span(idx_i, s_start, s_end, s_msgs)
-            ordered_chunks[idx_i] = chunk_bytes
+            ordered_chunks[idx_i] = _fetch_one_span_on(mirror, sess, grib_url, s_start, s_end, s_msgs)
     else:
-        with ThreadPoolExecutor(max_workers=intra_workers, thread_name_prefix=f"RangeMid-{mirror}") as pool:
-            futs = [
-                pool.submit(_fetch_one_span, idx_i, s_start, s_end, s_msgs)
-                for idx_i, (s_start, s_end, s_msgs) in enumerate(spans)
-            ]
-            for fut in futs:
-                idx_i, chunk_bytes = fut.result()
+        cursor_lock = threading.Lock()
+        next_idx = 0
+        n_spans = len(spans)
+
+        def _worker_loop(w_id: int) -> None:
+            nonlocal next_idx
+            # Repartition dynamique: le miroir secondaire prend ~40% des workers,
+            # mais comme chaque worker tire a la demande, le plus rapide absorbe plus de spans.
+            if len(active_mirrors) > 1 and (w_id % 5) in (1, 3):
+                pref_m, pref_sess, pref_url = active_mirrors[1]
+            else:
+                pref_m, pref_sess, pref_url = active_mirrors[0]
+
+            while True:
+                if abort_event is not None and abort_event.is_set():
+                    raise RuntimeError("Telechargement annule (abort_event)")
+                with cursor_lock:
+                    if next_idx >= n_spans:
+                        return
+                    idx_i = next_idx
+                    next_idx += 1
+
+                s_start, s_end, s_msgs = spans[idx_i]
+                try:
+                    chunk_bytes = _fetch_one_span_on(pref_m, pref_sess, pref_url, s_start, s_end, s_msgs)
+                except Exception:
+                    if pref_m != mirror:
+                        chunk_bytes = _fetch_one_span_on(mirror, sess, grib_url, s_start, s_end, s_msgs)
+                    else:
+                        raise
                 ordered_chunks[idx_i] = chunk_bytes
+
+        with ThreadPoolExecutor(max_workers=intra_workers, thread_name_prefix=f"RangeMid-{mirror}") as pool:
+            futs = [pool.submit(_worker_loop, w_id) for w_id in range(intra_workers)]
+            for fut in futs:
+                fut.result()
+
+    if target_path is None:
+        buf = b"".join(c for c in ordered_chunks if c)
+        return len(buf), len(spans), len(matched_ranges), buf
 
     total_written = 0
     with open(target_path, "wb") as out_f:
@@ -231,7 +290,7 @@ def _fast_download_grib_subset_medium(
                 out_f.write(chunk_bytes)
                 total_written += len(chunk_bytes)
 
-    return total_written, len(spans), len(matched_ranges)
+    return total_written, len(spans), len(matched_ranges), None
 
 
 def download_ifs_medium_step(
@@ -243,13 +302,14 @@ def download_ifs_medium_step(
     max_retries: int = DEFAULT_MAX_RETRIES,
     force_download: bool = False,
     resolution: str = "0p25",
-    span_workers: int = 4,
+    span_workers: int = 20,
     controller: Optional[AdaptiveBandwidthController] = None,
     abort_event: Optional[threading.Event] = None,
+    return_bytes: bool = False,
 ) -> Dict[str, Any]:
     """
     Telecharge une echeance IFS Moyen Terme (enfo/pf 50 membres)
-    avec bascule multi-miroirs, striping et telemetrie detaillee.
+    avec bascule multi-miroirs, striping intra-pas et mode buffer RAM direct.
     """
     t_step_start = time.perf_counter()
     enfo_path = cache_dir / f"enfo_step_{step:03d}.grib2"
@@ -260,6 +320,7 @@ def download_ifs_medium_step(
             "step": step,
             "mirror": "cache",
             "enfo_path": enfo_path,
+            "enfo_bytes_data": None,
             "enfo_bytes": enfo_bytes,
             "total_bytes": enfo_bytes,
             "enfo_s": 0.0,
@@ -291,19 +352,22 @@ def download_ifs_medium_step(
             attempt += 1
             try:
                 t0 = time.perf_counter()
-                n_bytes, n_spans, n_msgs = _fast_download_grib_subset_medium(
+                extra_m = [m for m in mirror_plan if m != curr_source]
+                n_bytes, n_spans, n_msgs, mem_buf = _fast_download_grib_subset_medium(
                     mirror=curr_source,
                     ymd=ymd,
                     run_time=run_time,
                     step=step,
                     params=MEDIUM_0P25_ENFO_PARAMS,
-                    target_path=tmp_enfo,
+                    target_path=None if return_bytes else tmp_enfo,
                     resolution=resolution,
                     span_workers=span_workers,
+                    extra_mirrors=extra_m,
                     abort_event=abort_event,
                 )
                 enfo_s = time.perf_counter() - t0
-                os.replace(tmp_enfo, enfo_path)
+                if not return_bytes:
+                    os.replace(tmp_enfo, enfo_path)
 
                 total_s = time.perf_counter() - t_step_start
                 mb = n_bytes / (1024.0 * 1024.0)
@@ -319,7 +383,8 @@ def download_ifs_medium_step(
                 return {
                     "step": step,
                     "mirror": curr_source,
-                    "enfo_path": enfo_path,
+                    "enfo_path": None if return_bytes else enfo_path,
+                    "enfo_bytes_data": mem_buf,
                     "enfo_bytes": n_bytes,
                     "total_bytes": n_bytes,
                     "enfo_s": enfo_s,

@@ -33,26 +33,27 @@ AROME_SCHEDULE = [
     (21, 3.75),  # 21z -> disponible vers 00h45 UTC
 ]
 
-ECMWF_SCHEDULE = [
-    (0, 7 + 35 / 60),   # 00z -> fin diffusion 07h34 UTC, disponible vers 07h35 UTC
-    (6, 6 + 32 / 60),   # 06z -> fin diffusion 12h27 UTC (pas 0-144h), disponible vers 12h32 UTC
-    (12, 7 + 35 / 60),  # 12z -> fin diffusion 19h34 UTC, disponible vers 19h35 UTC
-    (18, 6 + 32 / 60),  # 18z -> fin diffusion 00h27 UTC (pas 0-144h), disponible vers 00h32 UTC
+AIFS_SCHEDULE = [
+    (0, 7 + 45 / 60),   # 00z -> fin diffusion 07h40 UTC, disponible vers 07h45 UTC
+    (6, 7 + 45 / 60),   # 06z -> fin diffusion 13h40 UTC, disponible vers 13h45 UTC
+    (12, 7 + 45 / 60),  # 12z -> fin diffusion 19h40 UTC, disponible vers 19h45 UTC
+    (18, 7 + 45 / 60),  # 18z -> fin diffusion 01h40 UTC, disponible vers 01h45 UTC
 ]
+ECMWF_SCHEDULE = AIFS_SCHEDULE
 
-# Les fichiers IFS 0.1° (0p1, runs 00z, 06z, 12z, 18z) arrivent apres les fichiers 0.25°
+# Horaires réels de diffusion IFS 0.1° (0p1, runs 00z, 06z, 12z, 18z) sur data.ecmwf.int / aws
 ECMWF_0P1_SHORT_SCHEDULE = [
-    (0, 10 + 30 / 60),   # 00z -> disponible vers 10h30 UTC
-    (6, 9 + 50 / 60),    # 06z -> disponible vers 15h50 UTC
-    (12, 10 + 25 / 60),  # 12z -> disponible vers 22h25 UTC
-    (18, 9 + 35 / 60),   # 18z -> disponible vers 03h35 UTC
+    (0, 9 + 45 / 60),   # 00z -> oper 09h34 + enfo 09h40/09h44 -> disponible vers 09h45 UTC
+    (6, 9 + 10 / 60),   # 06z -> oper 14h27 + enfo 15h04/15h08 -> disponible vers 15h10 UTC
+    (12, 9 + 45 / 60),  # 12z -> oper 21h34 + enfo 21h40/21h44 -> disponible vers 21h45 UTC
+    (18, 9 + 10 / 60),  # 18z -> oper 02h27 + enfo 03h04/03h07 -> disponible vers 03h10 UTC
 ]
 
 ECMWF_0P1_MEDIUM_SCHEDULE = [
-    (0, 12 + 15 / 60),   # 00z -> disponible vers 12h15 UTC
-    (6, 10 + 45 / 60),   # 06z -> disponible vers 16h45 UTC
-    (12, 12 + 0 / 60),   # 12z -> disponible vers 00h00 UTC
-    (18, 10 + 50 / 60),  # 18z -> disponible vers 04h50 UTC
+    (0, 9 + 55 / 60),   # 00z -> enfo 204h 09h40/09h55 -> disponible vers 09h55 UTC
+    (6, 9 + 20 / 60),   # 06z -> enfo 144h 15h04/15h15 -> disponible vers 15h20 UTC
+    (12, 9 + 55 / 60),  # 12z -> enfo 192h 21h40/21h54 -> disponible vers 21h55 UTC
+    (18, 9 + 20 / 60),  # 18z -> enfo 144h 03h04/03h16 -> disponible vers 03h20 UTC
 ]
 
 ECMWF_0P1_SCHEDULE = ECMWF_0P1_SHORT_SCHEDULE
@@ -178,6 +179,39 @@ def check_ecmwf_upstream(timeout: float = 18.0) -> Tuple[Optional[str], Optional
         return None, None, f"Sonde ECMWF en attente ou indisponible ({e})"
 
 
+def check_aifs_upstream(timeout: float = 15.0) -> Tuple[Optional[str], str]:
+    """
+    Sonde ECMWF Open Data (AIFS-ENS 0.25°) par requetes HEAD legeres pour detecter
+    le dernier run complet (step 360h) disponible.
+    """
+    session = requests.Session()
+    now_utc = datetime.now(timezone.utc)
+    t_start = time.monotonic()
+    mirrors = (
+        "https://data.ecmwf.int/forecasts",
+        "https://storage.googleapis.com/ecmwf-open-data",
+    )
+
+    for day_offset in range(0, 3):
+        dt = now_utc - timedelta(days=day_offset)
+        ymd = dt.strftime("%Y%m%d")
+        for rt in (18, 12, 6, 0):
+            if time.monotonic() - t_start > timeout:
+                break
+            cand_dt = datetime(dt.year, dt.month, dt.day, rt, 0, tzinfo=timezone.utc)
+            if cand_dt > now_utc:
+                continue
+            run_iso = cand_dt.strftime("%Y-%m-%dT%H:00:00Z")
+            for base in mirrors:
+                if time.monotonic() - t_start > timeout:
+                    break
+                u_end = f"{base}/{ymd}/{rt:02d}z/aifs-ens/0p25/enfo/{ymd}{rt:02d}0000-360h-enfo-pf.index"
+                if _probe_head_with_retries(session, u_end, max_retries=1, timeout=3.5) == 200:
+                    return run_iso, f"ECMWF AIFS {rt:02d}z ({ymd}) disponible"
+
+    return None, "Sonde AIFS : aucun run complet confirme (en attente)"
+
+
 def check_ecmwf_0p1_upstream(timeout: float = 18.0) -> Tuple[Optional[str], Optional[str], str]:
     """
     Sonde ECMWF Open Data (0p1) par requetes HEAD legeres pour detecter les derniers
@@ -188,9 +222,9 @@ def check_ecmwf_0p1_upstream(timeout: float = 18.0) -> Tuple[Optional[str], Opti
     t_start = time.monotonic()
 
     mirrors = (
-        ("google", "https://storage.googleapis.com/ecmwf-open-data"),
         ("ecmwf", "https://data.ecmwf.int/forecasts"),
         ("aws", "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"),
+        ("google", "https://storage.googleapis.com/ecmwf-open-data"),
     )
 
     short_iso: Optional[str] = None
@@ -282,10 +316,10 @@ def get_operational_schedule_status() -> Dict[str, Any]:
                         "eta_str": _format_eta(eta_mins)
                     }
 
-    # 2. Prochain ECMWF attendu
+    # 2. Prochain AIFS 0.25° attendu
     next_ecmwf = None
     min_ecmwf_wait = timedelta(days=99)
-    for hour, delay in ECMWF_SCHEDULE:
+    for hour, delay in AIFS_SCHEDULE:
         for day_offset in [-1, 0, 1]:
             run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
             avail_dt = run_dt + timedelta(hours=delay)
@@ -406,20 +440,20 @@ def is_strictly_newer_run(upstream_run: Optional[str], local_run: Optional[str])
 def should_trigger_pipeline(state_file: Path = Path("data/.pipeline_state.json"), check_arome: bool = True) -> Tuple[bool, Dict[str, Any]]:
     """
     Fonction pivot appelée par le Daemon :
-    Compare l'état amont (S3 AROME & ECMWF) avec le dernier run traité localement.
+    Compare l'état amont (S3 AROME, ECMWF IFS 0.1° Short/Medium, AIFS) avec le dernier run traité localement.
     Retourne : (do_trigger, report_dict)
     """
     local_state = get_latest_local_state(state_file)
     arome_latest, arome_ok, arome_msg = check_arome_upstream() if check_arome else (None, False, "AROME désactivé")
-    ifs_latest, aifs_latest, ecmwf_msg = check_ecmwf_upstream()
     ifs_0p1_short_latest, ifs_0p1_med_latest, ecmwf_0p1_msg = check_ecmwf_0p1_upstream()
+    aifs_latest, aifs_msg = check_aifs_upstream()
 
     arome_is_new = (check_arome and arome_ok and is_strictly_newer_run(arome_latest, local_state.get("arome_latest_run")))
-    ifs_is_new = is_strictly_newer_run(ifs_latest, local_state.get("ifs_latest_run"))
     ifs_0p1_is_new = is_strictly_newer_run(ifs_0p1_short_latest, local_state.get("ifs_0p1_latest_run"))
     ifs_medium_0p1_is_new = is_strictly_newer_run(ifs_0p1_med_latest, local_state.get("ifs_medium_0p1_latest_run"))
+    aifs_is_new = is_strictly_newer_run(aifs_latest, local_state.get("aifs_latest_run"))
 
-    needs_trigger = arome_is_new or ifs_is_new or ifs_0p1_is_new or ifs_medium_0p1_is_new
+    needs_trigger = arome_is_new or ifs_0p1_is_new or ifs_medium_0p1_is_new or aifs_is_new
 
     report = {
         "needs_trigger": needs_trigger,
@@ -427,16 +461,19 @@ def should_trigger_pipeline(state_file: Path = Path("data/.pipeline_state.json")
         "arome_local": local_state.get("arome_latest_run"),
         "arome_is_new": arome_is_new,
         "arome_status": arome_msg,
-        "ifs_upstream": ifs_latest,
+        "ifs_upstream": ifs_0p1_med_latest,
         "ifs_local": local_state.get("ifs_latest_run"),
-        "ifs_is_new": ifs_is_new,
+        "ifs_is_new": ifs_medium_0p1_is_new,
+        "aifs_upstream": aifs_latest,
+        "aifs_local": local_state.get("aifs_latest_run"),
+        "aifs_is_new": aifs_is_new,
         "ifs_0p1_upstream": ifs_0p1_short_latest,
         "ifs_0p1_local": local_state.get("ifs_0p1_latest_run"),
         "ifs_0p1_is_new": ifs_0p1_is_new,
         "ifs_medium_0p1_upstream": ifs_0p1_med_latest,
         "ifs_medium_0p1_local": local_state.get("ifs_medium_0p1_latest_run"),
         "ifs_medium_0p1_is_new": ifs_medium_0p1_is_new,
-        "ecmwf_status": ecmwf_msg,
+        "ecmwf_status": aifs_msg,
         "ecmwf_0p1_status": ecmwf_0p1_msg,
         "last_success_utc": local_state.get("last_success_utc"),
         "schedule": get_operational_schedule_status()

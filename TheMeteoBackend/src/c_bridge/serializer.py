@@ -139,6 +139,37 @@ def _configure_serializer_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
     lib.tm_med_stream_abort.argtypes = [ctypes.c_void_p]
     lib.tm_med_stream_abort.restype = None
 
+    lib.tm_downscale_bin_by_index_map.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(TmSerializeResult),
+    ]
+    lib.tm_downscale_bin_by_index_map.restype = ctypes.c_int
+
+    lib.tm_splice_extended_bin.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(TmSerializeResult),
+    ]
+    lib.tm_splice_extended_bin.restype = ctypes.c_int
+
     lib._tm_serializer_configured = True
     return lib
 
@@ -480,3 +511,93 @@ class MediumBinStream:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if not self._finished:
             self.abort()
+
+
+def downscale_bin_by_index_map(
+    src_bin_path: Union[str, Path],
+    dst_bin_path: Union[str, Path],
+    src_n_points: int,
+    point_byte_size: int,
+    dst_to_src_idx: np.ndarray,
+    n_lat: int = 721,
+    n_lon: int = 1440,
+    lat_max: float = 90.0,
+    lon_min: float = -180.0,
+    grid_step_deg: float = 0.25,
+    overwrite_lat_lon: bool = True,
+    n_threads: int = 0,
+    so_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Downscale un .bin Protobuf 0.1° -> grille reguliere 0.25° en C OpenMP."""
+    idx_arr = np.ascontiguousarray(dst_to_src_idx, dtype=np.int32)
+    if idx_arr.size != int(n_lat) * int(n_lon):
+        raise ValueError(f"dst_to_src_idx size {idx_arr.size} != {n_lat * n_lon}")
+
+    dst_path = Path(dst_bin_path)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = Path(f"{dst_path}.tmp")
+
+    lib = _configure_serializer_lib(so_path)
+    res = TmSerializeResult()
+    rc = lib.tm_downscale_bin_by_index_map(
+        str(src_bin_path).encode("utf-8"),
+        str(tmp_dst).encode("utf-8"),
+        ctypes.c_int32(int(src_n_points)),
+        ctypes.c_int32(int(point_byte_size)),
+        idx_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.c_int32(int(n_lat)),
+        ctypes.c_int32(int(n_lon)),
+        ctypes.c_double(float(lat_max)),
+        ctypes.c_double(float(lon_min)),
+        ctypes.c_double(float(grid_step_deg)),
+        ctypes.c_int32(1 if overwrite_lat_lon else 0),
+        ctypes.c_int32(int(n_threads)),
+        ctypes.byref(res),
+    )
+    if rc != 0:
+        if tmp_dst.exists():
+            tmp_dst.unlink()
+        msg = lib.tm_strerror(rc).decode("utf-8", errors="replace")
+        raise RuntimeError(f"tm_downscale_bin_by_index_map erreur {rc}: {msg}")
+    os.replace(tmp_dst, dst_path)
+    return res.to_dict()
+
+
+def splice_extended_bin(
+    med_0p25_bin_path: Union[str, Path],
+    med_point_byte_size: int,
+    aifs_bin_path: Union[str, Path],
+    aifs_point_byte_size: int,
+    out_bin_path: Union[str, Path],
+    n_points: int = 721 * 1440,
+    aifs_header_skip: int = 16,
+    consume_inputs: bool = True,
+    n_threads: int = 0,
+    so_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Assemble IFS Moyen 0.25° + AIFS Long Terme vers global_extended_forecast.bin (punch-hole Linux)."""
+    out_path = Path(out_bin_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = Path(f"{out_path}.tmp")
+
+    lib = _configure_serializer_lib(so_path)
+    res = TmSerializeResult()
+    rc = lib.tm_splice_extended_bin(
+        str(med_0p25_bin_path).encode("utf-8"),
+        ctypes.c_int32(int(med_point_byte_size)),
+        str(aifs_bin_path).encode("utf-8"),
+        ctypes.c_int32(int(aifs_point_byte_size)),
+        ctypes.c_int32(int(aifs_header_skip)),
+        str(tmp_out).encode("utf-8"),
+        ctypes.c_int32(int(n_points)),
+        ctypes.c_int32(1 if consume_inputs else 0),
+        ctypes.c_int32(int(n_threads)),
+        ctypes.byref(res),
+    )
+    if rc != 0:
+        if tmp_out.exists():
+            tmp_out.unlink()
+        msg = lib.tm_strerror(rc).decode("utf-8", errors="replace")
+        raise RuntimeError(f"tm_splice_extended_bin erreur {rc}: {msg}")
+    os.replace(tmp_out, out_path)
+    return res.to_dict()

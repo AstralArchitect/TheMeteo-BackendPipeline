@@ -923,7 +923,11 @@ def parse_aifs_stream(
     stop_event: Optional[Any] = None,
     on_aifs_done: Optional[Callable[[Path, Dict[str, Any]], None]] = None,
     logger: Optional[Any] = None,
-    num_proc: Optional[int] = None
+    num_proc: Optional[int] = None,
+    point_byte_size: int = 5443,
+    aifs_rel_offset: int = 2601,
+    output_meta_path: Optional[Path] = None,
+    force_reinit: bool = False,
 ) -> Dict[str, Any]:
     """
     Pipeline AIFS en streaming au fil de l'eau :
@@ -979,15 +983,21 @@ def parse_aifs_stream(
     print(f"📦 Cible Binaire Directe : {output_bin_path}", flush=True)
     print("=" * 88, flush=True)
 
-    # Vérification / initialisation séquentielle sans mmap de 5.95 Go
+    # Vérification / initialisation séquentielle sans mmap
+    output_bin_path = Path(output_bin_path)
+    if force_reinit and output_bin_path.exists():
+        try:
+            output_bin_path.unlink()
+        except Exception:
+            pass
     ensure_extended_bin_file_initialized(
         output_bin_path=output_bin_path,
         reference_00z_ts=reference_00z_ts,
-        point_byte_size=5443
+        point_byte_size=point_byte_size
     )
 
     # Pré-allocation des tampons réutilisables pour 1 latitude (~24 Mo total en L3/RAM, 0 mmap global)
-    row_bin_buf = np.empty(N_LON * 5443, dtype=np.uint8)
+    row_bin_buf = np.empty(N_LON * point_byte_size, dtype=np.uint8)
     lons = np.linspace(-180.0, 179.75, N_LON, dtype=np.float32)
     shift_arr = np.clip(round_half_up(lons / 90.0).astype(np.int32), -2, 2)
     lat_buf_8 = np.empty((8, N_VARS, N_MEMBERS, N_LON), dtype=np.float32)
@@ -1098,8 +1108,8 @@ def parse_aifs_stream(
                 out_floats=out_floats,
                 out_bytes=out_bytes,
                 out_precip_sum=out_precip_sum,
-                point_byte_size=5443,
-                aifs_rel_offset=2601
+                point_byte_size=point_byte_size,
+                aifs_rel_offset=aifs_rel_offset
             )
             t_calc = time.time() - t_calc0
 
@@ -1159,6 +1169,47 @@ def parse_aifs_stream(
 
     with open(run_meta, "w", encoding="utf-8") as f:
         json.dump(metadata_dict, f, indent=2, ensure_ascii=False)
+
+    if output_meta_path is not None:
+        from src.proto.themeteo_pb2 import ExtendedForecastPointPayload
+        total_pts = N_LAT * N_LON
+        export_meta = {
+            "format": "themeteo_binary_v1",
+            "version": 3,
+            "format_version": 4,
+            "aifs_steps_per_day": 4,
+            "model": "aifs_long_term",
+            "domain": "global",
+            "point_byte_size": int(point_byte_size),
+            "total_file_size_bytes": int(total_pts * point_byte_size),
+            "spatial_shape": [N_LAT, N_LON],
+            "bounds": {
+                "lat_max": 90.0,
+                "lat_min": -90.0,
+                "lon_min": -180.0,
+                "lon_max": 179.75,
+                "resolution": 0.25,
+                "latitude_resolution": 0.25,
+            },
+            "reference_00z_timestamp_utc": int(reference_00z_ts),
+            "reference_00z_datetime_utc": day0_midnight_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "latest_run_datetime_utc": runtime_str,
+            "n_medium_steps": 0,
+            "has_aifs_long_term": True,
+            "aifs_days": list(range(8, 8 + n_days)),
+            "offsets_solar_formula": "hour_offsets_utc = [0, 6, 12, 18] - 6 * round(lon / 90.0)",
+        }
+        out_meta_p = Path(output_meta_path)
+        out_meta_p.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_meta_p, "w", encoding="utf-8") as f_m:
+            json.dump(export_meta, f_m, indent=2, ensure_ascii=False)
+
+        paris_idx = 165 * N_LON + 729
+        with open(output_bin_path, "rb") as f_chk:
+            f_chk.seek(paris_idx * point_byte_size)
+            pb = ExtendedForecastPointPayload.FromString(f_chk.read(point_byte_size))
+        assert len(pb.long_term_days) == n_days
+        print(f"  ✓ Validation Protobuf AIFS standalone Paris (#{paris_idx:,}) : {n_days} jours OK", flush=True)
 
     total_time = time.time() - t_total0
     print("=" * 88, flush=True)
@@ -1403,8 +1454,8 @@ def run_global_forecast_generation(
                 out_floats=out_floats,
                 out_bytes=out_bytes,
                 out_precip_sum=out_precip_sum,
-                point_byte_size=5443,
-                aifs_rel_offset=2601
+                point_byte_size=point_byte_size,
+                aifs_rel_offset=aifs_rel_offset
             )
             t_calc = time.time() - t_calc0
 
@@ -1457,6 +1508,47 @@ def run_global_forecast_generation(
 
     with open(run_meta, "w", encoding="utf-8") as f:
         json.dump(metadata_dict, f, indent=2, ensure_ascii=False)
+
+    if output_meta_path is not None:
+        from src.proto.themeteo_pb2 import ExtendedForecastPointPayload
+        total_pts = N_LAT * N_LON
+        export_meta = {
+            "format": "themeteo_binary_v1",
+            "version": 3,
+            "format_version": 4,
+            "aifs_steps_per_day": 4,
+            "model": "aifs_long_term",
+            "domain": "global",
+            "point_byte_size": int(point_byte_size),
+            "total_file_size_bytes": int(total_pts * point_byte_size),
+            "spatial_shape": [N_LAT, N_LON],
+            "bounds": {
+                "lat_max": 90.0,
+                "lat_min": -90.0,
+                "lon_min": -180.0,
+                "lon_max": 179.75,
+                "resolution": 0.25,
+                "latitude_resolution": 0.25,
+            },
+            "reference_00z_timestamp_utc": int(reference_00z_ts),
+            "reference_00z_datetime_utc": day0_midnight_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "latest_run_datetime_utc": runtime_str,
+            "n_medium_steps": 0,
+            "has_aifs_long_term": True,
+            "aifs_days": list(range(8, 8 + n_days)),
+            "offsets_solar_formula": "hour_offsets_utc = [0, 6, 12, 18] - 6 * round(lon / 90.0)",
+        }
+        out_meta_p = Path(output_meta_path)
+        out_meta_p.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_meta_p, "w", encoding="utf-8") as f_m:
+            json.dump(export_meta, f_m, indent=2, ensure_ascii=False)
+
+        paris_idx = 165 * N_LON + 729
+        with open(output_bin_path, "rb") as f_chk:
+            f_chk.seek(paris_idx * point_byte_size)
+            pb = ExtendedForecastPointPayload.FromString(f_chk.read(point_byte_size))
+        assert len(pb.long_term_days) == n_days
+        print(f"  ✓ Validation Protobuf AIFS standalone Paris (#{paris_idx:,}) : {n_days} jours OK", flush=True)
 
     print(f"✅ Génération Prévision Mondiale AIFS terminée en {time.time() - t_total0:.2f}s !", flush=True)
     return metadata_dict

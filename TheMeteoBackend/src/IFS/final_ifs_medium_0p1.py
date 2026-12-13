@@ -25,10 +25,15 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.c_bridge.mid_term import MID_TERM_POINT_DTYPE, finalize_mid_term_3h_grid
-from src.c_bridge.serializer import serialize_medium_term_buf
+from src.c_bridge.serializer import (
+    downscale_bin_by_index_map,
+    serialize_medium_term_buf,
+    splice_extended_bin,
+)
 from src.proto.themeteo_pb2 import ExtendedForecastPointPayload
 from src.utils.ram_storage import get_ram_base_dir
 from src.utils.variable_mesh_0p1 import (
+    build_0p25_to_0p1_index_map,
     build_metadata_mesh_descriptor,
     load_or_build_variable_mesh_0p1,
     lookup_point_index,
@@ -236,6 +241,183 @@ def create_final_ifs_medium_0p1_bin(
         "point_byte_size": point_byte_size,
         "total_bytes": total_expected_bytes,
         "elapsed_s": total_s,
+    }
+
+
+def downscale_ifs_medium_0p1_to_0p25(
+    src_bin_0p1: Path,
+    src_meta_0p1: Union[Path, Dict[str, Any]],
+    dst_bin_0p25: Path,
+    dst_meta_0p25: Path,
+    n_threads: int = 0,
+) -> Dict[str, Any]:
+    """Downscale ifs_medium_term_0p1.bin -> cache 0.25° (721x1440) en memoire avant splice AIFS."""
+    meta = (
+        json.loads(Path(src_meta_0p1).read_text(encoding="utf-8"))
+        if not isinstance(src_meta_0p1, dict)
+        else src_meta_0p1
+    )
+    n_lat, n_lon = 721, 1440
+    total_0p25 = n_lat * n_lon
+    pt_size = int(meta["point_byte_size"])
+    src_n_points = int(meta["total_points"])
+
+    mesh = load_or_build_variable_mesh_0p1()
+    idx_map = build_0p25_to_0p1_index_map(
+        mesh["tile_mask"], mesh["tile_offsets"], n_lat=n_lat, n_lon=n_lon
+    )
+
+    t0 = time.perf_counter()
+    res = downscale_bin_by_index_map(
+        src_bin_path=src_bin_0p1,
+        dst_bin_path=dst_bin_0p25,
+        src_n_points=src_n_points,
+        point_byte_size=pt_size,
+        dst_to_src_idx=idx_map,
+        n_lat=n_lat,
+        n_lon=n_lon,
+        lat_max=90.0,
+        lon_min=-180.0,
+        grid_step_deg=0.25,
+        overwrite_lat_lon=True,
+        n_threads=n_threads,
+    )
+    dt_s = time.perf_counter() - t0
+
+    meta_0p25 = {
+        "model": "ifs_medium_0p25_from_0p1",
+        "point_byte_size": pt_size,
+        "total_points": total_0p25,
+        "total_file_size_bytes": total_0p25 * pt_size,
+        "spatial_shape": [n_lat, n_lon],
+        "reference_00z_timestamp_utc": int(meta["reference_00z_timestamp_utc"]),
+        "reference_00z_datetime_utc": meta["reference_00z_datetime_utc"],
+        "latest_run_datetime_utc": meta["latest_run_datetime_utc"],
+        "n_medium_steps": int(meta["n_medium_steps"]),
+        "min_hour_offset_from_00z": int(meta["min_hour_offset_from_00z"]),
+        "max_hour_offset_from_00z": int(meta["max_hour_offset_from_00z"]),
+        "hour_offsets_from_00z": [int(h) for h in meta["hour_offsets_from_00z"]],
+    }
+    dst_meta_0p25 = Path(dst_meta_0p25)
+    dst_meta_0p25.parent.mkdir(parents=True, exist_ok=True)
+    with open(dst_meta_0p25, "w", encoding="utf-8") as f:
+        json.dump(meta_0p25, f, indent=2, ensure_ascii=False)
+
+    print(
+        f"  ✓ Downscale IFS Moyen 0.1° -> 0.25° ({total_0p25:,} pts, "
+        f"{(total_0p25 * pt_size) / (1024**3):.2f} Go) en {dt_s:.2f}s -> {dst_bin_0p25}",
+        flush=True,
+    )
+    return {
+        "output_bin": str(dst_bin_0p25),
+        "output_meta": str(dst_meta_0p25),
+        "total_bytes": int(res["total_bytes"]),
+        "elapsed_s": dt_s,
+    }
+
+
+def assemble_spliced_extended_bin(
+    med_0p25_bin: Path,
+    med_0p25_meta: Union[Path, Dict[str, Any]],
+    aifs_bin: Path,
+    aifs_meta: Union[Path, Dict[str, Any]],
+    output_bin: Path,
+    output_meta: Path,
+    consume_inputs: bool = True,
+    n_threads: int = 0,
+) -> Dict[str, Any]:
+    """Assemble IFS Moyen 0.25° (downgrade) + AIFS Long Terme -> global_extended_forecast.bin."""
+    m_med = (
+        json.loads(Path(med_0p25_meta).read_text(encoding="utf-8"))
+        if not isinstance(med_0p25_meta, dict)
+        else med_0p25_meta
+    )
+    m_aifs = (
+        json.loads(Path(aifs_meta).read_text(encoding="utf-8"))
+        if not isinstance(aifs_meta, dict)
+        else aifs_meta
+    )
+
+    n_lat, n_lon = 721, 1440
+    total_points = n_lat * n_lon
+    med_pt_size = int(m_med["point_byte_size"])
+    aifs_pt_size = int(m_aifs["point_byte_size"])
+    aifs_header_skip = 16
+
+    t0 = time.perf_counter()
+    res = splice_extended_bin(
+        med_0p25_bin_path=med_0p25_bin,
+        med_point_byte_size=med_pt_size,
+        aifs_bin_path=aifs_bin,
+        aifs_point_byte_size=aifs_pt_size,
+        out_bin_path=output_bin,
+        n_points=total_points,
+        aifs_header_skip=aifs_header_skip,
+        consume_inputs=consume_inputs,
+        n_threads=n_threads,
+    )
+    dt_s = time.perf_counter() - t0
+    out_pt_size = int(res["point_byte_size"])
+    total_bytes = int(res["total_bytes"])
+
+    hour_offsets = [int(h) for h in m_med["hour_offsets_from_00z"]]
+    aifs_days = [int(d) for d in m_aifs.get("aifs_days", list(range(8, 15)))]
+    export_metadata = {
+        "format": "themeteo_binary_v1",
+        "version": 3,
+        "format_version": 3,
+        "aifs_steps_per_day": 4,
+        "model": "extended_forecast",
+        "domain": "global",
+        "point_byte_size": out_pt_size,
+        "total_file_size_bytes": total_bytes,
+        "spatial_shape": [n_lat, n_lon],
+        "bounds": {
+            "lat_max": 90.0,
+            "lat_min": -90.0,
+            "lon_min": -180.0,
+            "lon_max": 179.75,
+            "resolution": 0.25,
+            "latitude_resolution": 0.25,
+        },
+        "reference_00z_timestamp_utc": int(m_med["reference_00z_timestamp_utc"]),
+        "reference_00z_datetime_utc": m_med["reference_00z_datetime_utc"],
+        "latest_run_datetime_utc": m_med["latest_run_datetime_utc"],
+        "n_medium_steps": int(m_med["n_medium_steps"]),
+        "min_hour_offset_from_00z": int(hour_offsets[0]),
+        "max_hour_offset_from_00z": int(hour_offsets[-1]),
+        "hour_offsets_from_00z": hour_offsets,
+        "has_aifs_long_term": True,
+        "aifs_days": aifs_days,
+        "offsets_solar_formula": "hour_offsets_utc = [0, 6, 12, 18] - 6 * round(lon / 90.0)",
+    }
+
+    output_meta = Path(output_meta)
+    output_meta.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_meta, "w", encoding="utf-8") as f:
+        json.dump(export_metadata, f, indent=2, ensure_ascii=False)
+
+    # Validation Protobuf sur Paris (48.75N, 2.25E -> y=165, x=729)
+    paris_idx = 165 * n_lon + 729
+    with open(output_bin, "rb") as f_chk:
+        f_chk.seek(paris_idx * out_pt_size)
+        pb = ExtendedForecastPointPayload.FromString(f_chk.read(out_pt_size))
+    assert len(pb.medium_term_steps) == int(m_med["n_medium_steps"])
+    assert len(pb.long_term_days) == len(aifs_days)
+    assert abs(pb.latitude - 48.75) < 0.01 and abs(pb.longitude - 2.25) < 0.01
+
+    print(
+        f"  ✓ Splice C global_extended_forecast.bin ({out_pt_size} B/pt, "
+        f"{total_bytes / (1024**3):.2f} Go, {len(pb.medium_term_steps)} med + {len(pb.long_term_days)} j AIFS) "
+        f"en {dt_s:.2f}s !",
+        flush=True,
+    )
+    return {
+        "output_bin": str(output_bin),
+        "output_meta": str(output_meta),
+        "point_byte_size": out_pt_size,
+        "total_bytes": total_bytes,
+        "elapsed_s": dt_s,
     }
 
 

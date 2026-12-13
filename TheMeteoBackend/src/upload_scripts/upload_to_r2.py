@@ -231,6 +231,14 @@ def run_r2_upload(
         ifs_med01_bin = ram_ifs_med01_bin if ram_ifs_med01_bin.exists() else disk_ifs_med01_bin
         ifs_med01_json = ram_ifs_med01_json if ram_ifs_med01_json.exists() else disk_ifs_med01_json
 
+        ram_aifs_bin = ram_base / "aifs_long_term.bin"
+        ram_aifs_json = ram_base / "aifs_long_term_metadata.json"
+        disk_aifs_bin = data_dir / "aifs_long_term.bin"
+        disk_aifs_json = data_dir / "aifs_long_term_metadata.json"
+
+        aifs_bin = ram_aifs_bin if ram_aifs_bin.exists() else disk_aifs_bin
+        aifs_json = ram_aifs_json if ram_aifs_json.exists() else disk_aifs_json
+
         products = [
             {
                 "name": "ifs_short_term",
@@ -266,6 +274,15 @@ def run_r2_upload(
                 "json": ifs_med01_json,
                 "bin_key": "ifs_medium_term_0p1.bin",
                 "json_key": "ifs_medium_term_0p1_metadata.json"
+            })
+        if (only_products and "aifs_long_term" in only_products) or (only_products is None and aifs_bin.exists()):
+            products.append({
+                "name": "aifs_long_term",
+                "tag": "AIFS Long Terme (Standalone J+8..J+14)",
+                "bin": aifs_bin,
+                "json": aifs_json,
+                "bin_key": "aifs_long_term.bin",
+                "json_key": "aifs_long_term_metadata.json"
             })
         if (only_products and "arome_short_term" in only_products) or (only_products is None and arome_bin.exists()):
             products.append({

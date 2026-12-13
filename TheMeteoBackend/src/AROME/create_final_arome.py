@@ -606,34 +606,67 @@ def assemble_72h_matrix(
                             mat_72[field][:, :, h] = ifs_slice[field]
 
         else:
-            # Repli de secours : tentative d'extraction depuis l'archive d'historique court terme IFS
+            # Repli de secours : extraction depuis l'archive d'historique IFS Short 0.1° (ou 0.25° legacy)
             used_archive = False
             try:
-                hist_ifs, _, hist_ifs_tmp = load_short_term_history("ifs_short", cutoff_ts=base_window_ts_utc)
-                if hist_ifs is not None and hist_ifs.shape[0] == TARGET_WINDOW_HOURS:
-                    print(f"🌐 [Horizon +{end_latest_idx-12:02d}h à +60h UTC] Complétion via l'historique IFS Short (archive compressée)...")
-                    lats_arome = 55.4 - np.arange(n_lat, dtype=np.float32) * 0.025
-                    lons_arome = -12.0 + np.arange(n_lon, dtype=np.float32) * 0.025
-                    hist_lats = np.linspace(90.0, -90.0, hist_ifs.shape[1], dtype=np.float32)
-                    hist_lons = np.linspace(-180.0, 180.0, hist_ifs.shape[2], endpoint=False, dtype=np.float32)
-                    y_ifs = np.abs(hist_lats[:, None] - lats_arome[None, :]).argmin(axis=0)
-                    lon_delta = np.abs((hist_lons[:, None] - lons_arome[None, :] + 180.0) % 360.0 - 180.0)
-                    x_ifs = lon_delta.argmin(axis=0)
-                    start_ifs_fill = max(0, end_latest_idx - 1)
-                    for h in range(start_ifs_fill, TARGET_WINDOW_HOURS):
-                        ifs_slice = hist_ifs[h, y_ifs[:, None], x_ifs[None, :]]
-                        if h == end_latest_idx - 1:
-                            for field in ['total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond']:
-                                if field in ifs_slice.dtype.names and field in mat_72.dtype.names:
-                                    mat_72[field][:, :, h] = ifs_slice[field]
-                        else:
-                            for field in mat_72.dtype.names:
-                                if field in ifs_slice.dtype.names and field not in ['latitude', 'longitude', 'valid_point']:
-                                    mat_72[field][:, :, h] = ifs_slice[field]
-                    cleanup_history_temp_dir(hist_ifs_tmp)
-                    used_archive = True
+                hist_ifs01, _, hist_ifs01_tmp = load_short_term_history("ifs_short_0p1", cutoff_ts=base_window_ts_utc)
+                if hist_ifs01 is not None and hist_ifs01.shape[0] == TARGET_WINDOW_HOURS:
+                    from src.utils.variable_mesh_0p1 import load_or_build_variable_mesh_0p1, lookup_point_index
+                    mesh = load_or_build_variable_mesh_0p1()
+                    if hist_ifs01.shape[1] == int(mesh["active_indices"].size):
+                        print(f"🌐 [Horizon +{end_latest_idx-12:02d}h à +60h UTC] Complétion via l'historique IFS Short 0.1° (archive compressée)...")
+                        lats_arome = 55.4 - np.arange(n_lat, dtype=np.float32) * 0.025
+                        lons_arome = -12.0 + np.arange(n_lon, dtype=np.float32) * 0.025
+                        tile_mask, tile_offsets = mesh["tile_mask"], mesh["tile_offsets"]
+                        idx_arome = np.empty((n_lat, n_lon), dtype=np.int32)
+                        for y_a in range(n_lat):
+                            la = float(lats_arome[y_a])
+                            for x_a in range(n_lon):
+                                idx_arome[y_a, x_a], _, _, _ = lookup_point_index(la, float(lons_arome[x_a]), tile_mask, tile_offsets)
+                        start_ifs_fill = max(0, end_latest_idx - 1)
+                        for h in range(start_ifs_fill, TARGET_WINDOW_HOURS):
+                            ifs_slice = hist_ifs01[h, idx_arome, 0]
+                            if h == end_latest_idx - 1:
+                                for field in ['total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond']:
+                                    if field in ifs_slice.dtype.names and field in mat_72.dtype.names:
+                                        mat_72[field][:, :, h] = ifs_slice[field]
+                            else:
+                                for field in mat_72.dtype.names:
+                                    if field in ifs_slice.dtype.names and field not in ['latitude', 'longitude', 'valid_point']:
+                                        mat_72[field][:, :, h] = ifs_slice[field]
+                        used_archive = True
+                if hist_ifs01_tmp is not None:
+                    cleanup_history_temp_dir(hist_ifs01_tmp)
             except Exception:
                 pass
+
+            if not used_archive:
+                try:
+                    hist_ifs, _, hist_ifs_tmp = load_short_term_history("ifs_short", cutoff_ts=base_window_ts_utc)
+                    if hist_ifs is not None and hist_ifs.shape[0] == TARGET_WINDOW_HOURS:
+                        print(f"🌐 [Horizon +{end_latest_idx-12:02d}h à +60h UTC] Complétion via l'historique IFS Short (archive compressée)...")
+                        lats_arome = 55.4 - np.arange(n_lat, dtype=np.float32) * 0.025
+                        lons_arome = -12.0 + np.arange(n_lon, dtype=np.float32) * 0.025
+                        hist_lats = np.linspace(90.0, -90.0, hist_ifs.shape[1], dtype=np.float32)
+                        hist_lons = np.linspace(-180.0, 180.0, hist_ifs.shape[2], endpoint=False, dtype=np.float32)
+                        y_ifs = np.abs(hist_lats[:, None] - lats_arome[None, :]).argmin(axis=0)
+                        lon_delta = np.abs((hist_lons[:, None] - lons_arome[None, :] + 180.0) % 360.0 - 180.0)
+                        x_ifs = lon_delta.argmin(axis=0)
+                        start_ifs_fill = max(0, end_latest_idx - 1)
+                        for h in range(start_ifs_fill, TARGET_WINDOW_HOURS):
+                            ifs_slice = hist_ifs[h, y_ifs[:, None], x_ifs[None, :]]
+                            if h == end_latest_idx - 1:
+                                for field in ['total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond']:
+                                    if field in ifs_slice.dtype.names and field in mat_72.dtype.names:
+                                        mat_72[field][:, :, h] = ifs_slice[field]
+                            else:
+                                for field in mat_72.dtype.names:
+                                    if field in ifs_slice.dtype.names and field not in ['latitude', 'longitude', 'valid_point']:
+                                        mat_72[field][:, :, h] = ifs_slice[field]
+                        cleanup_history_temp_dir(hist_ifs_tmp)
+                        used_archive = True
+                except Exception:
+                    pass
 
             if not used_archive:
                 print(f"⚠️ [Horizon +{end_latest_idx-12:02d}h à +60h UTC] IFS Short introuvable dans data/ : prolongation de la dernière échéance AROME ({end_latest_idx-1-12}h).")

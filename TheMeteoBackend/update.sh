@@ -14,8 +14,12 @@ echo "🌤️  THEMETEO — MISE À JOUR DU SERVICE BACKEND (TheMeteoBackend)"
 echo "📁 Dossier source : $DIR"
 echo "=============================================================================="
 
-# 1. Rendre exécutables tous les scripts
-chmod +x "$DIR/scripts/"*.sh 2>/dev/null || true
+# 1. Rendre exécutables tous les scripts & compiler le cœur C
+chmod +x "$DIR/scripts/"*.sh "$DIR/run_full_parse.sh" 2>/dev/null || true
+if [ -d "$DIR/c_core" ]; then
+    echo "⚙️ Compilation de libthemeteo.so (c_core)..."
+    make -C "$DIR/c_core"
+fi
 
 # 2. Déploiement de l'unité systemd utilisateur
 USER_SYSTEMD_DIR="$HOME/.config/systemd/user"

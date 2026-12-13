@@ -26,12 +26,12 @@ import numpy as np
 import requests
 
 try:
-    from src.utils.rounding import round_half_up_int, round_half_up_scalar
+    from src.utils.rounding import round_half_up, round_half_up_int, round_half_up_scalar
 except ImportError:
     try:
-        from utils.rounding import round_half_up_int, round_half_up_scalar
+        from utils.rounding import round_half_up, round_half_up_int, round_half_up_scalar
     except ImportError:
-        from .rounding import round_half_up_int, round_half_up_scalar
+        from .rounding import round_half_up, round_half_up_int, round_half_up_scalar
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 BACKEND_ROOT = PROJECT_ROOT / "TheMeteoBackend"
@@ -417,6 +417,49 @@ def lookup_point_index(
         grid_lon = -180.0 + (tx * 10 + dx) * 0.1
 
     return base_off + local_idx, grid_lat, grid_lon, is_hr
+
+
+def build_0p25_to_0p1_index_map(
+    tile_mask: np.ndarray,
+    tile_offsets: np.ndarray,
+    n_lat: int = 721,
+    n_lon: int = 1440,
+) -> np.ndarray:
+    """
+    Construit en NumPy vectorise la table de correspondance (n_lat * n_lon,) -> point_index 0.1°
+    identique bit a bit a `lookup_point_index(90 - 0.25*y, -180 + 0.25*x)`.
+    """
+    lats_1d = np.clip(90.0 - np.arange(n_lat, dtype=np.float64) * 0.25, -89.99, 89.99)
+    lons_1d = ((np.arange(n_lon, dtype=np.float64) * 0.25) % 360.0) - 180.0
+
+    gy_1d = np.clip(round_half_up((90.0 - lats_1d) * 10.0).astype(np.int32), 0, N_TILES_Y * 10 - 1)
+    gx_1d = (round_half_up((lons_1d + 180.0) * 10.0).astype(np.int32)) % (N_TILES_X * 10)
+    ty_hr_1d = gy_1d // 10
+    tx_hr_1d = gx_1d // 10
+    dy_hr_1d = gy_1d % 10
+    dx_hr_1d = gx_1d % 10
+
+    ty_1d = np.clip(np.floor(90.0 - lats_1d).astype(np.int32), 0, N_TILES_Y - 1)
+    tx_1d = np.clip(np.floor(lons_1d + 180.0).astype(np.int32), 0, N_TILES_X - 1)
+    lat_in_1d = (90.0 - lats_1d) - ty_1d
+    lon_in_1d = (lons_1d + 180.0) - tx_1d
+
+    dy_fb_1d = np.clip(round_half_up(lat_in_1d * 10.0).astype(np.int32), 0, 9)
+    dx_fb_1d = np.clip(round_half_up(lon_in_1d * 10.0).astype(np.int32), 0, 9)
+    iy_lr_1d = (lat_in_1d >= 0.5).astype(np.int32)
+    ix_lr_1d = (lon_in_1d >= 0.5).astype(np.int32)
+
+    is_hr_rounded = tile_mask[ty_hr_1d[:, None], tx_hr_1d[None, :]] != 0
+    off_rounded = tile_offsets[ty_hr_1d[:, None], tx_hr_1d[None, :]]
+    idx_rounded = off_rounded + (dy_hr_1d[:, None] * 10 + dx_hr_1d[None, :])
+
+    is_hr_fb = tile_mask[ty_1d[:, None], tx_1d[None, :]] != 0
+    off_fb = tile_offsets[ty_1d[:, None], tx_1d[None, :]]
+    idx_hr_fb = off_fb + (dy_fb_1d[:, None] * 10 + dx_fb_1d[None, :])
+    idx_lr_fb = off_fb + (iy_lr_1d[:, None] * 2 + ix_lr_1d[None, :])
+
+    idx_map = np.where(is_hr_rounded, idx_rounded, np.where(is_hr_fb, idx_hr_fb, idx_lr_fb))
+    return np.ascontiguousarray(idx_map.ravel(), dtype=np.int32)
 
 
 DEFAULT_LOOKUP_PROGRAM = "; ".join([

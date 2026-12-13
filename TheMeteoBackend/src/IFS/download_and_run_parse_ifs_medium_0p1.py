@@ -51,9 +51,9 @@ def download_and_parse_ifs_medium_0p1(
     date_arg: Optional[str] = None,
     time_arg: Optional[int] = None,
     dl_threads: int = 4,
-    span_workers: int = 6,
+    span_workers: int = 20,
     c_threads: int = 0,
-    prefetch: int = 2,
+    prefetch: int = 3,
     keep_grib: bool = False,
     force_download: bool = False,
     direct_bin_path: Optional[Path] = None,
@@ -232,6 +232,7 @@ def download_and_parse_ifs_medium_0p1(
                         span_workers,
                         controller,
                         abort_event,
+                        not keep_grib,
                     )
 
             for _ in range(max(1, prefetch)):
@@ -254,13 +255,17 @@ def download_and_parse_ifs_medium_0p1(
                     t_dl_sum += dl_res["total_s"]
                     total_dl_bytes += dl_res["total_bytes"]
 
-                    grib_path = Path(dl_res["enfo_path"])
-                    enfo_buf = grib_path.read_bytes()
-                    if not keep_grib and grib_path.exists():
-                        try:
-                            os.remove(grib_path)
-                        except Exception:
-                            pass
+                    mem_buf = dl_res.get("enfo_bytes_data")
+                    if mem_buf is not None:
+                        enfo_buf = mem_buf
+                    else:
+                        grib_path = Path(dl_res["enfo_path"])
+                        enfo_buf = grib_path.read_bytes()
+                        if not keep_grib and grib_path.exists():
+                            try:
+                                os.remove(grib_path)
+                            except Exception:
+                                pass
 
                     if is_pivot:
                         parser.reset_run()
@@ -374,9 +379,9 @@ def main() -> int:
     ap.add_argument("--date", type=str, default=None)
     ap.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18])
     ap.add_argument("--dl-threads", type=int, default=4)
-    ap.add_argument("--span-workers", type=int, default=6)
+    ap.add_argument("--span-workers", type=int, default=20)
     ap.add_argument("--threads", type=int, default=0)
-    ap.add_argument("--prefetch", type=int, default=2)
+    ap.add_argument("--prefetch", type=int, default=3)
     ap.add_argument("--keep-grib", action="store_true")
     ap.add_argument("--force-download", action="store_true")
     ap.add_argument("--output-bin", type=str, default=None)

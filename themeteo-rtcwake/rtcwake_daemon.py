@@ -62,25 +62,26 @@ AROME_SCHEDULE = [
     (21, 3.75),  # 21z -> disponible vers 00h45 UTC
 ]
 
-ECMWF_SCHEDULE = [
-    (0, 7 + 35 / 60),   # 00z -> fin diffusion 07h34 UTC, disponible vers 07h35 UTC
-    (6, 6 + 32 / 60),   # 06z -> fin diffusion 12h27 UTC (pas 0-144h), disponible vers 12h32 UTC
-    (12, 7 + 35 / 60),  # 12z -> fin diffusion 19h34 UTC, disponible vers 19h35 UTC
-    (18, 6 + 32 / 60),  # 18z -> fin diffusion 00h27 UTC (pas 0-144h), disponible vers 00h32 UTC
+AIFS_SCHEDULE = [
+    (0, 7 + 45 / 60),   # 00z -> fin diffusion 07h40 UTC, disponible vers 07h45 UTC
+    (6, 7 + 45 / 60),   # 06z -> fin diffusion 13h40 UTC, disponible vers 13h45 UTC
+    (12, 7 + 45 / 60),  # 12z -> fin diffusion 19h40 UTC, disponible vers 19h45 UTC
+    (18, 7 + 45 / 60),  # 18z -> fin diffusion 01h40 UTC, disponible vers 01h45 UTC
 ]
+ECMWF_SCHEDULE = AIFS_SCHEDULE
 
 ECMWF_0P1_SHORT_SCHEDULE = [
-    (0, 10 + 30 / 60),   # 00z -> disponible vers 10h30 UTC
-    (6, 9 + 50 / 60),    # 06z -> disponible vers 15h50 UTC
-    (12, 10 + 25 / 60),  # 12z -> disponible vers 22h25 UTC
-    (18, 9 + 35 / 60),   # 18z -> disponible vers 03h35 UTC
+    (0, 9 + 45 / 60),   # 00z -> oper 09h34 + enfo 09h40/09h44 -> disponible vers 09h45 UTC
+    (6, 9 + 10 / 60),   # 06z -> oper 14h27 + enfo 15h04/15h08 -> disponible vers 15h10 UTC
+    (12, 9 + 45 / 60),  # 12z -> oper 21h34 + enfo 21h40/21h44 -> disponible vers 21h45 UTC
+    (18, 9 + 10 / 60),  # 18z -> oper 02h27 + enfo 03h04/03h07 -> disponible vers 03h10 UTC
 ]
 
 ECMWF_0P1_MEDIUM_SCHEDULE = [
-    (0, 12 + 15 / 60),   # 00z -> disponible vers 12h15 UTC
-    (6, 10 + 45 / 60),   # 06z -> disponible vers 16h45 UTC
-    (12, 12 + 0 / 60),   # 12z -> disponible vers 00h00 UTC
-    (18, 10 + 50 / 60),  # 18z -> disponible vers 04h50 UTC
+    (0, 9 + 55 / 60),   # 00z -> enfo 204h 09h40/09h55 -> disponible vers 09h55 UTC
+    (6, 9 + 20 / 60),   # 06z -> enfo 144h 15h04/15h15 -> disponible vers 15h20 UTC
+    (12, 9 + 55 / 60),  # 12z -> enfo 192h 21h40/21h54 -> disponible vers 21h55 UTC
+    (18, 9 + 20 / 60),  # 18z -> enfo 144h 03h04/03h16 -> disponible vers 03h20 UTC
 ]
 
 
@@ -711,11 +712,9 @@ def is_frequencyconf_boost_active() -> Tuple[bool, str]:
 
 PARSED_MODELS_SPEC = (
     ("arome", "AROME", "arome_parsed_run", "arome_latest_run", "arome_parsed_at_utc"),
-    ("ifs_short", "IFS Court", "ifs_short_parsed_run", "ifs_short_latest_run", "ifs_short_parsed_at_utc"),
-    ("ifs_med", "IFS Moyen", "ifs_med_parsed_run", "ifs_latest_run", "ifs_med_parsed_at_utc"),
-    ("aifs", "AIFS", "aifs_parsed_run", "aifs_latest_run", "aifs_parsed_at_utc"),
     ("ifs_0p1", "IFS 0.1° Court", "ifs_0p1_parsed_run", "ifs_0p1_latest_run", "ifs_0p1_parsed_at_utc"),
     ("ifs_medium_0p1", "IFS 0.1° Moyen", "ifs_medium_0p1_parsed_run", "ifs_medium_0p1_latest_run", "ifs_medium_0p1_parsed_at_utc"),
+    ("aifs", "AIFS", "aifs_parsed_run", "aifs_latest_run", "aifs_parsed_at_utc"),
 )
 
 
@@ -779,7 +778,7 @@ def get_next_scheduled_run(
     """
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     latest_arome = None
-    latest_ifs = None
+    latest_aifs = None
     latest_ifs_0p1 = None
     latest_ifs_med_0p1 = None
 
@@ -788,7 +787,7 @@ def get_next_scheduled_run(
             with open(state_file_path, "r", encoding="utf-8") as f:
                 st = json.load(f)
                 latest_arome = st.get("arome_latest_run")
-                latest_ifs = st.get("ifs_latest_run")
+                latest_aifs = st.get("aifs_latest_run")
                 latest_ifs_0p1 = st.get("ifs_0p1_latest_run")
                 latest_ifs_med_0p1 = st.get("ifs_medium_0p1_latest_run")
         except Exception:
@@ -799,7 +798,7 @@ def get_next_scheduled_run(
 
     model_schedules = (
         ("AROME", AROME_SCHEDULE, latest_arome, 3),
-        ("ECMWF", ECMWF_SCHEDULE, latest_ifs, 5),
+        ("AIFS", AIFS_SCHEDULE, latest_aifs, 5),
         ("IFS 0.1° Court", ECMWF_0P1_SHORT_SCHEDULE, latest_ifs_0p1, 5),
         ("IFS 0.1° Moyen", ECMWF_0P1_MEDIUM_SCHEDULE, latest_ifs_med_0p1, 5),
     )
@@ -840,7 +839,7 @@ def get_next_scheduled_run(
     for s_dt, s_label, _ in snooze_candidates:
         next_candidates.append((s_dt, s_label, True))
 
-    # 2. Prochains créneaux futurs pour tous les modèles (AROME, ECMWF 0.25°, IFS 0.1° Court & Moyen)
+    # 2. Prochains créneaux futurs pour tous les modèles (AROME, AIFS 0.25°, IFS 0.1° Court & Moyen)
     for model_label, schedule, latest_local, _ in model_schedules:
         for hour, delay in schedule:
             for day_offset in [-1, 0, 1]:

@@ -31,6 +31,7 @@ from src.c_bridge import (
     interpolate_short_term_3h_to_1h,
     serialize_short_term_buf,
 )
+from src.c_bridge.serializer import downscale_bin_by_index_map
 from src.c_bridge.short_term import (
     pack_short_history_c,
     unpack_short_history_c,
@@ -45,6 +46,7 @@ from src.utils.short_term_history import (
     save_short_term_history,
 )
 from src.utils.variable_mesh_0p1 import (
+    build_0p25_to_0p1_index_map,
     build_metadata_mesh_descriptor,
     load_or_build_variable_mesh_0p1,
     lookup_point_index,
@@ -153,12 +155,99 @@ def _interpolate_3h_to_1h_chunk(
             tgt["wmo_int"][is_fog] = np.where(tgt["temperature"][is_fog] <= 0.0, 48, 45)
 
 
+def downscale_ifs_short_0p1_to_0p25(
+    src_bin: Path,
+    src_meta: Dict[str, Any],
+    output_bin_0p25: Path,
+    output_meta_0p25: Path,
+    n_threads: int = 0,
+) -> Dict[str, Any]:
+    """Downscale ifs_short_term_0p1.bin -> ifs_short_term.bin (721x1440 0.25°) en C OpenMP."""
+    n_lat, n_lon = 721, 1440
+    total_0p25 = n_lat * n_lon
+    pt_size = int(src_meta["point_byte_size"])
+    src_n_points = int(src_meta["total_points"])
+
+    mesh = load_or_build_variable_mesh_0p1()
+    idx_map = build_0p25_to_0p1_index_map(
+        mesh["tile_mask"], mesh["tile_offsets"], n_lat=n_lat, n_lon=n_lon
+    )
+
+    t0 = time.perf_counter()
+    res = downscale_bin_by_index_map(
+        src_bin_path=src_bin,
+        dst_bin_path=output_bin_0p25,
+        src_n_points=src_n_points,
+        point_byte_size=pt_size,
+        dst_to_src_idx=idx_map,
+        n_lat=n_lat,
+        n_lon=n_lon,
+        lat_max=90.0,
+        lon_min=-180.0,
+        grid_step_deg=0.25,
+        overwrite_lat_lon=True,
+        n_threads=n_threads,
+    )
+    dt_s = time.perf_counter() - t0
+
+    meta_0p25: Dict[str, Any] = {
+        "format": "themeteo_binary_v1",
+        "model": "ifs_short",
+        "domain": "global",
+        "point_byte_size": pt_size,
+        "total_file_size_bytes": total_0p25 * pt_size,
+        "spatial_shape": [n_lat, n_lon],
+        "bounds": {
+            "lat_max": 90.0,
+            "lat_min": -90.0,
+            "lon_min": -180.0,
+            "lon_max": 179.75,
+            "resolution": 0.25,
+            "latitude_resolution": 0.25,
+        },
+        "reference_00z_timestamp_utc": int(src_meta["reference_00z_timestamp_utc"]),
+        "reference_00z_datetime_utc": src_meta["reference_00z_datetime_utc"],
+        "latest_run_datetime_utc": src_meta["latest_run_datetime_utc"],
+        "window_hours": int(src_meta["window_hours"]),
+        "window_offset_utc": int(src_meta["window_offset_utc"]),
+        "n_steps": int(src_meta["n_steps"]),
+        "base_timestamp_utc": int(src_meta["base_timestamp_utc"]),
+        "base_datetime_utc": src_meta["base_datetime_utc"],
+    }
+    output_meta_0p25 = Path(output_meta_0p25)
+    output_meta_0p25.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_meta_0p25, "w", encoding="utf-8") as f:
+        json.dump(meta_0p25, f, indent=2, ensure_ascii=False)
+
+    # Validation Protobuf rapide sur Paris (48.75N, 2.25E -> y=165, x=729)
+    paris_0p25_idx = 165 * n_lon + 729
+    with open(output_bin_0p25, "rb") as f_chk:
+        f_chk.seek(paris_0p25_idx * pt_size)
+        pb = ShortTermPointPayload.FromString(f_chk.read(pt_size))
+    assert len(pb.steps) == TARGET_WINDOW_HOURS
+    assert abs(pb.latitude - 48.75) < 0.01 and abs(pb.longitude - 2.25) < 0.01
+
+    print(
+        f"  ✓ Downscale IFS Short 0.1° -> 0.25° ({total_0p25:,} pts, "
+        f"{(total_0p25 * pt_size) / (1024**3):.2f} Go) en {dt_s:.2f}s -> {output_bin_0p25}",
+        flush=True,
+    )
+    return {
+        "output_bin": str(output_bin_0p25),
+        "output_meta": str(output_meta_0p25),
+        "total_bytes": int(res["total_bytes"]),
+        "elapsed_s": dt_s,
+    }
+
+
 def create_final_ifs_0p1_bin(
     parsed_root: Optional[Path] = None,
     output_bin: Optional[Path] = None,
     output_meta: Optional[Path] = None,
     data_dir: Optional[Path] = None,
     n_threads: int = 0,
+    output_bin_0p25: Optional[Path] = None,
+    output_meta_0p25: Optional[Path] = None,
 ) -> Dict[str, Any]:
     t_start = time.perf_counter()
 
@@ -409,6 +498,15 @@ def create_final_ifs_0p1_bin(
     print(f"  ✓ Validation Protobuf Paris (#{paris_idx:,}, {pb.latitude:.2f}°N, {pb.longitude:.2f}°E) : 72 pas OK")
     print(f"  ✓ Metadata : {output_meta}")
     print(f"✅ FINAL IFS 0.1° TERMINE en {total_s:.2f}s !")
+
+    if output_bin_0p25 is not None and output_meta_0p25 is not None:
+        downscale_ifs_short_0p1_to_0p25(
+            src_bin=output_bin,
+            src_meta=export_metadata,
+            output_bin_0p25=Path(output_bin_0p25),
+            output_meta_0p25=Path(output_meta_0p25),
+            n_threads=n_threads,
+        )
 
     return {
         "output_bin": str(output_bin),

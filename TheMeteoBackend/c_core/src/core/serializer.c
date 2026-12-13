@@ -1,8 +1,9 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "themeteo_serializer.h"
 #include "themeteo_wmo.h"
 #include "mid_term_common.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <immintrin.h>
 #include <math.h>
@@ -12,6 +13,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/falloc.h>
+#endif
 
 static inline uint16_t f32_to_f16_bits(float val) {
     if (isnan(val)) {
@@ -696,6 +700,281 @@ int tm_serialize_medium_term_buf(
         out_res->header_len = (int32_t)header_len;
         out_res->n_points = n_points;
         out_res->total_bytes = (int64_t)total_bytes;
+        out_res->elapsed_ms = elapsed_ms;
+    }
+    return TM_OK;
+}
+
+int tm_downscale_bin_by_index_map(
+    const char* src_bin_path,
+    const char* dst_bin_path,
+    int32_t src_n_points,
+    int32_t point_byte_size,
+    const int32_t* dst_to_src_idx,
+    int32_t n_lat,
+    int32_t n_lon,
+    double lat_max,
+    double lon_min,
+    double grid_step_deg,
+    int32_t overwrite_lat_lon,
+    int32_t n_threads,
+    TmSerializeResult* out_res
+) {
+    if (!src_bin_path || !dst_bin_path || !dst_to_src_idx ||
+        src_n_points <= 0 || point_byte_size <= 10 || n_lat <= 0 || n_lon <= 0) {
+        return TM_ERR_INVALID_ARG;
+    }
+
+    double t0 = omp_get_wtime();
+
+    int src_fd = open(src_bin_path, O_RDONLY);
+    if (src_fd < 0) {
+        return TM_ERR_ALLOC;
+    }
+    struct stat st_src;
+    if (fstat(src_fd, &st_src) != 0) {
+        close(src_fd);
+        return TM_ERR_ALLOC;
+    }
+    size_t src_expected = (size_t)src_n_points * (size_t)point_byte_size;
+    if ((size_t)st_src.st_size < src_expected) {
+        close(src_fd);
+        return TM_ERR_GRID_MISMATCH;
+    }
+
+    const uint8_t* src_mmap = (const uint8_t*)mmap(
+        NULL, src_expected, PROT_READ, MAP_SHARED, src_fd, 0
+    );
+    if (src_mmap == MAP_FAILED) {
+        close(src_fd);
+        return TM_ERR_ALLOC;
+    }
+
+    int32_t dst_n_points = n_lat * n_lon;
+    size_t dst_bytes = (size_t)dst_n_points * (size_t)point_byte_size;
+    int dst_fd = -1;
+    uint8_t* dst_mmap = open_mmap_out(dst_bin_path, dst_bytes, &dst_fd);
+    if (!dst_mmap) {
+        munmap((void*)src_mmap, src_expected);
+        close(src_fd);
+        return TM_ERR_ALLOC;
+    }
+
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+
+    size_t pt_sz = (size_t)point_byte_size;
+    #pragma omp parallel for schedule(static)
+    for (int32_t y = 0; y < n_lat; ++y) {
+        float lat = (float)(lat_max - (double)y * grid_step_deg);
+        for (int32_t x = 0; x < n_lon; ++x) {
+            size_t dst_idx = (size_t)y * (size_t)n_lon + (size_t)x;
+            int32_t s_idx = dst_to_src_idx[dst_idx];
+            if (s_idx < 0) s_idx = 0;
+            else if (s_idx >= src_n_points) s_idx = src_n_points - 1;
+
+            uint8_t* dst_pt = dst_mmap + dst_idx * pt_sz;
+            const uint8_t* src_pt = src_mmap + (size_t)s_idx * pt_sz;
+            memcpy(dst_pt, src_pt, pt_sz);
+
+            if (overwrite_lat_lon) {
+                float lon = (float)(lon_min + (double)x * grid_step_deg);
+                write_f32_le(dst_pt, 1, lat);
+                write_f32_le(dst_pt, 6, lon);
+            }
+        }
+    }
+
+    munmap(dst_mmap, dst_bytes);
+    close(dst_fd);
+    munmap((void*)src_mmap, src_expected);
+    close(src_fd);
+
+    double elapsed_ms = (omp_get_wtime() - t0) * 1000.0;
+    if (out_res) {
+        out_res->point_byte_size = point_byte_size;
+        out_res->header_len = 0;
+        out_res->n_points = dst_n_points;
+        out_res->total_bytes = (int64_t)dst_bytes;
+        out_res->elapsed_ms = elapsed_ms;
+    }
+    return TM_OK;
+}
+
+static int read_exact_at(int fd, uint8_t* dst, size_t n_bytes, off_t offset) {
+    size_t done = 0;
+    while (done < n_bytes) {
+        ssize_t r = pread(fd, dst + done, n_bytes - done, offset + (off_t)done);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) {
+            return -1;
+        }
+        done += (size_t)r;
+    }
+    return 0;
+}
+
+static int write_exact_seq(int fd, const uint8_t* src, size_t n_bytes) {
+    size_t done = 0;
+    while (done < n_bytes) {
+        ssize_t w = write(fd, src + done, n_bytes - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static void punch_hole_range(int fd, off_t start_off, off_t end_off) {
+#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+    const off_t page_sz = 4096;
+    off_t aligned_start = (start_off + page_sz - 1) & ~(page_sz - 1);
+    off_t aligned_end = end_off & ~(page_sz - 1);
+    if (aligned_end > aligned_start) {
+        fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, aligned_start, aligned_end - aligned_start);
+    }
+#else
+    (void)fd;
+    (void)start_off;
+    (void)end_off;
+#endif
+}
+
+int tm_splice_extended_bin(
+    const char* med_0p25_bin_path,
+    int32_t med_point_byte_size,
+    const char* aifs_bin_path,
+    int32_t aifs_point_byte_size,
+    int32_t aifs_header_skip,
+    const char* out_bin_path,
+    int32_t n_points,
+    int32_t consume_inputs,
+    int32_t n_threads,
+    TmSerializeResult* out_res
+) {
+    if (!med_0p25_bin_path || !aifs_bin_path || !out_bin_path ||
+        med_point_byte_size <= 0 || aifs_point_byte_size <= 0 ||
+        aifs_header_skip < 0 || aifs_header_skip >= aifs_point_byte_size || n_points <= 0) {
+        return TM_ERR_INVALID_ARG;
+    }
+
+    double t0 = omp_get_wtime();
+
+    int in_flags = consume_inputs ? O_RDWR : O_RDONLY;
+    int med_fd = open(med_0p25_bin_path, in_flags);
+    if (med_fd < 0) {
+        return TM_ERR_ALLOC;
+    }
+    int aifs_fd = open(aifs_bin_path, in_flags);
+    if (aifs_fd < 0) {
+        close(med_fd);
+        return TM_ERR_ALLOC;
+    }
+
+    struct stat st_med, st_aifs;
+    if (fstat(med_fd, &st_med) != 0 || fstat(aifs_fd, &st_aifs) != 0) {
+        close(med_fd);
+        close(aifs_fd);
+        return TM_ERR_ALLOC;
+    }
+    size_t med_expected = (size_t)n_points * (size_t)med_point_byte_size;
+    size_t aifs_expected = (size_t)n_points * (size_t)aifs_point_byte_size;
+    if ((size_t)st_med.st_size < med_expected || (size_t)st_aifs.st_size < aifs_expected) {
+        close(med_fd);
+        close(aifs_fd);
+        return TM_ERR_GRID_MISMATCH;
+    }
+
+    int out_fd = open(out_bin_path, O_RDWR | O_CREAT | O_TRUNC, 0664);
+    if (out_fd < 0) {
+        close(med_fd);
+        close(aifs_fd);
+        return TM_ERR_ALLOC;
+    }
+
+    const int32_t CHUNK_PTS = 65536;
+    size_t med_pt = (size_t)med_point_byte_size;
+    size_t aifs_pt = (size_t)aifs_point_byte_size;
+    size_t aifs_skip = (size_t)aifs_header_skip;
+    size_t aifs_body = aifs_pt - aifs_skip;
+    size_t out_pt = med_pt + aifs_body;
+
+    uint8_t* med_buf = (uint8_t*)malloc((size_t)CHUNK_PTS * med_pt);
+    uint8_t* aifs_buf = (uint8_t*)malloc((size_t)CHUNK_PTS * aifs_pt);
+    uint8_t* out_buf = (uint8_t*)malloc((size_t)CHUNK_PTS * out_pt);
+    if (!med_buf || !aifs_buf || !out_buf) {
+        free(med_buf);
+        free(aifs_buf);
+        free(out_buf);
+        close(med_fd);
+        close(aifs_fd);
+        close(out_fd);
+        return TM_ERR_ALLOC;
+    }
+
+    if (n_threads > 0) {
+        omp_set_num_threads(n_threads);
+    }
+
+    int rc = TM_OK;
+    for (int32_t p0 = 0; p0 < n_points; p0 += CHUNK_PTS) {
+        int32_t cur_pts = n_points - p0;
+        if (cur_pts > CHUNK_PTS) cur_pts = CHUNK_PTS;
+
+        off_t med_off = (off_t)((size_t)p0 * med_pt);
+        off_t aifs_off = (off_t)((size_t)p0 * aifs_pt);
+        size_t med_bytes = (size_t)cur_pts * med_pt;
+        size_t aifs_bytes = (size_t)cur_pts * aifs_pt;
+        size_t out_bytes = (size_t)cur_pts * out_pt;
+
+        if (read_exact_at(med_fd, med_buf, med_bytes, med_off) != 0 ||
+            read_exact_at(aifs_fd, aifs_buf, aifs_bytes, aifs_off) != 0) {
+            rc = TM_ERR_ALLOC;
+            break;
+        }
+
+        #pragma omp parallel for schedule(static)
+        for (int32_t i = 0; i < cur_pts; ++i) {
+            uint8_t* dst = out_buf + (size_t)i * out_pt;
+            memcpy(dst, med_buf + (size_t)i * med_pt, med_pt);
+            memcpy(dst + med_pt, aifs_buf + (size_t)i * aifs_pt + aifs_skip, aifs_body);
+        }
+
+        if (write_exact_seq(out_fd, out_buf, out_bytes) != 0) {
+            rc = TM_ERR_ALLOC;
+            break;
+        }
+
+        if (consume_inputs) {
+            punch_hole_range(med_fd, med_off, med_off + (off_t)med_bytes);
+            punch_hole_range(aifs_fd, aifs_off, aifs_off + (off_t)aifs_bytes);
+        }
+    }
+
+    free(med_buf);
+    free(aifs_buf);
+    free(out_buf);
+    close(med_fd);
+    close(aifs_fd);
+    close(out_fd);
+
+    if (rc != TM_OK) {
+        unlink(out_bin_path);
+        return rc;
+    }
+
+    double elapsed_ms = (omp_get_wtime() - t0) * 1000.0;
+    if (out_res) {
+        out_res->point_byte_size = (int32_t)out_pt;
+        out_res->header_len = 0;
+        out_res->n_points = n_points;
+        out_res->total_bytes = (int64_t)((size_t)n_points * out_pt);
         out_res->elapsed_ms = elapsed_ms;
     }
     return TM_OK;
