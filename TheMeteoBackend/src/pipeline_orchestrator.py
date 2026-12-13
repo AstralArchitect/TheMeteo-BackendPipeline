@@ -177,13 +177,15 @@ class DynamicPipelineOrchestrator:
         keep_bin: bool = False,
         force: bool = False,
         ifs_run_time: Optional[Union[int, str]] = None,
-        ifs_0p1_run_time: Optional[Union[int, str]] = None
+        ifs_0p1_run_time: Optional[Union[int, str]] = None,
+        ifs_medium_0p1_run_time: Optional[Union[int, str]] = None
     ):
         self.output_dir = Path(output_dir)
         self.log_file = self.output_dir / "downloader.log"
         self.run_time = run_time
         self.ifs_run_time = ifs_run_time
         self.ifs_0p1_run_time = ifs_0p1_run_time
+        self.ifs_medium_0p1_run_time = ifs_medium_0p1_run_time
         self._resolved_ifs_run: Optional[Tuple[int, str]] = None
         self.source = source
         self.threads = threads
@@ -768,13 +770,12 @@ class DynamicPipelineOrchestrator:
         cleanup_ram_path(self.ram_ifs_0p1_dir)
         print("🧹 [RAM tmpfs] Nettoyage 100% RAM terminé (fichiers temporaires IFS 0.1° libérés).", flush=True)
 
-    def _parse_0p1_target_run(self) -> Tuple[Optional[str], Optional[int]]:
+    def _parse_0p1_target_run(self, raw_val: Optional[Union[int, str]] = None) -> Tuple[Optional[str], Optional[int]]:
         """
-        Resout (date_ymd, run_hour) pour IFS 0.1° independamment du 0.25° (car le 0.1°
-        est publie ~2h apres le 0.25°). Si None, laisse le resolveur 0.1° trouver le
-        dernier run 0.1° reellement disponible.
+        Resout (date_ymd, run_hour) pour IFS 0.1° independamment du 0.25°.
+        Si None, laisse le resolveur 0.1° trouver le dernier run 0.1° reellement disponible.
         """
-        val = self.ifs_0p1_run_time
+        val = raw_val if raw_val is not None else self.ifs_0p1_run_time
         if val is None:
             return None, None
         s = str(val).strip()
@@ -798,7 +799,8 @@ class DynamicPipelineOrchestrator:
         from src.download_scripts.download_ifs_short_0p1 import resolve_latest_complete_0p1_short_run
         from src.watcher.upstream_checker import get_latest_local_state, is_strictly_newer_run
 
-        eff_date, eff_time = self._parse_0p1_target_run()
+        target_med_0p1 = self.ifs_medium_0p1_run_time if self.ifs_medium_0p1_run_time is not None else self.ifs_0p1_run_time
+        eff_date, eff_time = self._parse_0p1_target_run(target_med_0p1)
         mirrors_pref = [self.source] + [m for m in FAST_STRIPED_MIRRORS if m != self.source]
         try:
             ymd, run_hour = resolve_latest_complete_0p1_short_run(
@@ -882,13 +884,31 @@ class DynamicPipelineOrchestrator:
 
             self._cleanup_ifs_0p1_ram()
 
+    def _resolve_ifs_med_0p1_work_dir(self) -> Path:
+        """
+        data_mid_raw.npy fait ~8.6 Go et le .bin final ~6.9 Go (15.5 Go cumules).
+        Si /tmp tmpfs dispose de < 17 Go libres, bascule le .npy intermediaire
+        sur disque (output_dir/.tmp_ifs_medium_0p1) pour eviter tout ENOSPC.
+        """
+        import shutil
+        try:
+            free_bytes = shutil.disk_usage(self.ram_dir).free
+            if free_bytes >= 17 * (1024 ** 3):
+                return self.ram_dir / "ifs_medium_0p1"
+        except Exception:
+            pass
+        disk_tmp = self.output_dir / ".tmp_ifs_medium_0p1"
+        disk_tmp.mkdir(parents=True, exist_ok=True)
+        return disk_tmp
+
     def _cleanup_ifs_med_0p1_ram(self):
-        """Libere 100% de la RAM allouee pour IFS Moyen Terme 0.1°."""
+        """Libere 100% de la RAM/disque temporaire allouee pour IFS Moyen Terme 0.1°."""
         from src.utils.ram_storage import cleanup_ram_path
         if not self.keep_bin:
             cleanup_ram_path(self.ram_bin_ifs_med_0p1)
             cleanup_ram_path(self.ram_meta_ifs_med_0p1)
         cleanup_ram_path(self.ram_ifs_med_0p1_dir)
+        cleanup_ram_path(self.output_dir / ".tmp_ifs_medium_0p1")
         print("🧹 [RAM tmpfs] Nettoyage 100% RAM terminé (fichiers temporaires IFS Moyen Terme 0.1° libérés).", flush=True)
 
     def _action_parse_ifs_med_0p1(self):
@@ -897,7 +917,8 @@ class DynamicPipelineOrchestrator:
         from src.download_scripts.download_ifs_medium import resolve_latest_complete_medium_run
         from src.watcher.upstream_checker import get_latest_local_state, is_strictly_newer_run
 
-        eff_date, eff_time = self._parse_0p1_target_run()
+        target_med_0p1 = self.ifs_medium_0p1_run_time if self.ifs_medium_0p1_run_time is not None else self.ifs_0p1_run_time
+        eff_date, eff_time = self._parse_0p1_target_run(target_med_0p1)
         mirrors_pref = [self.source] + [m for m in FAST_STRIPED_MIRRORS if m != self.source]
         try:
             ymd, run_hour = resolve_latest_complete_medium_run(
@@ -920,6 +941,13 @@ class DynamicPipelineOrchestrator:
                 ["IFS_MED_0P1_PARSED", "IFS_MED_0P1_BIN_READY", "IFS_MED_0P1_UPLOAD_DONE"],
                 prefix="IFS Moyen Terme 0.1°",
                 reason=f"Le run détecté ({detected_iso}) a DÉJÀ été traité et validé localement ({latest_local}). Skip.",
+            )
+
+        self.ram_ifs_med_0p1_dir = self._resolve_ifs_med_0p1_work_dir()
+        if self.ram_ifs_med_0p1_dir.parent == self.output_dir:
+            print(
+                f"💾 [IFS Moyen Terme 0.1°] tmpfs < 17 Go libres : stockage temporaire de data_mid_raw.npy sur disque ({self.ram_ifs_med_0p1_dir}) pour garder la RAM libre pour le .bin (6.88 Go).",
+                flush=True,
             )
 
         run_out_dir = download_and_parse_ifs_medium_0p1(
@@ -1750,7 +1778,8 @@ def main():
     parser.add_argument("--output-dir", type=str, default="data", help="Répertoire de données (défaut: data)")
     parser.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18], help="Heure du run UTC (0, 6, 12, 18)")
     parser.add_argument("--ifs-time", type=str, default=None, help="Run cible ECMWF IFS/AIFS 0.25° (ISO 8601 ou heure UTC 0, 6, 12, 18)")
-    parser.add_argument("--ifs-0p1-time", type=str, default=None, help="Run cible ECMWF IFS 0.1° (ISO 8601 ou heure UTC 0, 12)")
+    parser.add_argument("--ifs-0p1-time", type=str, default=None, help="Run cible ECMWF IFS Short 0.1° (ISO 8601 ou heure UTC 0, 6, 12, 18)")
+    parser.add_argument("--ifs-medium-0p1-time", type=str, default=None, help="Run cible ECMWF IFS Medium 0.1° (ISO 8601 ou heure UTC 0, 6, 12, 18)")
     parser.add_argument("--source", type=str, default="ecmwf", choices=["azure", "aws", "google", "ecmwf"], help="Miroir ECMWF (défaut: ecmwf - Data Center Bologne)")
     parser.add_argument("--threads", type=int, default=10, help="Threads de téléchargement par modèle (défaut: 10)")
     parser.add_argument("--no-arome", action="store_true", help="Désactiver AROME")
@@ -1796,7 +1825,8 @@ def main():
         keep_bin=args.keep_bin,
         force=args.force,
         ifs_run_time=args.ifs_time,
-        ifs_0p1_run_time=args.ifs_0p1_time
+        ifs_0p1_run_time=args.ifs_0p1_time,
+        ifs_medium_0p1_run_time=args.ifs_medium_0p1_time
     )
     orchestrator.run()
 

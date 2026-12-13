@@ -374,6 +374,10 @@ int tm_ifs_mid_parse_step(
             float t_med = tm_mid_f16_to_f32(out_points[p].temperature);
             float tcc_med = tm_mid_f16_to_f32(out_points[p].total_cloud_cover);
             float sf_med = tm_mid_f16_to_f32(out_points[p].snow_precipitation);
+            if (sf_med > tp50) {
+                sf_med = tp50;
+                out_points[p].snow_precipitation = tm_mid_f32_to_f16(sf_med);
+            }
             int16_t wmo = tm_wmo_mid_ifs(pop, tp50, sf_med, t_med, tcc_med, 0, 0.0f, 0.0f, 0.0f);
             out_points[p].wmo_int = wmo;
 

@@ -1024,6 +1024,10 @@ def build_step_array(
                 step_arr['total_precipitation'] = tp_med
             if 'total_precipitation_p50' in names:
                 step_arr['total_precipitation_p50'] = tp_med
+            if 'snow_precipitation' in names:
+                step_arr['snow_precipitation'] = np.minimum(step_arr['snow_precipitation'], tp_med)
+            if 'snow_precipitation_p50' in names:
+                step_arr['snow_precipitation_p50'] = np.minimum(step_arr['snow_precipitation_p50'], tp_med)
             if 'total_precipitation_p10' in names:
                 p10 = tp_buf[5]
                 step_arr['total_precipitation_p10'] = np.where(p10 > 2.0, round_half_up(p10), p10)

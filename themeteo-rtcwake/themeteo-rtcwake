@@ -102,9 +102,9 @@ def print_parsed_runs_section(parsed_runs: Dict[str, Any]) -> None:
             else:
                 missing_parse_time = True
                 time_str = "heure de parsage non enregistrée"
-            print(f"  • {label:<9} : {format_run_id(run_val)} — {time_str}")
+            print(f"  • {label:<14} : {format_run_id(run_val)} — {time_str}")
         else:
-            print(f"  • {label:<9} : Aucun run parsé")
+            print(f"  • {label:<14} : Aucun run parsé")
 
     last_success_utc = parsed_runs.get("last_success_utc")
     if missing_parse_time and last_success_utc:

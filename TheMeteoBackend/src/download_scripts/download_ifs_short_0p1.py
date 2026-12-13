@@ -52,7 +52,7 @@ def _build_direct_grib_base_url_0p1(
     if not base:
         return None
     if stream == "oper":
-        eff_stream = "scda" if run_time in (6, 18) else "oper"
+        eff_stream = "oper"
         file_type = "fc"
     else:
         eff_stream = "enfo"
@@ -70,7 +70,7 @@ def _resolve_run_ymd_0p1(
     levtype: str = "sfc",
     preferred_mirrors: Optional[List[str]] = None,
 ) -> Optional[str]:
-    eff_stream = "enfo" if stream != "oper" else ("scda" if run_time in (6, 18) else "oper")
+    eff_stream = "enfo" if stream != "oper" else "oper"
     cache_key = (run_time, eff_stream, levtype)
     now_ts = time.time()
     with _RUN_YMD_0P1_CACHE_LOCK:
@@ -107,7 +107,7 @@ def resolve_latest_complete_0p1_short_run(
     time_arg: Optional[int] = None,
     mirrors: Optional[List[str]] = None,
 ) -> Tuple[str, int]:
-    """Resout le dernier run 00z/12z complet en IFS 0.1° pour le court terme."""
+    """Resout le dernier run 00z/06z/12z/18z complet en IFS 0.1° pour le court terme."""
     if date_arg and time_arg is not None:
         return date_arg, time_arg
 
@@ -117,7 +117,7 @@ def resolve_latest_complete_0p1_short_run(
     for d in range(0, 3):
         dt = now_utc - timedelta(days=d)
         ymd = dt.strftime("%Y%m%d")
-        for rt in (12, 0):
+        for rt in (18, 12, 6, 0):
             if date_arg and ymd != date_arg:
                 continue
             if time_arg is not None and rt != time_arg:
@@ -138,7 +138,7 @@ def resolve_latest_complete_0p1_short_run(
                 except Exception:
                     continue
 
-    raise RuntimeError("Aucun run 00z/12z IFS 0.1° complet trouve sur les miroirs.")
+    raise RuntimeError("Aucun run 00z/06z/12z/18z IFS 0.1° complet trouve sur les miroirs.")
 
 
 def _fast_download_grib_subset_0p1(

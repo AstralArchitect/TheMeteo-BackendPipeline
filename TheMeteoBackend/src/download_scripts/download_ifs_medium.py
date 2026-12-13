@@ -73,7 +73,7 @@ def resolve_latest_complete_medium_run(
     resolution: str = "0p25",
     mirrors: Optional[List[str]] = None,
 ) -> Tuple[str, int]:
-    """Resout le dernier run 12z/00z complet disponible pour IFS Moyen Terme."""
+    """Resout le dernier run 00z/06z/12z/18z complet disponible pour IFS Moyen Terme."""
     if date_arg and time_arg is not None:
         return date_arg, time_arg
 
@@ -83,14 +83,18 @@ def resolve_latest_complete_medium_run(
     for d in range(0, 3):
         dt = now_utc - timedelta(days=d)
         ymd = dt.strftime("%Y%m%d")
-        for rt in (12, 0):
+        for rt in (18, 12, 6, 0):
             if date_arg and ymd != date_arg:
                 continue
             if time_arg is not None and rt != time_arg:
                 continue
             if datetime(dt.year, dt.month, dt.day, rt, 0, tzinfo=timezone.utc) > now_utc:
                 continue
-            eff_probe = probe_step if (probe_step is not None and probe_step > 0) else max(48, 204 - rt)
+            is_interm = rt in (6, 18)
+            if is_interm:
+                eff_probe = min(144, probe_step) if (probe_step is not None and probe_step > 0) else 144
+            else:
+                eff_probe = probe_step if (probe_step is not None and probe_step > 0) else max(48, 204 - rt)
             for m in check_mirrors:
                 u_enfo = _build_direct_grib_base_url_medium(m, ymd, rt, eff_probe, resolution=resolution)
                 if not u_enfo:
@@ -98,11 +102,27 @@ def resolve_latest_complete_medium_run(
                 try:
                     s = _get_mirror_session(m)
                     if s.head(u_enfo + ".index", timeout=6.0).status_code == 200:
-                        return ymd, rt
+                        if not is_interm or (probe_step is not None and probe_step <= 144):
+                            return ymd, rt
+                        parent_rt = rt - 6
+                        parent_probe = (probe_step + 6) if (probe_step is not None and probe_step > 144) else max(48, 204 - parent_rt)
+                        parent_ok = False
+                        for pm in check_mirrors:
+                            u_parent = _build_direct_grib_base_url_medium(pm, ymd, parent_rt, parent_probe, resolution=resolution)
+                            if not u_parent:
+                                continue
+                            try:
+                                if _get_mirror_session(pm).head(u_parent + ".index", timeout=6.0).status_code == 200:
+                                    parent_ok = True
+                                    break
+                            except Exception:
+                                continue
+                        if parent_ok:
+                            return ymd, rt
                 except Exception:
                     continue
 
-    raise RuntimeError(f"Aucun run 00z/12z IFS {resolution} enfo complet trouve sur les miroirs.")
+    raise RuntimeError(f"Aucun run 00z/06z/12z/18z IFS {resolution} enfo complet trouve sur les miroirs.")
 
 
 def _fast_download_grib_subset_medium(

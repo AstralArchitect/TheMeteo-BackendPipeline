@@ -299,7 +299,9 @@ class TheMeteoDaemon:
         if sched.get("next_ecmwf"):
             print(f"  • Prochain ECMWF 0.25° [{sched['next_ecmwf']['run']}] : vers {sched['next_ecmwf']['expected_display']} (dans ~{sched['next_ecmwf']['eta_str']})")
         if sched.get("next_ecmwf_0p1"):
-            print(f"  • Prochain ECMWF 0.1°  [{sched['next_ecmwf_0p1']['run']}] : vers {sched['next_ecmwf_0p1']['expected_display']} (dans ~{sched['next_ecmwf_0p1']['eta_str']})")
+            print(f"  • Prochain ECMWF 0.1° Court [{sched['next_ecmwf_0p1']['run']}] : vers {sched['next_ecmwf_0p1']['expected_display']} (dans ~{sched['next_ecmwf_0p1']['eta_str']})")
+        if sched.get("next_ecmwf_medium_0p1"):
+            print(f"  • Prochain ECMWF 0.1° Moyen [{sched['next_ecmwf_medium_0p1']['run']}] : vers {sched['next_ecmwf_medium_0p1']['expected_display']} (dans ~{sched['next_ecmwf_medium_0p1']['eta_str']})")
         print("-" * 80)
         print(f"🎯 Action Requise            : {'🔔 OUI (Nouveau run à traiter immédiatement !)' if needs_run else '💤 NON (En veille, données déjà à jour)'}")
         print("=" * 80 + "\n")
@@ -351,9 +353,10 @@ class TheMeteoDaemon:
         ]
         if ifs_run and not no_ifs:
             cmd.extend(["--ifs-time", str(ifs_run)])
-        eff_0p1_target = ifs_0p1_run or ifs_medium_0p1_run
-        if eff_0p1_target and (not no_ifs_0p1 or not no_ifs_medium_0p1):
-            cmd.extend(["--ifs-0p1-time", str(eff_0p1_target)])
+        if ifs_0p1_run and not no_ifs_0p1:
+            cmd.extend(["--ifs-0p1-time", str(ifs_0p1_run)])
+        if ifs_medium_0p1_run and not no_ifs_medium_0p1:
+            cmd.extend(["--ifs-medium-0p1-time", str(ifs_medium_0p1_run)])
         if no_arome:
             cmd.append("--no-arome")
         if no_ifs:
@@ -479,7 +482,9 @@ class TheMeteoDaemon:
                     if sched.get("next_ecmwf"):
                         next_eta_info.append(f"ECMWF 0.25° {sched['next_ecmwf']['run']} vers {sched['next_ecmwf']['expected_display']} (~{sched['next_ecmwf']['eta_str']})")
                     if sched.get("next_ecmwf_0p1"):
-                        next_eta_info.append(f"ECMWF 0.1° {sched['next_ecmwf_0p1']['run']} vers {sched['next_ecmwf_0p1']['expected_display']} (~{sched['next_ecmwf_0p1']['eta_str']})")
+                        next_eta_info.append(f"ECMWF 0.1° Court {sched['next_ecmwf_0p1']['run']} vers {sched['next_ecmwf_0p1']['expected_display']} (~{sched['next_ecmwf_0p1']['eta_str']})")
+                    if sched.get("next_ecmwf_medium_0p1"):
+                        next_eta_info.append(f"ECMWF 0.1° Moyen {sched['next_ecmwf_medium_0p1']['run']} vers {sched['next_ecmwf_medium_0p1']['expected_display']} (~{sched['next_ecmwf_medium_0p1']['eta_str']})")
 
                     eta_str = " | ".join(next_eta_info)
                     self.logger.info(f"💤 [Veille] Données déjà à jour. Prochains runs attendus : {eta_str}. Pause {self.poll_interval}s...")

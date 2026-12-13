@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -119,6 +119,62 @@ def download_and_parse_ifs_medium_0p1(
     total_dl_bytes = 0
     step_timings: List[Dict[str, Any]] = []
 
+    use_interm_fallback = (run_hour in (6, 18)) and any(s > 144 for s in steps)
+    base_ymd: Optional[str] = None
+    base_run: Optional[int] = None
+    base_grib_dir: Optional[Path] = None
+    step_offset = 6
+    if use_interm_fallback:
+        base_dt = run_dt - timedelta(hours=step_offset)
+        base_ymd = base_dt.strftime("%Y%m%d")
+        base_run = base_dt.hour
+        base_grib_dir = Path(grib_cache_root) / f"{run_tag}_base_{base_ymd}_{base_run:02d}z"
+        base_grib_dir.mkdir(parents=True, exist_ok=True)
+        print(
+            f"ℹ️  Run intermediaire {run_hour:02d}z : H+150..H+{steps[-1]} completes via run {base_ymd} {base_run:02d}z (+{step_offset}h)",
+            flush=True,
+        )
+
+    # Liste ordonnee des jobs de telechargement/parsing :
+    # (job_id, target_idx, target_step, dl_ymd, dl_run, dl_step, dl_dir, is_pivot)
+    parse_jobs: List[Tuple[str, Optional[int], int, str, int, int, Path, bool]] = []
+    pivot_inserted = False
+    for idx_s, s in enumerate(steps):
+        if use_interm_fallback and s > 144 and base_ymd is not None and base_run is not None and base_grib_dir is not None:
+            if not pivot_inserted:
+                parse_jobs.append((
+                    "pivot_144",
+                    None,
+                    144,
+                    base_ymd,
+                    base_run,
+                    144 + step_offset,
+                    base_grib_dir,
+                    True,
+                ))
+                pivot_inserted = True
+            parse_jobs.append((
+                f"step_{s}",
+                idx_s,
+                s,
+                base_ymd,
+                base_run,
+                s + step_offset,
+                base_grib_dir,
+                False,
+            ))
+        else:
+            parse_jobs.append((
+                f"step_{s}",
+                idx_s,
+                s,
+                ymd,
+                run_hour,
+                s,
+                grib_dir,
+                False,
+            ))
+
     with create_mid_term_parser(
         "ifs",
         max_points=1801 * 3600,
@@ -129,20 +185,20 @@ def download_and_parse_ifs_medium_0p1(
         prev_s: Optional[int] = None
 
         with ThreadPoolExecutor(max_workers=max(1, prefetch), thread_name_prefix="IFSMid0p1DL") as pool:
-            pending_futs: Dict[int, Any] = {}
+            pending_futs: Dict[str, Any] = {}
             next_submit = 0
 
             def _submit_next():
                 nonlocal next_submit
-                if next_submit < n_steps:
-                    s_val = steps[next_submit]
+                if next_submit < len(parse_jobs):
+                    job_id, _, _, dl_ymd, dl_run, dl_step, dl_dir, _ = parse_jobs[next_submit]
                     next_submit += 1
-                    pending_futs[s_val] = pool.submit(
+                    pending_futs[job_id] = pool.submit(
                         download_ifs_medium_step,
-                        s_val,
-                        ymd,
-                        run_hour,
-                        grib_dir,
+                        dl_step,
+                        dl_ymd,
+                        dl_run,
+                        dl_dir,
                         controller.preferred_source,
                         DEFAULT_MAX_RETRIES,
                         force_download,
@@ -156,14 +212,14 @@ def download_and_parse_ifs_medium_0p1(
                 _submit_next()
 
             try:
-                for idx_s, s in enumerate(steps):
-                    fut = pending_futs.pop(s)
+                for job_id, target_idx, s, _, dl_run, dl_step, _, is_pivot in parse_jobs:
+                    fut = pending_futs.pop(job_id)
                     dl_res = fut.result()
                     _submit_next()
 
                     if not dl_res["from_cache"]:
                         controller.on_step_completed(
-                            s,
+                            dl_step,
                             dl_res["total_bytes"] / (1024.0 * 1024.0),
                             dl_res["total_s"],
                             str(grib_dir),
@@ -180,9 +236,23 @@ def download_and_parse_ifs_medium_0p1(
                         except Exception:
                             pass
 
+                    if is_pivot:
+                        parser.reset_run()
+                        pivot_scratch = np.empty(n_points, dtype=MID_TERM_POINT_DTYPE)
+                        _, st_piv = parser.parse_step(144, 3.0, {"enfo": enfo_buf}, out=pivot_scratch)
+                        del enfo_buf, pivot_scratch
+                        t_c_sum += st_piv["total_ms"] / 1000.0
+                        prev_s = 144
+                        print(
+                            f"  PIVOT | {dl_res['mirror']:>6} {dl_res['total_bytes']/(1024*1024):6.1f}Mo ({dl_res['total_s']:4.1f}s) | "
+                            f"Recalage decumul {base_run:02d}z H+{dl_step:03d}h (C={st_piv['total_ms']:6.1f}ms)",
+                            flush=True,
+                        )
+                        continue
+
                     dt_h = float(s - prev_s) if prev_s is not None else 3.0
                     prev_s = s
-                    _, st = parser.parse_step(s, dt_h, {"enfo": enfo_buf}, out=arr_out[idx_s])
+                    _, st = parser.parse_step(s, dt_h, {"enfo": enfo_buf}, out=arr_out[target_idx])
                     del enfo_buf
 
                     t_c_sum += st["total_ms"] / 1000.0
@@ -195,11 +265,12 @@ def download_and_parse_ifs_medium_0p1(
                         "members": st["n_ens_members_found"],
                     })
 
+                    fb_tag = f" [fallback {base_run:02d}z H+{dl_step:03d}h]" if dl_run != run_hour else ""
                     print(
                         f"  H+{s:03d}h | {dl_res['mirror']:>6} {dl_res['total_bytes']/(1024*1024):6.1f}Mo ({dl_res['total_s']:4.1f}s) | "
                         f"C={st['total_ms']:6.1f}ms (dec={st['decode_ms']:5.1f} comp={st['compute_ms']:5.1f}) | "
                         f"mem={st['n_ens_members_found']:2d}/50 | T=[{st['t_min']:5.1f},{st['t_max']:5.1f}]° | "
-                        f"PoPmax={st['pop_max']:3.0f}%",
+                        f"PoPmax={st['pop_max']:3.0f}%{fb_tag}",
                         flush=True,
                     )
             except Exception:
@@ -214,6 +285,11 @@ def download_and_parse_ifs_medium_0p1(
             grib_dir.rmdir()
         except Exception:
             pass
+        if base_grib_dir is not None:
+            try:
+                base_grib_dir.rmdir()
+            except Exception:
+                pass
 
     meta_dict = {
         "model": "ifs_medium_0p1",
@@ -231,6 +307,8 @@ def download_and_parse_ifs_medium_0p1(
         "c_parse_s": t_c_sum,
         "wall_s": time.perf_counter() - t_start,
     }
+    if use_interm_fallback and base_ymd is not None and base_run is not None:
+        meta_dict["fallback_parent_run"] = f"{base_ymd}_{base_run:02d}z"
     with open(out_meta, "w", encoding="utf-8") as f:
         json.dump(meta_dict, f, indent=2, ensure_ascii=False)
 
@@ -249,7 +327,7 @@ def main() -> int:
     ap.add_argument("--grib-cache", type=str, default=None)
     ap.add_argument("--source", type=str, default="google", choices=["google", "ecmwf", "aws"])
     ap.add_argument("--date", type=str, default=None)
-    ap.add_argument("--time", type=int, default=None, choices=[0, 12])
+    ap.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18])
     ap.add_argument("--dl-threads", type=int, default=4)
     ap.add_argument("--span-workers", type=int, default=6)
     ap.add_argument("--threads", type=int, default=0)

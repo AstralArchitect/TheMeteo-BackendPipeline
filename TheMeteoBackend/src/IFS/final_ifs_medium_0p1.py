@@ -98,6 +98,16 @@ def create_final_ifs_medium_0p1_bin(
 
     output_bin = Path(output_bin)
     output_bin.parent.mkdir(parents=True, exist_ok=True)
+    import shutil
+    try:
+        free_b = shutil.disk_usage(output_bin.parent).free
+        if free_b < total_expected_bytes + 256 * 1024 * 1024:
+            print(
+                f"⚠️  Espace faible dans {output_bin.parent} : {free_b / (1024**3):.2f} Go libres pour {total_expected_bytes / (1024**3):.2f} Go requis.",
+                flush=True,
+            )
+    except Exception:
+        pass
 
     chunk_3h = np.empty((n_tgt_steps, CHUNK_POINTS), dtype=MID_TERM_POINT_DTYPE)
     chunk_bin = np.empty(CHUNK_POINTS * point_byte_size, dtype=np.uint8)

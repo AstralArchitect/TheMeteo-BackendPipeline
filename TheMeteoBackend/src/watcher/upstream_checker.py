@@ -40,11 +40,22 @@ ECMWF_SCHEDULE = [
     (18, 6 + 32 / 60),  # 18z -> fin diffusion 00h27 UTC (pas 0-144h), disponible vers 00h32 UTC
 ]
 
-# Les fichiers IFS 0.1° (0p1, runs 00z et 12z) arrivent ~2h apres les fichiers 0.25°
-ECMWF_0P1_SCHEDULE = [
-    (0, 9 + 35 / 60),   # 00z -> disponible vers 09h35 UTC
-    (12, 9 + 35 / 60),  # 12z -> disponible vers 21h35 UTC
+# Les fichiers IFS 0.1° (0p1, runs 00z, 06z, 12z, 18z) arrivent apres les fichiers 0.25°
+ECMWF_0P1_SHORT_SCHEDULE = [
+    (0, 10 + 30 / 60),   # 00z -> disponible vers 10h30 UTC
+    (6, 9 + 50 / 60),    # 06z -> disponible vers 15h50 UTC
+    (12, 10 + 25 / 60),  # 12z -> disponible vers 22h25 UTC
+    (18, 9 + 35 / 60),   # 18z -> disponible vers 03h35 UTC
 ]
+
+ECMWF_0P1_MEDIUM_SCHEDULE = [
+    (0, 12 + 15 / 60),   # 00z -> disponible vers 12h15 UTC
+    (6, 10 + 45 / 60),   # 06z -> disponible vers 16h45 UTC
+    (12, 12 + 0 / 60),   # 12z -> disponible vers 00h00 UTC
+    (18, 10 + 50 / 60),  # 18z -> disponible vers 04h50 UTC
+]
+
+ECMWF_0P1_SCHEDULE = ECMWF_0P1_SHORT_SCHEDULE
 
 
 def get_latest_local_state(state_file: Path = Path("data/.pipeline_state.json")) -> Dict[str, Any]:
@@ -167,10 +178,10 @@ def check_ecmwf_upstream(timeout: float = 18.0) -> Tuple[Optional[str], Optional
         return None, None, f"Sonde ECMWF en attente ou indisponible ({e})"
 
 
-def check_ecmwf_0p1_upstream(timeout: float = 12.0) -> Tuple[Optional[str], Optional[str], str]:
+def check_ecmwf_0p1_upstream(timeout: float = 18.0) -> Tuple[Optional[str], Optional[str], str]:
     """
     Sonde ECMWF Open Data (0p1) par requetes HEAD legeres pour detecter les derniers
-    runs complets disponibles pour IFS Short 0.1° et IFS Medium 0.1° (publies ~2h apres 0.25°).
+    runs complets disponibles pour IFS Short 0.1° et IFS Medium 0.1° (00z, 06z, 12z, 18z).
     """
     session = requests.Session()
     now_utc = datetime.now(timezone.utc)
@@ -188,7 +199,7 @@ def check_ecmwf_0p1_upstream(timeout: float = 12.0) -> Tuple[Optional[str], Opti
     for day_offset in range(0, 3):
         dt = now_utc - timedelta(days=day_offset)
         ymd = dt.strftime("%Y%m%d")
-        for rt in (12, 0):
+        for rt in (18, 12, 6, 0):
             if time.monotonic() - t_start > timeout:
                 break
             cand_dt = datetime(dt.year, dt.month, dt.day, rt, 0, tzinfo=timezone.utc)
@@ -196,7 +207,8 @@ def check_ecmwf_0p1_upstream(timeout: float = 12.0) -> Tuple[Optional[str], Opti
                 continue
             run_iso = cand_dt.strftime("%Y-%m-%dT%H:00:00Z")
             short_step = max(3, 60 - rt)
-            med_step = max(48, 204 - rt)
+            is_interm = rt in (6, 18)
+            med_step = 144 if is_interm else max(48, 204 - rt)
 
             for _, base in mirrors:
                 if time.monotonic() - t_start > timeout:
@@ -211,7 +223,16 @@ def check_ecmwf_0p1_upstream(timeout: float = 12.0) -> Tuple[Optional[str], Opti
                 if med_iso is None:
                     u_enfo_m = f"{base}/{ymd}/{rt:02d}z/ifs/0p1/enfo/{ymd}{rt:02d}0000-{med_step}h-enfo-ef-sfc.index"
                     if _probe_head_with_retries(session, u_enfo_m, max_retries=1, timeout=3.5) == 200:
-                        med_iso = run_iso
+                        if not is_interm:
+                            med_iso = run_iso
+                        else:
+                            parent_rt = rt - 6
+                            parent_step = max(48, 204 - parent_rt)
+                            for _, p_base in mirrors:
+                                u_parent = f"{p_base}/{ymd}/{parent_rt:02d}z/ifs/0p1/enfo/{ymd}{parent_rt:02d}0000-{parent_step}h-enfo-ef-sfc.index"
+                                if _probe_head_with_retries(session, u_parent, max_retries=1, timeout=3.5) == 200:
+                                    med_iso = run_iso
+                                    break
 
                 if short_iso is not None and med_iso is not None:
                     break
@@ -243,7 +264,7 @@ def get_operational_schedule_status() -> Dict[str, Any]:
     next_arome = None
     min_arome_wait = timedelta(days=99)
     for hour, delay in AROME_SCHEDULE:
-        for day_offset in [0, 1]:
+        for day_offset in [-1, 0, 1]:
             run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
             avail_dt = run_dt + timedelta(hours=delay)
             if avail_dt > now_utc:
@@ -265,7 +286,7 @@ def get_operational_schedule_status() -> Dict[str, Any]:
     next_ecmwf = None
     min_ecmwf_wait = timedelta(days=99)
     for hour, delay in ECMWF_SCHEDULE:
-        for day_offset in [0, 1]:
+        for day_offset in [-1, 0, 1]:
             run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
             avail_dt = run_dt + timedelta(hours=delay)
             if avail_dt > now_utc:
@@ -283,11 +304,11 @@ def get_operational_schedule_status() -> Dict[str, Any]:
                         "eta_str": _format_eta(eta_mins)
                     }
 
-    # 3. Prochain ECMWF 0.1° attendu (~2h apres 0.25°)
+    # 3. Prochain ECMWF 0.1° Court Terme attendu
     next_ecmwf_0p1 = None
     min_ecmwf_0p1_wait = timedelta(days=99)
-    for hour, delay in ECMWF_0P1_SCHEDULE:
-        for day_offset in [0, 1]:
+    for hour, delay in ECMWF_0P1_SHORT_SCHEDULE:
+        for day_offset in [-1, 0, 1]:
             run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
             avail_dt = run_dt + timedelta(hours=delay)
             if avail_dt > now_utc:
@@ -305,12 +326,35 @@ def get_operational_schedule_status() -> Dict[str, Any]:
                         "eta_str": _format_eta(eta_mins)
                     }
 
+    # 4. Prochain ECMWF 0.1° Moyen Terme attendu
+    next_ecmwf_medium_0p1 = None
+    min_ecmwf_med_0p1_wait = timedelta(days=99)
+    for hour, delay in ECMWF_0P1_MEDIUM_SCHEDULE:
+        for day_offset in [-1, 0, 1]:
+            run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
+            avail_dt = run_dt + timedelta(hours=delay)
+            if avail_dt > now_utc:
+                wait_time = avail_dt - now_utc
+                if wait_time < min_ecmwf_med_0p1_wait:
+                    min_ecmwf_med_0p1_wait = wait_time
+                    avail_local = avail_dt.replace(tzinfo=timezone.utc).astimezone()
+                    eta_mins = int(wait_time.total_seconds() / 60)
+                    next_ecmwf_medium_0p1 = {
+                        "run": f"{hour:02d}z",
+                        "expected_local": avail_local.strftime("%H:%M"),
+                        "expected_utc": avail_dt.strftime("%H:%M UTC"),
+                        "expected_display": f"{avail_local.strftime('%H:%M')} locale ({avail_dt.strftime('%H:%M')} UTC)",
+                        "eta_minutes": eta_mins,
+                        "eta_str": _format_eta(eta_mins)
+                    }
+
     return {
         "current_time_local": now_local.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "current_time_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "next_arome": next_arome,
         "next_ecmwf": next_ecmwf,
-        "next_ecmwf_0p1": next_ecmwf_0p1
+        "next_ecmwf_0p1": next_ecmwf_0p1,
+        "next_ecmwf_medium_0p1": next_ecmwf_medium_0p1,
     }
 
 

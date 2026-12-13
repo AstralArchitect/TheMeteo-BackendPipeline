@@ -69,6 +69,20 @@ ECMWF_SCHEDULE = [
     (18, 6 + 32 / 60),  # 18z -> fin diffusion 00h27 UTC (pas 0-144h), disponible vers 00h32 UTC
 ]
 
+ECMWF_0P1_SHORT_SCHEDULE = [
+    (0, 10 + 30 / 60),   # 00z -> disponible vers 10h30 UTC
+    (6, 9 + 50 / 60),    # 06z -> disponible vers 15h50 UTC
+    (12, 10 + 25 / 60),  # 12z -> disponible vers 22h25 UTC
+    (18, 9 + 35 / 60),   # 18z -> disponible vers 03h35 UTC
+]
+
+ECMWF_0P1_MEDIUM_SCHEDULE = [
+    (0, 12 + 15 / 60),   # 00z -> disponible vers 12h15 UTC
+    (6, 10 + 45 / 60),   # 06z -> disponible vers 16h45 UTC
+    (12, 12 + 0 / 60),   # 12z -> disponible vers 00h00 UTC
+    (18, 10 + 50 / 60),  # 18z -> disponible vers 04h50 UTC
+]
+
 
 def load_config() -> Dict[str, Any]:
     """Charge la configuration depuis rtcwake.conf avec valeurs par défaut robustes."""
@@ -653,7 +667,7 @@ def is_themeteo_pipeline_active(lock_path: Path = Path(DEFAULT_BUSY_LOCK_PATH)) 
         # Vérification des sous-processus orchestrateur, downloaders ou parsers
         res = subprocess.run([
             "pgrep", "-f",
-            "src.pipeline_orchestrator|download_ifs|download_arome|parse_arome|parse_ifs|parse_aifs"
+            "src.pipeline_orchestrator|download_ifs|download_arome|parse_arome|parse_ifs|parse_aifs|final_ifs_0p1|final_ifs_medium_0p1"
         ], capture_output=True, text=True)
         if res.returncode == 0 and res.stdout.strip():
             return True, "calculs / téléchargements météo en cours d'exécution"
@@ -700,6 +714,8 @@ PARSED_MODELS_SPEC = (
     ("ifs_short", "IFS Court", "ifs_short_parsed_run", "ifs_short_latest_run", "ifs_short_parsed_at_utc"),
     ("ifs_med", "IFS Moyen", "ifs_med_parsed_run", "ifs_latest_run", "ifs_med_parsed_at_utc"),
     ("aifs", "AIFS", "aifs_parsed_run", "aifs_latest_run", "aifs_parsed_at_utc"),
+    ("ifs_0p1", "IFS 0.1° Court", "ifs_0p1_parsed_run", "ifs_0p1_latest_run", "ifs_0p1_parsed_at_utc"),
+    ("ifs_medium_0p1", "IFS 0.1° Moyen", "ifs_medium_0p1_parsed_run", "ifs_medium_0p1_latest_run", "ifs_medium_0p1_parsed_at_utc"),
 )
 
 
@@ -743,6 +759,11 @@ def get_parsed_runs_info(state_file_path: Path) -> Dict[str, Any]:
     return result
 
 
+def _is_run_already_processed(run_iso: str, latest_local: Optional[str]) -> bool:
+    """Retourne True si ce créneau (ou un run plus récent) est déjà enregistré localement."""
+    return bool(latest_local and str(latest_local) >= run_iso)
+
+
 def get_next_scheduled_run(
     state_file_path: Path,
     pending_timeout_sec: float = 1200,
@@ -759,6 +780,8 @@ def get_next_scheduled_run(
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     latest_arome = None
     latest_ifs = None
+    latest_ifs_0p1 = None
+    latest_ifs_med_0p1 = None
 
     if state_file_path.exists():
         try:
@@ -766,62 +789,45 @@ def get_next_scheduled_run(
                 st = json.load(f)
                 latest_arome = st.get("arome_latest_run")
                 latest_ifs = st.get("ifs_latest_run")
+                latest_ifs_0p1 = st.get("ifs_0p1_latest_run")
+                latest_ifs_med_0p1 = st.get("ifs_medium_0p1_latest_run")
         except Exception:
             pass
 
     pending_runs = []
     snooze_candidates = []
 
-    # 1. Vérification AROME des runs récents
-    for hour, delay in AROME_SCHEDULE:
-        for day_offset in [-1, 0]:
-            run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
-            avail_dt = run_dt + timedelta(hours=delay)
-            # Si le run est théoriquement disponible depuis moins de 3h mais non encore enregistré
-            if avail_dt <= now_utc < avail_dt + timedelta(hours=3):
-                run_iso = run_dt.strftime("%Y-%m-%dT%H:00:00Z")
-                if run_iso != latest_arome:
-                    elapsed = (now_utc - avail_dt).total_seconds()
-                    if elapsed < pending_timeout_sec:
-                        # Dans la fenêtre d'attente active (< 20 min)
-                        rem_wait = max(0, int((pending_timeout_sec - elapsed) // 60))
-                        pending_runs.append((
-                            avail_dt + timedelta(seconds=pending_timeout_sec),
-                            f"AROME {hour:02d}z en attente amont (attente active max {rem_wait}m)",
-                            True
-                        ))
-                    else:
-                        # Dépassement de la fenêtre d'attente -> Mode SNOOZE (ne pas rester éveillé 3h !)
-                        snooze_dt = now_utc + timedelta(seconds=snooze_interval_sec)
-                        snooze_candidates.append((
-                            snooze_dt,
-                            f"AROME {hour:02d}z retard amont (snooze veille 30m, réveil vers {snooze_dt.strftime('%H:%M')} UTC)",
-                            True
-                        ))
+    model_schedules = (
+        ("AROME", AROME_SCHEDULE, latest_arome, 3),
+        ("ECMWF", ECMWF_SCHEDULE, latest_ifs, 5),
+        ("IFS 0.1° Court", ECMWF_0P1_SHORT_SCHEDULE, latest_ifs_0p1, 5),
+        ("IFS 0.1° Moyen", ECMWF_0P1_MEDIUM_SCHEDULE, latest_ifs_med_0p1, 5),
+    )
 
-    # 2. Vérification ECMWF des runs récents
-    for hour, delay in ECMWF_SCHEDULE:
-        for day_offset in [-1, 0]:
-            run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
-            avail_dt = run_dt + timedelta(hours=delay)
-            if avail_dt <= now_utc < avail_dt + timedelta(hours=5):
-                run_iso = run_dt.strftime("%Y-%m-%dT%H:00:00Z")
-                if run_iso != latest_ifs:
-                    elapsed = (now_utc - avail_dt).total_seconds()
-                    if elapsed < pending_timeout_sec:
-                        rem_wait = max(0, int((pending_timeout_sec - elapsed) // 60))
-                        pending_runs.append((
-                            avail_dt + timedelta(seconds=pending_timeout_sec),
-                            f"ECMWF {hour:02d}z en attente amont (attente active max {rem_wait}m)",
-                            True
-                        ))
-                    else:
-                        snooze_dt = now_utc + timedelta(seconds=snooze_interval_sec)
-                        snooze_candidates.append((
-                            snooze_dt,
-                            f"ECMWF {hour:02d}z retard amont (snooze veille 30m, réveil vers {snooze_dt.strftime('%H:%M')} UTC)",
-                            True
-                        ))
+    # 1. Vérification des runs récents (attente active ou snooze)
+    for model_label, schedule, latest_local, window_hours in model_schedules:
+        for hour, delay in schedule:
+            for day_offset in [-1, 0]:
+                run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
+                avail_dt = run_dt + timedelta(hours=delay)
+                if avail_dt <= now_utc < avail_dt + timedelta(hours=window_hours):
+                    run_iso = run_dt.strftime("%Y-%m-%dT%H:00:00Z")
+                    if not _is_run_already_processed(run_iso, latest_local):
+                        elapsed = (now_utc - avail_dt).total_seconds()
+                        if elapsed < pending_timeout_sec:
+                            rem_wait = max(0, int((pending_timeout_sec - elapsed) // 60))
+                            pending_runs.append((
+                                avail_dt + timedelta(seconds=pending_timeout_sec),
+                                f"{model_label} {hour:02d}z en attente amont (attente active max {rem_wait}m)",
+                                True
+                            ))
+                        else:
+                            snooze_dt = now_utc + timedelta(seconds=snooze_interval_sec)
+                            snooze_candidates.append((
+                                snooze_dt,
+                                f"{model_label} {hour:02d}z retard amont (snooze veille 30m, réveil vers {snooze_dt.strftime('%H:%M')} UTC)",
+                                True
+                            ))
 
     # Si au moins un run est dans sa fenêtre d'attente immédiate active :
     if pending_runs:
@@ -834,31 +840,20 @@ def get_next_scheduled_run(
     for s_dt, s_label, _ in snooze_candidates:
         next_candidates.append((s_dt, s_label, True))
 
-    # 3. Prochains créneaux futurs AROME
-    for hour, delay in AROME_SCHEDULE:
-        for day_offset in [0, 1]:
-            run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
-            avail_dt = run_dt + timedelta(hours=delay)
-            if avail_dt > now_utc:
-                run_iso = run_dt.strftime("%Y-%m-%dT%H:00:00Z")
-                if run_iso != latest_arome:
-                    next_candidates.append((
-                        avail_dt,
-                        f"AROME {hour:02d}z (vers {avail_dt.strftime('%H:%M')} UTC)",
-                        False
-                    ))
-
-    # 4. Prochains créneaux futurs ECMWF
-    for hour, delay in ECMWF_SCHEDULE:
-        for day_offset in [0, 1]:
-            run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
-            avail_dt = run_dt + timedelta(hours=delay)
-            if avail_dt > now_utc:
-                next_candidates.append((
-                    avail_dt,
-                    f"ECMWF {hour:02d}z (vers {avail_dt.strftime('%H:%M')} UTC)",
-                    False
-                ))
+    # 2. Prochains créneaux futurs pour tous les modèles (AROME, ECMWF 0.25°, IFS 0.1° Court & Moyen)
+    for model_label, schedule, latest_local, _ in model_schedules:
+        for hour, delay in schedule:
+            for day_offset in [-1, 0, 1]:
+                run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
+                avail_dt = run_dt + timedelta(hours=delay)
+                if avail_dt > now_utc:
+                    run_iso = run_dt.strftime("%Y-%m-%dT%H:00:00Z")
+                    if not _is_run_already_processed(run_iso, latest_local):
+                        next_candidates.append((
+                            avail_dt,
+                            f"{model_label} {hour:02d}z (vers {avail_dt.strftime('%H:%M')} UTC)",
+                            False
+                        ))
 
     # Tri par date la plus proche
     next_candidates.sort(key=lambda x: x[0])
