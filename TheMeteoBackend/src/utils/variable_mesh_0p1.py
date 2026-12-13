@@ -301,6 +301,20 @@ def lookup_point_index(
     lat_c = max(-89.99, min(89.99, float(lat)))
     lon_w = ((float(lon) + 180.0) % 360.0) - 180.0
 
+    gy = min(N_TILES_Y * 10 - 1, max(0, round_half_up_int((90.0 - lat_c) * 10.0)))
+    gx = round_half_up_int((lon_w + 180.0) * 10.0) % (N_TILES_X * 10)
+    ty_hr = gy // 10
+    tx_hr = gx // 10
+
+    if bool(tile_mask[ty_hr, tx_hr]):
+        dy = gy % 10
+        dx = gx % 10
+        base_off = int(tile_offsets[ty_hr, tx_hr])
+        local_idx = dy * 10 + dx
+        grid_lat = 90.0 - gy * 0.1
+        grid_lon = -180.0 + gx * 0.1
+        return base_off + local_idx, grid_lat, grid_lon, True
+
     ty = min(N_TILES_Y - 1, max(0, int(np.floor(90.0 - lat_c))))
     tx = min(N_TILES_X - 1, max(0, int(np.floor(lon_w + 180.0))))
     base_off = int(tile_offsets[ty, tx])
@@ -348,14 +362,13 @@ def build_metadata_mesh_descriptor(tile_mask: np.ndarray, active_indices: np.nda
         "tile_mask_bitorder": "little",
         "tile_mask_bitset_b64": b64_mask,
         "lookup_formula": (
-            "ty = clamp(floor(90 - lat), 0, 179); "
-            "tx = clamp(floor(((lon + 180) mod 360)), 0, 359); "
-            "tid = ty * 360 + tx; "
-            "is_hr = (mask_bytes[tid >> 3] >> (tid & 7)) & 1; "
-            "base = 100 * popcount_before(tid) + 4 * (tid - popcount_before(tid)); "
-            "if is_hr: dy = clamp(round((90 - lat - ty) * 10), 0, 9); dx = clamp(round((lon_w + 180 - tx) * 10), 0, 9); idx = base + dy * 10 + dx; "
-            "else: iy = (90 - lat - ty) < 0.5 ? 0 : 1; ix = (lon_w + 180 - tx) < 0.5 ? 0 : 1; idx = base + iy * 2 + ix; "
-            "byte_offset = idx * point_byte_size;"
+            "gy = clamp(round((90 - lat_c) * 10), 0, 1799); "
+            "gx = round((lon_w + 180) * 10) mod 3600; "
+            "ty_hr = gy // 10; tx_hr = gx // 10; tid_hr = ty_hr * 360 + tx_hr; "
+            "if is_hr(tid_hr): idx = base(tid_hr) + (gy % 10) * 10 + (gx % 10); "
+            "else: ty = clamp(floor(90 - lat_c), 0, 179); tx = clamp(floor(lon_w + 180), 0, 359); "
+            "tid = ty * 360 + tx; iy = (90 - lat_c - ty) < 0.5 ? 0 : 1; ix = (lon_w + 180 - tx) < 0.5 ? 0 : 1; "
+            "idx = base(tid) + iy * 2 + ix; byte_offset = idx * point_byte_size;"
         ),
     }
 

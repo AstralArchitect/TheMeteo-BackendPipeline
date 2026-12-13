@@ -81,6 +81,16 @@ class PipelineTask:
         return 0.0
 
 
+class _SkipSubPipeline(Exception):
+    """Signal interne permettant à une tâche de calcul de skipper proprement toute sa sous-chaîne."""
+
+    def __init__(self, events_to_set: List[str], prefix: str = "", reason: str = ""):
+        super().__init__(reason)
+        self.events_to_set = list(events_to_set)
+        self.prefix = prefix
+        self.reason = reason
+
+
 class ThreadLocalStream:
     """
     Redirige les flux stdout/stderr de tous les threads liés au téléchargement vers downloader.log.
@@ -606,6 +616,8 @@ class DynamicPipelineOrchestrator:
             custom_products=custom_product,
             dry_run=self.dry_run_upload
         )
+        if not success and not self.dry_run_upload:
+            raise RuntimeError("Échec du téléversement AROME Court Terme vers Cloudflare R2.")
         if success:
             # Enregistrement immédiat dans l'état local pour éviter tout re-run superflu d'AROME
             try:
@@ -628,48 +640,56 @@ class DynamicPipelineOrchestrator:
             # Libération immédiate de la mémoire RAM
             self._cleanup_arome_ram()
 
-    def _skip_arome_pipeline(self, reason: str = ""):
+    def _skip_tasks_and_events(
+        self,
+        events_to_set: List[str],
+        log_prefix: str = "",
+        reason: str = "",
+        current_task: Optional[PipelineTask] = None,
+    ):
+        """Marque atomiquement une sous-chaîne comme SKIPPED et émet ses événements sous verrou."""
         if reason:
-            print(f"\n💤 [AROME] {reason}", file=sys.__stdout__, flush=True)
-        for t in self.tasks:
-            if "AROME" in t.name or "arome" in t.name.lower():
-                t.state = TaskState.SKIPPED
-                t.start_time = time.time()
-                t.end_time = t.start_time
-        self._set_event("AROME_DOWNLOADED")
-        self._set_event("AROME_PARSED")
-        self._set_event("AROME_BIN_READY")
-        self._set_event("AROME_UPLOAD_DONE")
+            prefix_str = f"[{log_prefix}] " if log_prefix else ""
+            print(f"\n💤 {prefix_str}{reason}", file=sys.__stdout__, flush=True)
+        event_set = set(events_to_set)
+        now = time.time()
+        with self.condition:
+            if current_task is not None:
+                current_task.state = TaskState.SKIPPED
+                if current_task.start_time is None:
+                    current_task.start_time = now
+                current_task.end_time = now
+            for t in self.tasks:
+                if t.completion_event in event_set and t.state == TaskState.PENDING:
+                    t.state = TaskState.SKIPPED
+                    t.start_time = now
+                    t.end_time = now
+            for ev in events_to_set:
+                if ev in self.events:
+                    self.events[ev].set()
+            self._check_resume_ifs_medium()
+            self.condition.notify_all()
+
+    def _skip_arome_pipeline(self, reason: str = ""):
+        self._skip_tasks_and_events(
+            ["AROME_DOWNLOADED", "AROME_PARSED", "AROME_BIN_READY", "AROME_UPLOAD_DONE"],
+            log_prefix="AROME",
+            reason=reason,
+        )
 
     def _skip_ifs_pipeline(self, reason: str = ""):
-        if reason:
-            print(f"\n💤 [IFS] {reason}", file=sys.__stdout__, flush=True)
-        for t in self.tasks:
-            if "IFS Short" in t.name or "ifs_short" in t.name.lower() or "IFS 0.1°" in t.name:
-                t.state = TaskState.SKIPPED
-                t.start_time = time.time()
-                t.end_time = t.start_time
-        self._set_event("IFS_DOWNLOADED")
-        self._set_event("IFS_SHORT_PARSED")
-        self._set_event("IFS_SHORT_BIN_READY")
-        self._set_event("IFS_SHORT_UPLOAD_DONE")
-        self._set_event("IFS_0P1_PARSED")
-        self._set_event("IFS_0P1_BIN_READY")
-        self._set_event("IFS_0P1_UPLOAD_DONE")
-        self._set_event("IFS_MED_PARSED")
+        self._skip_tasks_and_events(
+            ["IFS_DOWNLOADED", "IFS_SHORT_PARSED", "IFS_SHORT_BIN_READY", "IFS_SHORT_UPLOAD_DONE", "IFS_MED_PARSED"],
+            log_prefix="IFS",
+            reason=reason,
+        )
 
     def _skip_extended_pipeline(self, reason: str = ""):
-        if reason:
-            print(f"\n💤 [Étendu] {reason}", file=sys.__stdout__, flush=True)
-        for t in self.tasks:
-            if "Étendu" in t.name or "extended" in t.name.lower():
-                t.state = TaskState.SKIPPED
-                t.start_time = time.time()
-                t.end_time = t.start_time
-        self._set_event("AIFS_DOWNLOADED")
-        self._set_event("AIFS_PARSED")
-        self._set_event("EXTENDED_BIN_READY")
-        self._set_event("EXTENDED_UPLOAD_DONE")
+        self._skip_tasks_and_events(
+            ["AIFS_DOWNLOADED", "AIFS_PARSED", "EXTENDED_BIN_READY", "EXTENDED_UPLOAD_DONE"],
+            log_prefix="Étendu",
+            reason=reason,
+        )
 
     def _cleanup_ifs_short_ram(self):
         """Libère immédiatement 100% de la RAM allouée pour le court terme IFS."""
@@ -707,6 +727,9 @@ class DynamicPipelineOrchestrator:
 
     def _action_upload_ifs_short(self):
         from src.upload_scripts.upload_to_r2 import run_r2_upload
+        if not self.ram_bin_ifs_short.exists():
+            raise FileNotFoundError(f"Fichier binaire IFS Court Terme introuvable en RAM : {self.ram_bin_ifs_short}")
+
         success = run_r2_upload(
             only_products=["ifs_short_term"],
             dry_run=self.dry_run_upload,
@@ -719,6 +742,8 @@ class DynamicPipelineOrchestrator:
                 "json_key": "ifs_short_term_metadata.json"
             }]
         )
+        if not success and not self.dry_run_upload:
+            raise RuntimeError("Échec du téléversement IFS Court Terme vers Cloudflare R2.")
         if success:
             try:
                 updates: Dict[str, Any] = {
@@ -769,13 +794,39 @@ class DynamicPipelineOrchestrator:
 
     def _action_parse_ifs_0p1(self):
         from src.IFS.download_and_run_parse_ifs_0p1 import download_and_parse_ifs_0p1
+        from src.download_scripts.download_ifs import FAST_STRIPED_MIRRORS
+        from src.download_scripts.download_ifs_short_0p1 import resolve_latest_complete_0p1_short_run
+        from src.watcher.upstream_checker import get_latest_local_state, is_strictly_newer_run
+
         eff_date, eff_time = self._parse_0p1_target_run()
+        mirrors_pref = [self.source] + [m for m in FAST_STRIPED_MIRRORS if m != self.source]
+        try:
+            ymd, run_hour = resolve_latest_complete_0p1_short_run(
+                date_arg=eff_date,
+                time_arg=eff_time,
+                mirrors=mirrors_pref,
+            )
+        except RuntimeError as e:
+            raise _SkipSubPipeline(
+                ["IFS_0P1_PARSED", "IFS_0P1_BIN_READY", "IFS_0P1_UPLOAD_DONE"],
+                prefix="IFS 0.1°",
+                reason=f"{e} Skip.",
+            )
+
+        detected_iso = f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}T{run_hour:02d}:00:00Z"
+        latest_local = get_latest_local_state(self.output_dir / ".pipeline_state.json").get("ifs_0p1_latest_run")
+        if not self.force and latest_local and not is_strictly_newer_run(detected_iso, latest_local):
+            raise _SkipSubPipeline(
+                ["IFS_0P1_PARSED", "IFS_0P1_BIN_READY", "IFS_0P1_UPLOAD_DONE"],
+                prefix="IFS 0.1°",
+                reason=f"Le run détecté ({detected_iso}) a DÉJÀ été traité et validé localement ({latest_local}). Skip.",
+            )
 
         run_out_dir = download_and_parse_ifs_0p1(
             output_root=self.ram_ifs_0p1_dir,
             source=self.source,
-            date_arg=eff_date,
-            time_arg=eff_time,
+            date_arg=ymd,
+            time_arg=run_hour,
             threads=self.threads,
             use_variable_mesh=True,
         )
@@ -814,6 +865,8 @@ class DynamicPipelineOrchestrator:
                 "json_key": "ifs_short_term_0p1_metadata.json",
             }],
         )
+        if not success and not self.dry_run_upload:
+            raise RuntimeError("Échec du téléversement IFS Court Terme 0.1° vers Cloudflare R2.")
         if success:
             try:
                 updates: Dict[str, Any] = {
@@ -840,13 +893,40 @@ class DynamicPipelineOrchestrator:
 
     def _action_parse_ifs_med_0p1(self):
         from src.IFS.download_and_run_parse_ifs_medium_0p1 import download_and_parse_ifs_medium_0p1
+        from src.download_scripts.download_ifs import FAST_STRIPED_MIRRORS
+        from src.download_scripts.download_ifs_medium import resolve_latest_complete_medium_run
+        from src.watcher.upstream_checker import get_latest_local_state, is_strictly_newer_run
+
         eff_date, eff_time = self._parse_0p1_target_run()
+        mirrors_pref = [self.source] + [m for m in FAST_STRIPED_MIRRORS if m != self.source]
+        try:
+            ymd, run_hour = resolve_latest_complete_medium_run(
+                date_arg=eff_date,
+                time_arg=eff_time,
+                resolution="0p1",
+                mirrors=mirrors_pref,
+            )
+        except RuntimeError as e:
+            raise _SkipSubPipeline(
+                ["IFS_MED_0P1_PARSED", "IFS_MED_0P1_BIN_READY", "IFS_MED_0P1_UPLOAD_DONE"],
+                prefix="IFS Moyen Terme 0.1°",
+                reason=f"{e} Skip.",
+            )
+
+        detected_iso = f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}T{run_hour:02d}:00:00Z"
+        latest_local = get_latest_local_state(self.output_dir / ".pipeline_state.json").get("ifs_medium_0p1_latest_run")
+        if not self.force and latest_local and not is_strictly_newer_run(detected_iso, latest_local):
+            raise _SkipSubPipeline(
+                ["IFS_MED_0P1_PARSED", "IFS_MED_0P1_BIN_READY", "IFS_MED_0P1_UPLOAD_DONE"],
+                prefix="IFS Moyen Terme 0.1°",
+                reason=f"Le run détecté ({detected_iso}) a DÉJÀ été traité et validé localement ({latest_local}). Skip.",
+            )
 
         run_out_dir = download_and_parse_ifs_medium_0p1(
             output_root=self.ram_ifs_med_0p1_dir,
             source=self.source,
-            date_arg=eff_date,
-            time_arg=eff_time,
+            date_arg=ymd,
+            time_arg=run_hour,
             dl_threads=min(6, self.threads),
             c_threads=self.threads,
         )
@@ -885,6 +965,8 @@ class DynamicPipelineOrchestrator:
                 "json_key": "ifs_medium_term_0p1_metadata.json",
             }],
         )
+        if not success and not self.dry_run_upload:
+            raise RuntimeError("Échec du téléversement IFS Moyen Terme 0.1° vers Cloudflare R2.")
         if success:
             try:
                 updates: Dict[str, Any] = {
@@ -1032,6 +1114,8 @@ class DynamicPipelineOrchestrator:
         from src.utils.cleanup_runs import purge_all_model_runs
         self._cleanup_extended_ram()
         self._cleanup_ifs_short_ram()
+        self._cleanup_ifs_0p1_ram()
+        self._cleanup_ifs_med_0p1_ram()
         self._cleanup_arome_ram()
         purge_all_model_runs(data_dir=self.output_dir)
 
@@ -1345,7 +1429,7 @@ class DynamicPipelineOrchestrator:
                         finally:
                             aifs_coordinator.cleanup()
             else:
-                if not self.no_ifs:
+                if not self.no_ifs and self.ram_ifs_med_dir.exists():
                     self._compress_and_cleanup_ifs_medium()
 
             if pearo_thread is not None and pearo_thread.is_alive():
@@ -1414,6 +1498,13 @@ class DynamicPipelineOrchestrator:
                     task_to_run.state = TaskState.COMPLETED
                     print(f"✓ [{task_to_run.name}] Terminé avec succès en {task_to_run.duration}s !", flush=True)
                     self._set_event(task_to_run.completion_event)
+                except _SkipSubPipeline as skip_ex:
+                    self._skip_tasks_and_events(
+                        events_to_set=skip_ex.events_to_set,
+                        log_prefix=skip_ex.prefix,
+                        reason=skip_ex.reason,
+                        current_task=task_to_run,
+                    )
                 except Exception as ex:
                     task_to_run.end_time = time.time()
                     task_to_run.state = TaskState.FAILED
@@ -1466,6 +1557,13 @@ class DynamicPipelineOrchestrator:
                     task_to_run.state = TaskState.COMPLETED
                     print(f"✓ [{task_to_run.name}] Terminé avec succès en {task_to_run.duration}s !", flush=True)
                     self._set_event(task_to_run.completion_event)
+                except _SkipSubPipeline as skip_ex:
+                    self._skip_tasks_and_events(
+                        events_to_set=skip_ex.events_to_set,
+                        log_prefix=skip_ex.prefix,
+                        reason=skip_ex.reason,
+                        current_task=task_to_run,
+                    )
                 except Exception as ex:
                     task_to_run.end_time = time.time()
                     task_to_run.state = TaskState.FAILED
