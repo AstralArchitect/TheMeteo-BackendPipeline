@@ -11,6 +11,14 @@ import numpy as np
 from typing import Tuple
 
 try:
+    from src.utils.rounding import round_half_up_numba
+except ImportError:
+    try:
+        from utils.rounding import round_half_up_numba
+    except ImportError:
+        from .rounding import round_half_up_numba
+
+try:
     import numba as nb
     from numba.core import types
     from numba.extending import intrinsic
@@ -62,7 +70,7 @@ if HAS_NUMBA:
     def round_precip_numba(val: float) -> float:
         """Règle TheMeteo : Lorsque la précipitation est > 2mm, elle doit toujours être arrondie à l'unité."""
         if val > 2.0:
-            return round(val)
+            return round_half_up_numba(val)
         return val
 
 
@@ -71,7 +79,7 @@ if HAS_NUMBA:
         """Convertit une température flottante en int8 signé stocké dans un uint8."""
         if math.isnan(val):
             return 128  # -128 signé = 0x80 (128)
-        v = int(round(val * scale))
+        v = int(round_half_up_numba(val * scale))
         if v < -128:
             v = -128
         elif v > 127:
@@ -84,7 +92,7 @@ if HAS_NUMBA:
         """Convertit une pression (P - 850 hPa) en uint8 non signé."""
         if math.isnan(val):
             return 0
-        v = int(round(val - 850.0))
+        v = int(round_half_up_numba(val - 850.0))
         if v < 0:
             return 0
         elif v > 255:
@@ -97,7 +105,7 @@ if HAS_NUMBA:
         """Convertit un pourcentage [0..100] ou -1/NaN en uint8."""
         if math.isnan(val) or val < 0.0:
             return 255  # -1 signé = 0xFF (255)
-        v = int(round(val))
+        v = int(round_half_up_numba(val))
         if v > 100:
             return 100
         return v
@@ -582,7 +590,7 @@ if HAS_NUMBA:
                 # Long term days (Tag 5 repeated)
                 if has_aifs:
                     n_days = aifs_arr.shape[0]
-                    shift = max(-2, min(2, int(np.round(lon / 90.0))))
+                    shift = max(-2, min(2, int(round_half_up_numba(lon / 90.0))))
                     for d_idx in range(n_days):
                         day_num = 8 + d_idx
                         day_ts = reference_00z_ts + (day_num * 86400)

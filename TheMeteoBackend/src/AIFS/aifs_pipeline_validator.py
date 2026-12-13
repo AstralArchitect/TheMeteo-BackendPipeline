@@ -22,6 +22,11 @@ try:
 except ImportError:
     np = None
 
+try:
+    from src.utils.rounding import round_half_up_int
+except ImportError:
+    from utils.rounding import round_half_up_int
+
 
 PARIS_LAT = 48.85
 PARIS_LON = 2.35
@@ -118,8 +123,8 @@ def validate_forecast_grid_vs_cube(
     - Effectue les vérifications physiques (non-négativité, vent réaliste, MSL réaliste)
     - Compare la fidélité mathématique exacte avec le cube des membres
     """
-    y_i = int(round((90.0 - PARIS_LAT) / 0.25))
-    x_i = int(round((PARIS_LON - (-180.0)) / 0.25))
+    y_i = round_half_up_int((90.0 - PARIS_LAT) / 0.25)
+    x_i = round_half_up_int((PARIS_LON - (-180.0)) / 0.25)
 
     ty = min(23, y_i // 30)
     tx = min(47, x_i // 30)
@@ -171,7 +176,7 @@ def validate_forecast_grid_vs_cube(
             s_t2m = np.sort(t2m_members, axis=1)
             med_cube_t2m = [round(float(s_t2m[t, i50]), 1) for t in range(7)]
             med_cube_tp = [round(float(np.median(tp_members[t])), 2) for t in range(7)]
-            pop_cube = [int(round(float(np.mean(tp_members[t] > 0.5)) * 100.0)) for t in range(7)]
+            pop_cube = [round_half_up_int(float(np.mean(tp_members[t] > 0.5)) * 100.0) for t in range(7)]
 
             delta_t = max(abs(a - b) for a, b in zip(med_cube_t2m, t2m_k))
             delta_tp = max(abs(a - b) for a, b in zip(med_cube_tp, tp_k))
@@ -215,8 +220,8 @@ def validate_binary_vs_grid(
 
     grid_arr = np.load(grid_npy_path, mmap_mode="r")
 
-    y_idx = int(round((90.0 - PARIS_LAT) / 0.25))
-    x_idx = int(round((PARIS_LON - (-180.0)) / 0.25))
+    y_idx = round_half_up_int((90.0 - PARIS_LAT) / 0.25)
+    x_idx = round_half_up_int((PARIS_LON - (-180.0)) / 0.25)
     offset = (y_idx * n_lon + x_idx) * pt_size
 
     with open(bin_path, "rb") as f:

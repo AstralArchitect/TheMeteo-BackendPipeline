@@ -16,12 +16,35 @@ Uses project code patterns from download_ifs.py and parse_ifs_utils.py:
 import os
 import sys
 import json
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Tuple, Optional, List
 import numpy as np
 from PIL import Image, ImageFilter
+
+
+def _round_half_up_scalar(val: float) -> float:
+    v = float(val)
+    if math.isnan(v) or math.isinf(v):
+        return v
+    if v >= 0.0:
+        f = math.floor(v)
+        return f + 1.0 if (v - f) >= 0.5 else f
+    ax = -v
+    f = math.floor(ax)
+    r = f + 1.0 if (ax - f) >= 0.5 else f
+    return -r if r != 0.0 else 0.0
+
+
+def _round_half_up_np(arr: np.ndarray) -> np.ndarray:
+    a_arr = np.asarray(arr, dtype=np.float64)
+    a = np.abs(a_arr)
+    f = np.floor(a)
+    r = np.where((a - f) >= 0.5, f + 1.0, f)
+    res = np.copysign(r, a_arr)
+    return np.where(res == 0, 0.0, res)
 
 # Ensure project root is in path
 project_root = Path(__file__).resolve().parent.parent
@@ -314,7 +337,7 @@ def detect_extreme_events(
                     "wind_kmh": round(float(speeds_kmh[r, c]), 1),
                     "rain_mmh": round(float(rain_mmh[r, c]), 1),
                     "temp_c": round(float(temp_c[r, c]), 1),
-                    "press_hpa": round(float(press_hpa[r, c]), 0),
+                    "press_hpa": _round_half_up_scalar(float(press_hpa[r, c])),
                     "val": float(field[r, c])
                 })
                 if len(picked) >= count:
@@ -393,10 +416,10 @@ def generate_weather_grid(
         "max_rain": round(float(np.max(rain_rates)), 1),
         "u": np.round(sub_u.flatten(), 1).tolist(),
         "v": np.round(sub_v.flatten(), 1).tolist(),
-        "clouds": np.round(cloud_pct.flatten(), 0).astype(int).tolist(),
+        "clouds": _round_half_up_np(cloud_pct.flatten()).astype(int).tolist(),
         "rain": np.round(rain_rates.flatten(), 1).tolist(),
         "temp": np.round(sub_t2m.flatten(), 1).tolist(),
-        "press": np.round(sub_msl.flatten(), 0).astype(int).tolist(),
+        "press": _round_half_up_np(sub_msl.flatten()).astype(int).tolist(),
     }
     
     with open(out_json, "w", encoding="utf-8") as f:
@@ -451,7 +474,7 @@ def main():
             "max_wind_speed_kmh": round(float(np.max(speeds) * 3.6), 1),
             "max_rain_rate_mmh": round(float(np.max(rain_rates)), 2),
             "mean_cloud_cover_pct": round(float(np.mean(fields["tcc"]) * 100.0), 1),
-            "min_pressure_hpa": round(float(np.min(msl) / 100.0), 0) if msl is not None else 975,
+            "min_pressure_hpa": _round_half_up_scalar(float(np.min(msl) / 100.0)) if msl is not None else 975,
             "max_temp_c": round(float(np.max(t2m) - 273.15), 1) if t2m is not None else 42.0,
             "min_temp_c": round(float(np.min(t2m) - 273.15), 1) if t2m is not None else -55.0
         },

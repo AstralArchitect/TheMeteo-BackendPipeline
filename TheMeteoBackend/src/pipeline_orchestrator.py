@@ -156,6 +156,8 @@ class DynamicPipelineOrchestrator:
         threads: int = 10,
         no_arome: bool = False,
         no_ifs: bool = False,
+        no_ifs_0p1: bool = False,
+        no_ifs_medium_0p1: bool = False,
         no_aifs: bool = False,
         no_upload: bool = False,
         dry_run_upload: bool = False,
@@ -164,17 +166,21 @@ class DynamicPipelineOrchestrator:
         dedicated_server: bool = False,
         keep_bin: bool = False,
         force: bool = False,
-        ifs_run_time: Optional[Union[int, str]] = None
+        ifs_run_time: Optional[Union[int, str]] = None,
+        ifs_0p1_run_time: Optional[Union[int, str]] = None
     ):
         self.output_dir = Path(output_dir)
         self.log_file = self.output_dir / "downloader.log"
         self.run_time = run_time
         self.ifs_run_time = ifs_run_time
+        self.ifs_0p1_run_time = ifs_0p1_run_time
         self._resolved_ifs_run: Optional[Tuple[int, str]] = None
         self.source = source
         self.threads = threads
         self.no_arome = bool(no_arome)
         self.no_ifs = no_ifs
+        self.no_ifs_0p1 = bool(no_ifs_0p1)
+        self.no_ifs_medium_0p1 = bool(no_ifs_medium_0p1)
         self.no_aifs = no_aifs
         os.environ["THEMETEO_NO_AIFS"] = "1" if self.no_aifs else "0"
         self.no_upload = no_upload
@@ -197,6 +203,16 @@ class DynamicPipelineOrchestrator:
         self.ram_bin_ifs_short = self.ram_dir / "ifs_short_term.bin"
         self.ram_meta_ifs_short = self.ram_dir / "ifs_short_term_metadata.json"
         self.latest_ifs_short_runtime: Optional[str] = None
+        # Court terme IFS 0.1° (C core + maillage variable) en RAM tmpfs
+        self.ram_ifs_0p1_dir = self.ram_dir / "ifs_short_0p1"
+        self.ram_bin_ifs_0p1 = self.ram_dir / "ifs_short_term_0p1.bin"
+        self.ram_meta_ifs_0p1 = self.ram_dir / "ifs_short_term_0p1_metadata.json"
+        self.latest_ifs_0p1_runtime: Optional[str] = None
+        # Moyen terme IFS 0.1° (C core + maillage variable) en RAM tmpfs
+        self.ram_ifs_med_0p1_dir = self.ram_dir / "ifs_medium_0p1"
+        self.ram_bin_ifs_med_0p1 = self.ram_dir / "ifs_medium_term_0p1.bin"
+        self.ram_meta_ifs_med_0p1 = self.ram_dir / "ifs_medium_term_0p1_metadata.json"
+        self.latest_ifs_med_0p1_runtime: Optional[str] = None
         # Moyen et long terme en RAM tmpfs
         self.ram_ifs_med_dir = self.ram_dir / "ifs_medium"
         self.ram_aifs_dir = self.ram_dir / "aifs"
@@ -273,11 +289,17 @@ class DynamicPipelineOrchestrator:
             "AROME_BIN_READY",
             "IFS_SHORT_PARSED",
             "IFS_SHORT_BIN_READY",
+            "IFS_0P1_PARSED",
+            "IFS_0P1_BIN_READY",
+            "IFS_MED_0P1_PARSED",
+            "IFS_MED_0P1_BIN_READY",
             "IFS_MED_PARSED",
             "AIFS_PARSED",
             "EXTENDED_BIN_READY",
             "AROME_UPLOAD_DONE",
             "IFS_SHORT_UPLOAD_DONE",
+            "IFS_0P1_UPLOAD_DONE",
+            "IFS_MED_0P1_UPLOAD_DONE",
             "EXTENDED_UPLOAD_DONE",
             "UPLOAD_DONE",
             "CLEANUP_DONE"
@@ -360,6 +382,74 @@ class DynamicPipelineOrchestrator:
             self.events["IFS_SHORT_UPLOAD_DONE"].set()
             self.events["IFS_MED_PARSED"].set()
 
+        # 2B. Pipeline IFS Short Term 0.1° (C core + maillage variable, en parallele apres IFS Short 0.25°)
+        if not self.no_ifs_0p1:
+            self.tasks.append(PipelineTask(
+                name="Téléchargement & Parsing IFS 0.1° (C core)",
+                action=self._action_parse_ifs_0p1,
+                required_events=["IFS_SHORT_BIN_READY"],
+                completion_event="IFS_0P1_PARSED",
+                priority=4,
+                is_upload=False
+            ))
+            self.tasks.append(PipelineTask(
+                name="Génération Binaire IFS 0.1° (ifs_short_term_0p1.bin)",
+                action=self._action_bin_ifs_0p1,
+                required_events=["IFS_0P1_PARSED"],
+                completion_event="IFS_0P1_BIN_READY",
+                priority=4,
+                is_upload=False
+            ))
+            if not self.no_upload:
+                self.tasks.append(PipelineTask(
+                    name="Téléversement Cloudflare R2 (IFS Court Terme 0.1°)",
+                    action=self._action_upload_ifs_0p1,
+                    required_events=["IFS_0P1_BIN_READY"],
+                    completion_event="IFS_0P1_UPLOAD_DONE",
+                    priority=3,
+                    is_upload=True
+                ))
+            else:
+                self.events["IFS_0P1_UPLOAD_DONE"].set()
+        else:
+            self.events["IFS_0P1_PARSED"].set()
+            self.events["IFS_0P1_BIN_READY"].set()
+            self.events["IFS_0P1_UPLOAD_DONE"].set()
+
+        # 2C. Pipeline IFS Medium Term 0.1° (C core + maillage variable, en parallele)
+        if not self.no_ifs_medium_0p1:
+            self.tasks.append(PipelineTask(
+                name="Téléchargement & Parsing IFS Moyen Terme 0.1° (C core)",
+                action=self._action_parse_ifs_med_0p1,
+                required_events=["IFS_0P1_BIN_READY"],
+                completion_event="IFS_MED_0P1_PARSED",
+                priority=5,
+                is_upload=False
+            ))
+            self.tasks.append(PipelineTask(
+                name="Génération Binaire IFS Moyen Terme 0.1° (ifs_medium_term_0p1.bin)",
+                action=self._action_bin_ifs_med_0p1,
+                required_events=["IFS_MED_0P1_PARSED"],
+                completion_event="IFS_MED_0P1_BIN_READY",
+                priority=5,
+                is_upload=False
+            ))
+            if not self.no_upload:
+                self.tasks.append(PipelineTask(
+                    name="Téléversement Cloudflare R2 (IFS Moyen Terme 0.1°)",
+                    action=self._action_upload_ifs_med_0p1,
+                    required_events=["IFS_MED_0P1_BIN_READY"],
+                    completion_event="IFS_MED_0P1_UPLOAD_DONE",
+                    priority=4,
+                    is_upload=True
+                ))
+            else:
+                self.events["IFS_MED_0P1_UPLOAD_DONE"].set()
+        else:
+            self.events["IFS_MED_0P1_PARSED"].set()
+            self.events["IFS_MED_0P1_BIN_READY"].set()
+            self.events["IFS_MED_0P1_UPLOAD_DONE"].set()
+
         # 3. Pipeline AIFS Long Terme (Streaming direct au fil de l'eau, 0 fichier .npy)
         if self.no_aifs:
             self.events["AIFS_DOWNLOADED"].set()
@@ -402,6 +492,10 @@ class DynamicPipelineOrchestrator:
             req_clean.append("AROME_UPLOAD_DONE" if not self.no_upload else "AROME_BIN_READY")
         if not self.no_ifs:
             req_clean.append("IFS_SHORT_UPLOAD_DONE" if not self.no_upload else "IFS_SHORT_BIN_READY")
+        if not self.no_ifs_0p1:
+            req_clean.append("IFS_0P1_UPLOAD_DONE" if not self.no_upload else "IFS_0P1_BIN_READY")
+        if not self.no_ifs_medium_0p1:
+            req_clean.append("IFS_MED_0P1_UPLOAD_DONE" if not self.no_upload else "IFS_MED_0P1_BIN_READY")
         if not self.no_ifs or not self.no_aifs:
             req_clean.append("EXTENDED_UPLOAD_DONE" if not self.no_upload else "EXTENDED_BIN_READY")
 
@@ -551,7 +645,7 @@ class DynamicPipelineOrchestrator:
         if reason:
             print(f"\n💤 [IFS] {reason}", file=sys.__stdout__, flush=True)
         for t in self.tasks:
-            if "IFS Short" in t.name or "ifs_short" in t.name.lower():
+            if "IFS Short" in t.name or "ifs_short" in t.name.lower() or "IFS 0.1°" in t.name:
                 t.state = TaskState.SKIPPED
                 t.start_time = time.time()
                 t.end_time = t.start_time
@@ -559,6 +653,9 @@ class DynamicPipelineOrchestrator:
         self._set_event("IFS_SHORT_PARSED")
         self._set_event("IFS_SHORT_BIN_READY")
         self._set_event("IFS_SHORT_UPLOAD_DONE")
+        self._set_event("IFS_0P1_PARSED")
+        self._set_event("IFS_0P1_BIN_READY")
+        self._set_event("IFS_0P1_UPLOAD_DONE")
         self._set_event("IFS_MED_PARSED")
 
     def _skip_extended_pipeline(self, reason: str = ""):
@@ -615,7 +712,7 @@ class DynamicPipelineOrchestrator:
             dry_run=self.dry_run_upload,
             custom_products=[{
                 "name": "ifs_short_term",
-                "tag": "IFS Court Terme (Monde 25 km)",
+                "tag": "IFS Court Terme (Monde 9 km)",
                 "bin": self.ram_bin_ifs_short,
                 "json": self.ram_meta_ifs_short,
                 "bin_key": "ifs_short_term.bin",
@@ -636,6 +733,172 @@ class DynamicPipelineOrchestrator:
                 print(f"⚠️ [State] Impossible de mettre à jour l'état local : {e}", flush=True)
 
             self._cleanup_ifs_short_ram()
+
+    def _cleanup_ifs_0p1_ram(self):
+        """Libere 100% de la RAM allouee pour IFS Short 0.1°."""
+        from src.utils.ram_storage import cleanup_ram_path
+        if not self.keep_bin:
+            cleanup_ram_path(self.ram_bin_ifs_0p1)
+            cleanup_ram_path(self.ram_meta_ifs_0p1)
+        cleanup_ram_path(self.ram_ifs_0p1_dir)
+        print("🧹 [RAM tmpfs] Nettoyage 100% RAM terminé (fichiers temporaires IFS 0.1° libérés).", flush=True)
+
+    def _parse_0p1_target_run(self) -> Tuple[Optional[str], Optional[int]]:
+        """
+        Resout (date_ymd, run_hour) pour IFS 0.1° independamment du 0.25° (car le 0.1°
+        est publie ~2h apres le 0.25°). Si None, laisse le resolveur 0.1° trouver le
+        dernier run 0.1° reellement disponible.
+        """
+        val = self.ifs_0p1_run_time
+        if val is None:
+            return None, None
+        s = str(val).strip()
+        if not s:
+            return None, None
+        if "T" in s:
+            try:
+                clean = s.replace(".", ":").replace("Z", "+00:00")
+                dt = datetime.fromisoformat(clean)
+                return dt.strftime("%Y%m%d"), int(dt.hour)
+            except Exception:
+                pass
+        try:
+            return None, int(s)
+        except Exception:
+            return None, None
+
+    def _action_parse_ifs_0p1(self):
+        from src.IFS.download_and_run_parse_ifs_0p1 import download_and_parse_ifs_0p1
+        eff_date, eff_time = self._parse_0p1_target_run()
+
+        run_out_dir = download_and_parse_ifs_0p1(
+            output_root=self.ram_ifs_0p1_dir,
+            source=self.source,
+            date_arg=eff_date,
+            time_arg=eff_time,
+            threads=self.threads,
+            use_variable_mesh=True,
+        )
+        meta_path = run_out_dir / "metadata.json"
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.latest_ifs_0p1_runtime = meta.get("run_datetime_utc")
+        self._record_parsed_run("ifs_0p1", self.latest_ifs_0p1_runtime)
+
+    def _action_bin_ifs_0p1(self):
+        from src.IFS.final_ifs_0p1 import create_final_ifs_0p1_bin
+        from src.utils.ram_storage import cleanup_ram_path
+        create_final_ifs_0p1_bin(
+            parsed_root=self.ram_ifs_0p1_dir,
+            output_bin=self.ram_bin_ifs_0p1,
+            output_meta=self.ram_meta_ifs_0p1,
+            data_dir=self.output_dir,
+        )
+        cleanup_ram_path(self.ram_ifs_0p1_dir)
+        print("🧹 [RAM tmpfs] Matrice brute IFS 0.1° (data_3h.npy) purgée de la RAM (binaire prêt).", flush=True)
+
+    def _action_upload_ifs_0p1(self):
+        from src.upload_scripts.upload_to_r2 import run_r2_upload
+        if not self.ram_bin_ifs_0p1.exists():
+            raise FileNotFoundError(f"Fichier binaire IFS 0.1° introuvable en RAM : {self.ram_bin_ifs_0p1}")
+
+        success = run_r2_upload(
+            only_products=["ifs_short_term_0p1"],
+            dry_run=self.dry_run_upload,
+            custom_products=[{
+                "name": "ifs_short_term_0p1",
+                "tag": "IFS Court Terme 0.1° (Maillage Variable)",
+                "bin": self.ram_bin_ifs_0p1,
+                "json": self.ram_meta_ifs_0p1,
+                "bin_key": "ifs_short_term_0p1.bin",
+                "json_key": "ifs_short_term_0p1_metadata.json",
+            }],
+        )
+        if success:
+            try:
+                updates: Dict[str, Any] = {
+                    "last_success_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "last_status": "SUCCESS",
+                }
+                if self.latest_ifs_0p1_runtime:
+                    updates["ifs_0p1_latest_run"] = self.latest_ifs_0p1_runtime
+                self._update_local_state(updates)
+                print(f"✅ [State] État local mis à jour : ifs_0p1_latest_run = {self.latest_ifs_0p1_runtime}", flush=True)
+            except Exception as e:
+                print(f"⚠️ [State] Impossible de mettre à jour l'état local : {e}", flush=True)
+
+            self._cleanup_ifs_0p1_ram()
+
+    def _cleanup_ifs_med_0p1_ram(self):
+        """Libere 100% de la RAM allouee pour IFS Moyen Terme 0.1°."""
+        from src.utils.ram_storage import cleanup_ram_path
+        if not self.keep_bin:
+            cleanup_ram_path(self.ram_bin_ifs_med_0p1)
+            cleanup_ram_path(self.ram_meta_ifs_med_0p1)
+        cleanup_ram_path(self.ram_ifs_med_0p1_dir)
+        print("🧹 [RAM tmpfs] Nettoyage 100% RAM terminé (fichiers temporaires IFS Moyen Terme 0.1° libérés).", flush=True)
+
+    def _action_parse_ifs_med_0p1(self):
+        from src.IFS.download_and_run_parse_ifs_medium_0p1 import download_and_parse_ifs_medium_0p1
+        eff_date, eff_time = self._parse_0p1_target_run()
+
+        run_out_dir = download_and_parse_ifs_medium_0p1(
+            output_root=self.ram_ifs_med_0p1_dir,
+            source=self.source,
+            date_arg=eff_date,
+            time_arg=eff_time,
+            dl_threads=min(6, self.threads),
+            c_threads=self.threads,
+        )
+        meta_path = run_out_dir / "metadata.json"
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.latest_ifs_med_0p1_runtime = meta.get("run_datetime_utc")
+        self._record_parsed_run("ifs_medium_0p1", self.latest_ifs_med_0p1_runtime)
+
+    def _action_bin_ifs_med_0p1(self):
+        from src.IFS.final_ifs_medium_0p1 import create_final_ifs_medium_0p1_bin
+        from src.utils.ram_storage import cleanup_ram_path
+        create_final_ifs_medium_0p1_bin(
+            parsed_root=self.ram_ifs_med_0p1_dir,
+            output_bin=self.ram_bin_ifs_med_0p1,
+            output_meta=self.ram_meta_ifs_med_0p1,
+            n_threads=self.threads,
+        )
+        cleanup_ram_path(self.ram_ifs_med_0p1_dir)
+        print("🧹 [RAM tmpfs] Matrice brute IFS Moyen Terme 0.1° (data_mid_raw.npy) purgée de la RAM (binaire prêt).", flush=True)
+
+    def _action_upload_ifs_med_0p1(self):
+        from src.upload_scripts.upload_to_r2 import run_r2_upload
+        if not self.ram_bin_ifs_med_0p1.exists():
+            raise FileNotFoundError(f"Fichier binaire IFS Moyen Terme 0.1° introuvable en RAM : {self.ram_bin_ifs_med_0p1}")
+
+        success = run_r2_upload(
+            only_products=["ifs_medium_term_0p1"],
+            dry_run=self.dry_run_upload,
+            custom_products=[{
+                "name": "ifs_medium_term_0p1",
+                "tag": "IFS Moyen Terme 0.1° (Maillage Variable)",
+                "bin": self.ram_bin_ifs_med_0p1,
+                "json": self.ram_meta_ifs_med_0p1,
+                "bin_key": "ifs_medium_term_0p1.bin",
+                "json_key": "ifs_medium_term_0p1_metadata.json",
+            }],
+        )
+        if success:
+            try:
+                updates: Dict[str, Any] = {
+                    "last_success_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "last_status": "SUCCESS",
+                }
+                if self.latest_ifs_med_0p1_runtime:
+                    updates["ifs_medium_0p1_latest_run"] = self.latest_ifs_med_0p1_runtime
+                self._update_local_state(updates)
+                print(f"✅ [State] État local mis à jour : ifs_medium_0p1_latest_run = {self.latest_ifs_med_0p1_runtime}", flush=True)
+            except Exception as e:
+                print(f"⚠️ [State] Impossible de mettre à jour l'état local : {e}", flush=True)
+
+            self._cleanup_ifs_med_0p1_ram()
 
     def _on_ifs_short_done(self, path: Path, meta: Dict[str, Any]):
         if meta and "runtime" in meta:
@@ -1388,11 +1651,14 @@ def main():
     parser = argparse.ArgumentParser(description="Orchestrateur intelligent de téléchargement et parsing TheMeteo")
     parser.add_argument("--output-dir", type=str, default="data", help="Répertoire de données (défaut: data)")
     parser.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18], help="Heure du run UTC (0, 6, 12, 18)")
-    parser.add_argument("--ifs-time", type=str, default=None, help="Run cible ECMWF IFS/AIFS (ISO 8601 ou heure UTC 0, 6, 12, 18)")
+    parser.add_argument("--ifs-time", type=str, default=None, help="Run cible ECMWF IFS/AIFS 0.25° (ISO 8601 ou heure UTC 0, 6, 12, 18)")
+    parser.add_argument("--ifs-0p1-time", type=str, default=None, help="Run cible ECMWF IFS 0.1° (ISO 8601 ou heure UTC 0, 12)")
     parser.add_argument("--source", type=str, default="ecmwf", choices=["azure", "aws", "google", "ecmwf"], help="Miroir ECMWF (défaut: ecmwf - Data Center Bologne)")
     parser.add_argument("--threads", type=int, default=10, help="Threads de téléchargement par modèle (défaut: 10)")
     parser.add_argument("--no-arome", action="store_true", help="Désactiver AROME")
     parser.add_argument("--no-ifs", action="store_true", help="Désactiver IFS")
+    parser.add_argument("--no-ifs-0p1", action="store_true", help="Désactiver IFS Court Terme 0.1°")
+    parser.add_argument("--no-ifs-medium-0p1", action="store_true", help="Désactiver IFS Moyen Terme 0.1°")
     parser.add_argument("--no-aifs", action="store_true", help="Désactiver AIFS")
     parser.add_argument("--no-upload", action="store_true", help="Désactiver l'upload Cloudflare R2")
     parser.add_argument("--dry-run-upload", action="store_true", help="Simuler l'upload R2 sans transférer")
@@ -1421,6 +1687,8 @@ def main():
         threads=args.threads,
         no_arome=args.no_arome,
         no_ifs=args.no_ifs,
+        no_ifs_0p1=args.no_ifs_0p1,
+        no_ifs_medium_0p1=args.no_ifs_medium_0p1,
         no_aifs=args.no_aifs,
         no_upload=args.no_upload,
         dry_run_upload=args.dry_run_upload,
@@ -1429,7 +1697,8 @@ def main():
         dedicated_server=args.dedicated_server,
         keep_bin=args.keep_bin,
         force=args.force,
-        ifs_run_time=args.ifs_time
+        ifs_run_time=args.ifs_time,
+        ifs_0p1_run_time=args.ifs_0p1_time
     )
     orchestrator.run()
 

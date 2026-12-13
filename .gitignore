@@ -1,1 +1,25 @@
 .vscode/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Compiled C/C++ artifacts
+*.so
+*.o
+*.a
+*.dll
+*.dylib
+
+# Weather / binary / data artifacts
+*.grib
+*.grib2
+*.bin
+*.npy
+*.npz
+*.tar.zst
+*.tar.xz
+
+# Local PoC & test folders
+poc_ifs_0p1_c/
+poc_ifs_mid_c/

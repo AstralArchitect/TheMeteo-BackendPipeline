@@ -17,6 +17,11 @@ import multiprocessing as mp
 import numpy as np
 from datetime import datetime
 
+try:
+    from src.utils.rounding import round_half_up, round_half_up_int
+except ImportError:
+    from utils.rounding import round_half_up, round_half_up_int
+
 project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
@@ -116,21 +121,21 @@ def interpolate_ifs_to_hourly(ifs_short_3h: np.ndarray, n_hourly_steps: int = N_
 
         # Précipitations cumulées (interpolation monotone) - règle > 2mm toujours arrondie à l'unité
         tp_interp = np.maximum(0.0, (1.0 - alpha) * pt0['total_precipitation'] + alpha * pt1['total_precipitation'])
-        target['total_precipitation'] = np.where(tp_interp > 2.0, np.round(tp_interp), tp_interp)
+        target['total_precipitation'] = np.where(tp_interp > 2.0, round_half_up(tp_interp), tp_interp)
         if 'precipitation_q90' in target.dtype.names:
             q90_interp = np.maximum(
                 target['total_precipitation'],
                 (1.0 - alpha) * pt0['precipitation_q90'] + alpha * pt1['precipitation_q90']
             )
-            target['precipitation_q90'] = np.where(q90_interp > 2.0, np.round(q90_interp), q90_interp)
+            target['precipitation_q90'] = np.where(q90_interp > 2.0, round_half_up(q90_interp), q90_interp)
         if 'precipitation_cond' in target.dtype.names:
             cond_interp = np.maximum(
                 target['total_precipitation'],
                 (1.0 - alpha) * pt0['precipitation_cond'] + alpha * pt1['precipitation_cond']
             )
-            target['precipitation_cond'] = np.where(cond_interp > 2.0, np.round(cond_interp), cond_interp)
+            target['precipitation_cond'] = np.where(cond_interp > 2.0, round_half_up(cond_interp), cond_interp)
         sp_interp = np.maximum(0.0, (1.0 - alpha) * pt0['snow_precipitation'] + alpha * pt1['snow_precipitation'])
-        target['snow_precipitation'] = np.where(sp_interp > 2.0, np.round(sp_interp), sp_interp)
+        target['snow_precipitation'] = np.where(sp_interp > 2.0, round_half_up(sp_interp), sp_interp)
         target['total_cloud_cover'] = np.clip((1.0 - alpha) * pt0['total_cloud_cover'] + alpha * pt1['total_cloud_cover'], 0.0, 100.0)
 
         # Probabilités
@@ -165,12 +170,12 @@ LON_MIN_EU = -25.0  # Atlantique / Açores
 LON_MAX_EU = 45.0   # Europe de l'Est / Mer Noire
 
 # Indices sur la grille mère mondiale 0.25° (721 x 1440)
-Y_START_EU = int(round((90.0 - LAT_MAX_EU) / 0.25))   # 72
-Y_END_EU   = int(round((90.0 - LAT_MIN_EU) / 0.25))   # 224
+Y_START_EU = round_half_up_int((90.0 - LAT_MAX_EU) / 0.25)   # 72
+Y_END_EU   = round_half_up_int((90.0 - LAT_MIN_EU) / 0.25)   # 224
 N_LAT_EU   = Y_END_EU - Y_START_EU + 1                # 153
 
-X_START_EU = int(round((LON_MIN_EU + 180.0) / 0.25))  # 620
-X_END_EU   = int(round((LON_MAX_EU + 180.0) / 0.25))  # 900
+X_START_EU = round_half_up_int((LON_MIN_EU + 180.0) / 0.25)  # 620
+X_END_EU   = round_half_up_int((LON_MAX_EU + 180.0) / 0.25)  # 900
 N_LON_EU   = X_END_EU - X_START_EU + 1                # 281
 
 
@@ -183,6 +188,8 @@ GLOBAL_AROME_LATS: Optional[np.ndarray] = None
 GLOBAL_AROME_LONS: Optional[np.ndarray] = None
 GLOBAL_AROME_OFFSET: int = 0
 GLOBAL_IFS_SHORT: Optional[np.ndarray] = None
+GLOBAL_IFS_SHORT_Y_INDICES: Optional[np.ndarray] = None
+GLOBAL_IFS_SHORT_X_INDICES: Optional[np.ndarray] = None
 GLOBAL_IFS_MEDIUM: Optional[np.ndarray] = None
 GLOBAL_AIFS_LONG: Optional[np.ndarray] = None
 GLOBAL_FINAL_MAP: Optional[np.ndarray] = None
@@ -201,7 +208,8 @@ def init_builder_worker(
     n_med_steps: int = N_MEDIUM_STEPS
 ):
     global GLOBAL_AROME_DATA, GLOBAL_AROME_LATS, GLOBAL_AROME_LONS, GLOBAL_AROME_OFFSET
-    global GLOBAL_IFS_SHORT, GLOBAL_IFS_MEDIUM, GLOBAL_AIFS_LONG, GLOBAL_FINAL_MAP
+    global GLOBAL_IFS_SHORT, GLOBAL_IFS_SHORT_Y_INDICES, GLOBAL_IFS_SHORT_X_INDICES
+    global GLOBAL_IFS_MEDIUM, GLOBAL_AIFS_LONG, GLOBAL_FINAL_MAP
     global GLOBAL_N_HOURLY_STEPS, GLOBAL_N_MED_STEPS
 
     GLOBAL_AROME_OFFSET = arome_offset_hours
@@ -220,6 +228,15 @@ def init_builder_worker(
 
     if ifs_short_path and Path(ifs_short_path).exists():
         GLOBAL_IFS_SHORT = np.load(ifs_short_path, mmap_mode='r')
+        short_grid = GLOBAL_IFS_SHORT[0]
+        short_lats = np.asarray(short_grid['latitude'][:, 0], dtype=np.float32)
+        short_lons = np.asarray(short_grid['longitude'][0, :], dtype=np.float32)
+        short_lons = (short_lons + 180.0) % 360.0 - 180.0
+        target_lats = 90.0 - np.arange(Y_START_EU, Y_END_EU + 1, dtype=np.float32) * 0.25
+        target_lons = -180.0 + np.arange(X_START_EU, X_END_EU + 1, dtype=np.float32) * 0.25
+        GLOBAL_IFS_SHORT_Y_INDICES = np.abs(short_lats[:, None] - target_lats[None, :]).argmin(axis=0)
+        lon_delta = np.abs((short_lons[:, None] - target_lons[None, :] + 180.0) % 360.0 - 180.0)
+        GLOBAL_IFS_SHORT_X_INDICES = lon_delta.argmin(axis=0)
 
     if ifs_medium_path and Path(ifs_medium_path).exists():
         GLOBAL_IFS_MEDIUM = np.load(ifs_medium_path, mmap_mode='r')
@@ -259,7 +276,8 @@ def process_europe_latitude_row_worker(y_eu: int) -> int:
 
     # 4. Court Terme : Interpolation horaire IFS Europe de base (n_hourly_steps, N_LON_EU)
     if GLOBAL_IFS_SHORT is not None:
-        ifs_row_3h = GLOBAL_IFS_SHORT[:, y_global, X_START_EU:X_END_EU+1]      # (N_3h, N_LON_EU)
+        short_y = GLOBAL_IFS_SHORT_Y_INDICES[y_eu]
+        ifs_row_3h = GLOBAL_IFS_SHORT[:, short_y, GLOBAL_IFS_SHORT_X_INDICES]
         hourly_ifs_row = interpolate_ifs_to_hourly(ifs_row_3h, GLOBAL_N_HOURLY_STEPS) # (n_hourly_steps, N_LON_EU)
         GLOBAL_FINAL_MAP['short_term'][y_eu, :, :] = hourly_ifs_row.T
         GLOBAL_FINAL_MAP['is_arome_domain'][y_eu, :] = False
@@ -468,7 +486,7 @@ def generate_themeteo_europe_matrix(
     arome_offset = 0
     if ifs_run_dt is not None and arome_run_dt is not None:
         delta_seconds = (arome_run_dt - ifs_run_dt).total_seconds()
-        arome_offset = int(round(delta_seconds / 3600.0))
+        arome_offset = round_half_up_int(delta_seconds / 3600.0)
         print(f"⏱️ Synchronisation des runs :")
         print(f"   • IFS / AIFS Run Base : {ifs_run_dt.strftime('%Y-%m-%d %H:%M')} UTC")
         print(f"   • AROME Run Base      : {arome_run_dt.strftime('%Y-%m-%d %H:%M')} UTC")

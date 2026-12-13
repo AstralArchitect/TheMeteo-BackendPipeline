@@ -2003,6 +2003,11 @@
         const raycaster = new THREE.Raycaster();
         const mouse = new THREE.Vector2();
 
+        function roundHalfAwayFromZero(x) {
+            const r = Math.sign(x) * Math.floor(Math.abs(x) + 0.5);
+            return r === 0 ? 0 : r;
+        }
+
         function updateInspectorAtLatLon(lat, lon) {
             const w = sampleWeather(lat, lon);
             const windKmh = (w.speed * 3.6).toFixed(1);
@@ -2011,11 +2016,11 @@
 
             document.getElementById('insp-coords').textContent = `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(1)}°${lon >= 0 ? 'E' : 'O'}`;
             document.getElementById('insp-wind').innerHTML = `${windKmh} <span class="metric-unit">km/h</span>`;
-            document.getElementById('insp-wind-dir').textContent = `${card} (${Math.round(windDeg)}°)`;
+            document.getElementById('insp-wind-dir').textContent = `${card} (${roundHalfAwayFromZero(windDeg)}°)`;
             document.getElementById('insp-temp').innerHTML = `${w.temp >= 0 ? '+' : ''}${w.temp.toFixed(1)} <span class="metric-unit">°C</span>`;
-            document.getElementById('insp-clouds').innerHTML = `${Math.round(w.clouds)} <span class="metric-unit">%</span>`;
+            document.getElementById('insp-clouds').innerHTML = `${roundHalfAwayFromZero(w.clouds)} <span class="metric-unit">%</span>`;
             document.getElementById('insp-rain').innerHTML = `${w.rain.toFixed(1)} <span class="metric-unit">mm/h</span>`;
-            document.getElementById('insp-press').innerHTML = `${Math.round(w.press)} <span class="metric-unit">hPa</span>`;
+            document.getElementById('insp-press').innerHTML = `${roundHalfAwayFromZero(w.press)} <span class="metric-unit">hPa</span>`;
         }
 
         function onPointerMove(e) {

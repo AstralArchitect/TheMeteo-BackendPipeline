@@ -15,6 +15,11 @@ from typing import Optional, Tuple, Dict, Any, Union, List
 import numpy as np
 
 try:
+    from src.utils.rounding import round_half_up
+except ImportError:
+    from utils.rounding import round_half_up
+
+try:
     from src.AROME.parse_arome_utils import load_arome_data, find_grid_indices
 except ImportError:
     try:
@@ -261,8 +266,8 @@ def _compute_single_member_spatial_score(
     sum_5 = _apply_spatial_box_sum(hit, size=5)
 
     # Nombre de mailles pluvieuses dans chaque anneau (arrondi pour précision flottante)
-    count_1 = np.maximum(0.0, np.round(sum_3 - hit))
-    count_2 = np.maximum(0.0, np.round(sum_5 - sum_3))
+    count_1 = np.maximum(0.0, round_half_up(sum_3 - hit))
+    count_2 = np.maximum(0.0, round_half_up(sum_5 - sum_3))
 
     score_p = hit * 0.80
     score_1 = np.where(count_1 >= 2.0, 0.15, np.where(count_1 >= 1.0, 0.05, 0.0))
@@ -1108,7 +1113,7 @@ def parse_and_save_arome(
                 nominal_precip_2d=step_nominal_precip
             )
             apparent_t = compute_apparent_temperature(step_data['temperature'], step_data['relative_humidity'], step_data['wind_speed'])
-            scaled_tp = np.where(step_nominal_precip > 2.0, np.round(step_nominal_precip), step_nominal_precip)
+            scaled_tp = np.where(step_nominal_precip > 2.0, round_half_up(step_nominal_precip), step_nominal_precip)
             det_tot_p = np.maximum(0.0, np.nan_to_num(step_data['total_precipitation'], nan=0.0))
             det_snow_p = np.maximum(0.0, np.nan_to_num(step_data['snow_precipitation'], nan=0.0))
             raw_snow = np.where(
@@ -1116,7 +1121,7 @@ def parse_and_save_arome(
                 step_nominal_precip * (det_snow_p / np.maximum(det_tot_p, 0.001)),
                 np.where(step_data['temperature'] <= 0.0, step_nominal_precip, 0.0)
             )
-            scaled_snow = np.where(raw_snow > 2.0, np.round(raw_snow), raw_snow)
+            scaled_snow = np.where(raw_snow > 2.0, round_half_up(raw_snow), raw_snow)
 
             t_val = step_data['temperature']
             target['valid_point'] = (~np.isnan(t_val)) & (t_val > -60.0) & (t_val < 65.0)
@@ -1133,9 +1138,9 @@ def parse_and_save_arome(
             target['wind_gust_speed'] = step_data['wind_gust_speed']
             target['total_precipitation'] = scaled_tp
             q90_p = all_q90_precip_3d[step_idx]
-            target['precipitation_q90'] = np.where(q90_p > 2.0, np.round(q90_p), q90_p)
+            target['precipitation_q90'] = np.where(q90_p > 2.0, round_half_up(q90_p), q90_p)
             cond_p = all_cond_precip_3d[step_idx]
-            target['precipitation_cond'] = np.where(cond_p > 2.0, np.round(cond_p), cond_p)
+            target['precipitation_cond'] = np.where(cond_p > 2.0, round_half_up(cond_p), cond_p)
             target['probability_of_precip'] = step_pop
             target['snow_precipitation'] = scaled_snow
             target['low_cloud_cover'] = step_data['low_cloud_cover']

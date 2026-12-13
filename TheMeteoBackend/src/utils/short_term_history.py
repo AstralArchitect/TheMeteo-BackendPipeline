@@ -24,6 +24,14 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, Tuple, Dict, List, Any
 import numpy as np
 
+try:
+    from src.utils.rounding import round_half_up
+except ImportError:
+    try:
+        from utils.rounding import round_half_up
+    except ImportError:
+        from .rounding import round_half_up
+
 logger = logging.getLogger("themeteo.short_term_history")
 
 # Dtype compact dédié à l'archivage d'historique court terme (30 octets/pt au lieu de 73 octets/pt : -59% de volume)
@@ -129,7 +137,7 @@ def pack_compact_history_slice(src: np.ndarray, dst: Optional[np.ndarray] = None
     for f in _COMPACT_I8_PCT_FIELDS:
         if f in src_names:
             arr = src[f]
-            out[f] = np.where(np.isnan(arr) | (arr < 0), -1, np.clip(np.round(arr), 0, 100)).astype(np.int8)
+            out[f] = np.where(np.isnan(arr) | (arr < 0), -1, np.clip(round_half_up(arr), 0, 100)).astype(np.int8)
         else:
             out[f] = -1
 
@@ -539,7 +547,9 @@ def save_short_term_history(
         final_archive_path = data_dir / f"{model_name}_history.tar.zst"
         tmp_archive_path = data_dir / f"{model_name}_history.tmp_{os.getpid()}.tar.zst"
 
-        stream = NonContiguousNpyStream(mat_72, valid_indices, time_axis=time_axis, batch_lats=32, compact=True)
+        n_lon_eff = spatial_shape[1] if len(spatial_shape) > 1 else 1
+        batch_lats = max(32, (4 * 1024 * 1024) // max(1, n_lon_eff * COMPACT_HISTORY_DTYPE.itemsize))
+        stream = NonContiguousNpyStream(mat_72, valid_indices, time_axis=time_axis, batch_lats=batch_lats, compact=True)
         meta_bytes = json.dumps(meta_dict, indent=2, ensure_ascii=False).encode("utf-8")
 
         threads_count = min(12, os.cpu_count() or 4)

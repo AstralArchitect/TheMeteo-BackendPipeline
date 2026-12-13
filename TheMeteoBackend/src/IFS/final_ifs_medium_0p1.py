@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""
+Assembleur final IFS Moyen Terme 0.1° (maillage variable 2,841,504 pts) :
+  1. Lit data_mid_raw.npy en mmap zero-copie
+  2. Finalise par tranches en C (finalize_mid_term_3h_grid : 6h->3h + shift 3h + re-WMO + neige)
+  3. Serialise directement en Protobuf 3 en C (serialize_medium_term_buf -> ifs_medium_term_0p1.bin)
+  4. Genere ifs_medium_term_0p1_metadata.json avec descripteur variable_mesh
+  5. Valide un point Protobuf reel (Paris) avec ExtendedForecastPointPayload
+"""
+
+import argparse
+import gc
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.c_bridge.mid_term import MID_TERM_POINT_DTYPE, finalize_mid_term_3h_grid
+from src.c_bridge.serializer import serialize_medium_term_buf
+from src.proto.themeteo_pb2 import ExtendedForecastPointPayload
+from src.utils.ram_storage import get_ram_base_dir
+from src.utils.variable_mesh_0p1 import (
+    build_metadata_mesh_descriptor,
+    load_or_build_variable_mesh_0p1,
+    lookup_point_index,
+)
+
+CHUNK_POINTS = 262_144
+
+
+def _find_latest_parsed_run(parsed_root: Path) -> Path:
+    if not parsed_root.exists():
+        raise FileNotFoundError(f"Dossier parsed introuvable : {parsed_root}")
+    candidates = [
+        d for d in sorted(parsed_root.iterdir(), reverse=True)
+        if d.is_dir() and (d / "data_mid_raw.npy").exists() and (d / "metadata.json").exists()
+    ]
+    if not candidates:
+        raise FileNotFoundError(f"Aucun run valide trouve dans {parsed_root}")
+    return candidates[0]
+
+
+def create_final_ifs_medium_0p1_bin(
+    parsed_root: Optional[Path] = None,
+    output_bin: Optional[Path] = None,
+    output_meta: Optional[Path] = None,
+    n_threads: int = 0,
+) -> Dict[str, Any]:
+    t_start = time.perf_counter()
+    ram_base = get_ram_base_dir()
+    if parsed_root is None:
+        parsed_root = ram_base / "ifs_medium_0p1"
+    if output_bin is None:
+        output_bin = ram_base / "ifs_medium_term_0p1.bin"
+    if output_meta is None:
+        output_meta = ram_base / "ifs_medium_term_0p1_metadata.json"
+
+    run_dir = _find_latest_parsed_run(Path(parsed_root))
+    meta_in = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    ymd = meta_in["ymd"]
+    run_hour = int(meta_in["run_hour"])
+    src_steps: List[int] = [int(s) for s in meta_in["steps"]]
+    target_steps: List[int] = [int(s) for s in meta_in["target_steps"]]
+    reference_00z_ts = int(meta_in["reference_00z_timestamp_utc"])
+    hour_offsets = [int(s + run_hour) for s in target_steps]
+
+    run_dt = datetime.strptime(ymd, "%Y%m%d").replace(hour=run_hour, tzinfo=timezone.utc)
+    ref_00z_dt = datetime.fromtimestamp(reference_00z_ts, tz=timezone.utc)
+
+    raw_mid = np.load(run_dir / "data_mid_raw.npy", mmap_mode="r")
+    n_src_steps, n_points = raw_mid.shape
+    n_tgt_steps = len(target_steps)
+    if n_src_steps != len(src_steps):
+        raise ValueError(f"Incoherence steps: {n_src_steps} != {len(src_steps)}")
+
+    # Sonde taille exacte Protobuf sur 1 point
+    probe_grid = np.zeros((n_tgt_steps, 1), dtype=MID_TERM_POINT_DTYPE)
+    probe_buf = np.empty(16384, dtype=np.uint8)
+    probe_res = serialize_medium_term_buf(
+        probe_grid, probe_buf, reference_00z_ts, hour_offsets, n_threads=1
+    )
+    point_byte_size = int(probe_res["point_byte_size"])
+    total_expected_bytes = n_points * point_byte_size
+
+    print("=" * 88, flush=True)
+    print(f"FINAL IFS MOYEN TERME 0.1° — Run {ymd} {run_hour:02d}z | {n_points:,} pts | {point_byte_size} B/pt", flush=True)
+    print(f"Sortie .bin : {output_bin} ({total_expected_bytes / (1024**3):.2f} Go) | {n_tgt_steps} pas 3h", flush=True)
+    print("=" * 88, flush=True)
+
+    output_bin = Path(output_bin)
+    output_bin.parent.mkdir(parents=True, exist_ok=True)
+
+    chunk_3h = np.empty((n_tgt_steps, CHUNK_POINTS), dtype=MID_TERM_POINT_DTYPE)
+    chunk_bin = np.empty(CHUNK_POINTS * point_byte_size, dtype=np.uint8)
+
+    t_read_s = t_fin_s = t_ser_s = t_write_s = 0.0
+    t_stream_0 = time.perf_counter()
+
+    with open(output_bin, "wb", buffering=16 * 1024 * 1024) as f_bin:
+        for p0 in range(0, n_points, CHUNK_POINTS):
+            p1 = min(n_points, p0 + CHUNK_POINTS)
+            cur_pts = p1 - p0
+            sub_3h = chunk_3h.ravel()[: n_tgt_steps * cur_pts].reshape((n_tgt_steps, cur_pts))
+            sub_bin = chunk_bin[: cur_pts * point_byte_size]
+
+            t0 = time.perf_counter()
+            raw_chunk = np.array(raw_mid[:, p0:p1], copy=True)
+            t1 = time.perf_counter()
+            t_read_s += (t1 - t0)
+
+            finalize_mid_term_3h_grid(
+                raw_chunk, src_steps, target_steps, dst=sub_3h, n_threads=n_threads
+            )
+            t2 = time.perf_counter()
+            t_fin_s += (t2 - t1)
+
+            serialize_medium_term_buf(
+                sub_3h, sub_bin, reference_00z_ts, hour_offsets, n_threads=n_threads
+            )
+            t3 = time.perf_counter()
+            t_ser_s += (t3 - t2)
+
+            f_bin.write(memoryview(sub_bin))
+            t4 = time.perf_counter()
+            t_write_s += (t4 - t3)
+            del raw_chunk
+
+        t_flush0 = time.perf_counter()
+        f_bin.flush()
+        t_write_s += (time.perf_counter() - t_flush0)
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            try:
+                os.posix_fadvise(f_bin.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            except Exception:
+                pass
+
+    del raw_mid
+    gc.collect()
+
+    stream_s = time.perf_counter() - t_stream_0
+    print(
+        f"  ✓ Streaming + Serialisation C termines en {stream_s:.2f}s "
+        f"(read={t_read_s:.2f}s | fin={t_fin_s:.2f}s | ser={t_ser_s:.2f}s | write={t_write_s:.2f}s)",
+        flush=True,
+    )
+
+    mesh = load_or_build_variable_mesh_0p1()
+    paris_idx, _, _, _ = lookup_point_index(48.85, 2.35, mesh["tile_mask"], mesh["tile_offsets"])
+
+    export_metadata: Dict[str, Any] = {
+        "format": "protobuf",
+        "version": 3,
+        "format_version": 4,
+        "model": "IFS_MEDIUM_0P1",
+        "domain": "global",
+        "point_byte_size": point_byte_size,
+        "total_file_size_bytes": total_expected_bytes,
+        "total_points": n_points,
+        "reference_00z_timestamp_utc": reference_00z_ts,
+        "reference_00z_datetime_utc": ref_00z_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "latest_run_datetime_utc": run_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "n_medium_steps": n_tgt_steps,
+        "min_hour_offset_from_00z": int(hour_offsets[0]),
+        "max_hour_offset_from_00z": int(hour_offsets[-1]),
+        "hour_offsets_from_00z": hour_offsets,
+        "has_aifs_long_term": False,
+        "variable_mesh": build_metadata_mesh_descriptor(mesh["tile_mask"], mesh["active_indices"]),
+    }
+
+    output_meta = Path(output_meta)
+    with open(output_meta, "w", encoding="utf-8") as f:
+        json.dump(export_metadata, f, indent=2, ensure_ascii=False)
+
+    # Validation Protobuf sur Paris
+    with open(output_bin, "rb") as f_chk:
+        f_chk.seek(paris_idx * point_byte_size)
+        raw_pt = f_chk.read(point_byte_size)
+    pb = ExtendedForecastPointPayload.FromString(raw_pt)
+    assert len(pb.medium_term_steps) == n_tgt_steps
+    assert abs(pb.latitude - 48.9) < 0.2, f"Latitude Paris invalide: {pb.latitude}"
+    assert abs(pb.longitude - 2.3) < 0.2, f"Longitude Paris invalide: {pb.longitude}"
+
+    total_s = time.perf_counter() - t_start
+    print(f"  ✓ Validation Protobuf Paris (#{paris_idx:,}, {pb.latitude:.2f}°N, {pb.longitude:.2f}°E) : {n_tgt_steps} pas OK", flush=True)
+    print(f"  ✓ Metadata : {output_meta}", flush=True)
+    print(f"✅ FINAL IFS MOYEN TERME 0.1° TERMINE en {total_s:.2f}s !", flush=True)
+
+    return {
+        "output_bin": str(output_bin),
+        "output_meta": str(output_meta),
+        "point_byte_size": point_byte_size,
+        "total_bytes": total_expected_bytes,
+        "elapsed_s": total_s,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Genere ifs_medium_term_0p1.bin + metadata")
+    ap.add_argument("--parsed-root", type=str, default=None)
+    ap.add_argument("--output-bin", type=str, default=None)
+    ap.add_argument("--output-meta", type=str, default=None)
+    ap.add_argument("--threads", type=int, default=0)
+    args = ap.parse_args()
+
+    create_final_ifs_medium_0p1_bin(
+        parsed_root=Path(args.parsed_root) if args.parsed_root else None,
+        output_bin=Path(args.output_bin) if args.output_bin else None,
+        output_meta=Path(args.output_meta) if args.output_meta else None,
+        n_threads=args.threads,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

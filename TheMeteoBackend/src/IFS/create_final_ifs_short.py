@@ -3,7 +3,7 @@
 Génération du conteneur binaire Cloud pur pour ECMWF IFS Court Terme (-12h à +60h UTC Mondial).
 
 Format de sortie : 'data/ifs_short_term.bin'
-- Couverture Mondiale 0.25° (721 x 1440 = 1 038 240 points).
+- Couverture mondiale sur la grille native du run IFS Short.
 - Fenêtre universelle de 72 heures (-12h UTC à +60h UTC) couvrant 100% des fuseaux mondiaux (UTC-12 à UTC+12).
 - Assemblage Multi-Runs :
     * Indice (12 + run_hour) à fin 72h : Prévisions du dernier run mondial IFS Short (déjà complet jusqu'à H+60).
@@ -22,6 +22,11 @@ import threading
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 import numpy as np
+
+try:
+    from src.utils.rounding import round_half_up_scalar, round_half_up_int
+except ImportError:
+    from utils.rounding import round_half_up_scalar, round_half_up_int
 
 try:
     from src.utils.short_term_history import (
@@ -53,20 +58,14 @@ except ImportError:
         )
 
 try:
-    from src.utils.fast_binary_serializer import (
-        serialize_ifs_short_numba,
-        prepare_numba_constants,
-        HAS_NUMBA
-    )
+    from src.c_bridge.serializer import serialize_short_term_buf
+    HAS_C_SERIALIZER = True
 except ImportError:
     try:
-        from utils.fast_binary_serializer import (
-            serialize_ifs_short_numba,
-            prepare_numba_constants,
-            HAS_NUMBA
-        )
+        from c_bridge.serializer import serialize_short_term_buf
+        HAS_C_SERIALIZER = True
     except ImportError:
-        HAS_NUMBA = False
+        HAS_C_SERIALIZER = False
 
 
 
@@ -131,7 +130,7 @@ def serialize_short_term_point_fast(
 
         # Tag 2: packed_floats_f16 (bytes, 6 variables Float16 = 12 octets) -> (2<<3)|2 = 0x12, len = 0x0C
         def round_precip(val: float) -> float:
-            return round(val) if val > 2.0 else val
+            return round_half_up_scalar(val) if val > 2.0 else val
 
         tp_val = round_precip(float(s['total_precipitation']))
         sp_val = round_precip(float(s['snow_precipitation']))
@@ -161,17 +160,17 @@ def serialize_short_term_point_fast(
         def to_temp_i8(val: float) -> int:
             if np.isnan(val):
                 return -128
-            return max(-128, min(127, int(round(val * 1.0))))
+            return max(-128, min(127, round_half_up_int(val * 1.0)))
 
         def to_press_u8(val: float) -> int:
             if np.isnan(val):
                 return 0
-            return max(0, min(255, int(round(val - 850.0))))
+            return max(0, min(255, round_half_up_int(val - 850.0)))
 
         def to_i8(val: float) -> int:
             if np.isnan(val) or val < 0:
                 return -1
-            return max(0, min(100, int(round(val))))
+            return max(0, min(100, round_half_up_int(val)))
 
         temp_i8 = to_temp_i8(float(s['temperature']))
         if (wmo_u8 == 45 or wmo_u8 == 48) and temp_i8 != -128:
@@ -199,18 +198,6 @@ def serialize_short_term_point_fast(
 
     return b"".join(header_parts) + b"".join(step_parts)
 
-
-# ==============================================================================
-# 2. CONSTANTES GÉOGRAPHIQUES MONDIALES IFS (0.25°)
-# ==============================================================================
-
-N_LAT_IFS = 721
-N_LON_IFS = 1440
-LAT_MAX_IFS = 90.0
-LAT_MIN_IFS = -90.0
-LON_MIN_IFS = -180.0
-LON_MAX_IFS = 179.75
-RES_IFS = 0.25
 
 TARGET_WINDOW_HOURS = 72  # 72 pas d'1 heure (-12h à +59h UTC)
 
@@ -333,7 +320,7 @@ def assemble_ifs_short_72h_matrix(
     temp_72_path: Path
 ) -> Tuple[Path, int, datetime, int]:
     """
-    Assemble la matrice mondiale (72, 721, 1440) en combinant :
+    Assemble la matrice mondiale (72, n_lat, n_lon) en combinant :
       1. Le dernier run IFS Short pour les pas futurs (H_run à +60h).
       2. Les runs IFS Short précédents pour les heures passées (-12h à H_run).
       3. Complétion par 0 avec avertissement pour les heures passées introuvables.
@@ -561,6 +548,10 @@ def create_final_ifs_short_bin(
     latest_raw = np.load(latest_npy, mmap_mode='r')
     n_raw_steps, n_lat, n_lon = latest_raw.shape
     total_points = n_lat * n_lon
+    latitude_axis = np.asarray(latest_raw[0]['latitude'][:, 0], dtype=np.float64)
+    longitude_axis = np.asarray(latest_raw[0]['longitude'][0, :], dtype=np.float64)
+    lat_resolution = float(np.median(np.abs(np.diff(latitude_axis)))) if n_lat > 1 else 0.0
+    lon_resolution = float(np.median(np.abs(np.diff(longitude_axis)))) if n_lon > 1 else 0.0
 
     # 3. Mesure exacte de la taille d'un point 72h sérialisé sur un point témoin unique
     dummy_pt_series = np.zeros((TARGET_WINDOW_HOURS,), dtype=latest_raw.dtype)
@@ -588,7 +579,8 @@ def create_final_ifs_short_bin(
 
     # 4. Assemblage + Interpolation 1h + Sérialisation directe par tranches de 64 latitudes
     # Économise ~13 Go de RAM/SSD (pas de mat_72 de 5.45 Go, pas de temp_72.npy de 5.45 Go, pas de mmap de 2.33 Go)
-    CHUNK_LATS = 64
+    bytes_per_latitude = TARGET_WINDOW_HOURS * n_lon * latest_raw.dtype.itemsize
+    CHUNK_LATS = max(1, min(64, (128 * 1024 * 1024) // bytes_per_latitude))
     MAX_HIST_KEEP = 42
     n_hist_keep = min(TARGET_WINDOW_HOURS, MAX_HIST_KEEP)
     timestamps_hist = [base_window_ts_utc + (h * 3600) for h in range(n_hist_keep)]
@@ -612,12 +604,14 @@ def create_final_ifs_short_bin(
 
     print(f"📦 [Run Actuel IFS {run_dt.strftime('%Y-%m-%d %H:%M')} UTC ({run_hour:02d}z)] Assemblage, interpolation 1h & sérialisation par tranches de {CHUNK_LATS} latitudes...", flush=True)
     hist_arr, ts_to_idx, hist_tmp_dir = load_short_term_history("ifs_short", cutoff_ts=base_window_ts_utc)
-
-    header_static = step_zigzag = None
-    h_len = 0
-    if HAS_NUMBA:
-        header_static, step_zigzag, h_len, p_size_nb = prepare_numba_constants("IFS", reference_00z_ts, n_steps=TARGET_WINDOW_HOURS)
-        assert p_size_nb == point_byte_size, f"Incohérence taille Numba ({p_size_nb}) vs Python ({point_byte_size})"
+    if hist_arr is not None and hist_arr.shape[1:] != (n_lat, n_lon):
+        print(
+            f"⚠️ [Historique IFS Short] Grille historique {hist_arr.shape[1:]} incompatible "
+            f"avec la nouvelle grille {n_lat, n_lon}; les heures passées seront indisponibles pour ce run.",
+            flush=True
+        )
+        hist_arr = None
+        ts_to_idx = {}
 
     chunk_mat_72 = np.zeros((TARGET_WINDOW_HOURS, CHUNK_LATS, n_lon), dtype=latest_raw.dtype)
     chunk_bin_out = np.empty((CHUNK_LATS, n_lon * point_byte_size), dtype=np.uint8)
@@ -721,15 +715,14 @@ def create_final_ifs_short_bin(
                 pack_compact_history_slice(sub_72[:n_hist_keep], dst=hist_compact[:, y0:y1, :])
 
                 # E. Sérialisation Protobuf directe et écriture séquentielle
-                if HAS_NUMBA:
-                    serialize_ifs_short_numba(
+                if HAS_C_SERIALIZER:
+                    serialize_short_term_buf(
                         grid=sub_72,
-                        out=sub_bin,
-                        header_static=header_static,
-                        step_zigzag=step_zigzag,
-                        pt_size=point_byte_size,
-                        header_len=h_len,
-                        temp_scale=1.0
+                        out_buf=sub_bin,
+                        model_name="IFS",
+                        reference_00z_ts=reference_00z_ts,
+                        temp_scale=1.0,
+                        n_threads=num_proc
                     )
                 else:
                     for ry in range(cur_h):
@@ -794,11 +787,12 @@ def create_final_ifs_short_bin(
         "total_file_size_bytes": total_expected_bytes,
         "spatial_shape": [int(n_lat), int(n_lon)],
         "bounds": {
-            "lat_max": float(LAT_MAX_IFS),
-            "lat_min": float(LAT_MIN_IFS),
-            "lon_min": float(LON_MIN_IFS),
-            "lon_max": float(LON_MAX_IFS),
-            "resolution": float(RES_IFS)
+            "lat_max": float(np.max(latitude_axis)),
+            "lat_min": float(np.min(latitude_axis)),
+            "lon_min": float(np.min(longitude_axis)),
+            "lon_max": float(np.max(longitude_axis)),
+            "resolution": lon_resolution,
+            "latitude_resolution": lat_resolution
         },
         "reference_00z_timestamp_utc": int(reference_00z_ts),
         "reference_00z_datetime_utc": datetime.fromtimestamp(reference_00z_ts, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),

@@ -20,6 +20,11 @@ import struct
 import time
 import threading
 import numpy as np
+
+try:
+    from src.utils.rounding import round_half_up, round_half_up_int
+except ImportError:
+    from utils.rounding import round_half_up, round_half_up_int
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional, List, Tuple, Dict, Any, Union
@@ -540,7 +545,7 @@ def _process_aifs_chunk_worker(args: Tuple) -> int:
             for x in range(nx):
                 pt_idx = y * nx + x
                 lon = -180.0 + x * 0.25
-                shift = max(-2, min(2, int(np.round(lon / 90.0))))
+                shift = max(-2, min(2, round_half_up_int(lon / 90.0)))
                 dest_base = pt_idx * pt_size + aifs_rel_offset
 
                 day_parts = []
@@ -706,10 +711,10 @@ class ExtendedStreamWriter:
         # 1. Préparation vectorisée NumPy des 9 floats Float16 (18 octets)
         # Règle d'arrondi: si précipitation > 2.0mm -> arrondie à l'unité
         tp = step_arr['total_precipitation']
-        tp_round = np.where(tp > 2.0, np.round(tp), tp)
+        tp_round = np.where(tp > 2.0, round_half_up(tp), tp)
 
         sp = step_arr['snow_precipitation']
-        sp_round = np.where(sp > 2.0, np.round(sp), sp)
+        sp_round = np.where(sp > 2.0, round_half_up(sp), sp)
 
         floats_arr = np.empty((ny, nx, 9), dtype='<e')
         floats_arr[..., 0] = step_arr['wind_speed_p10']
@@ -737,13 +742,13 @@ class ExtendedStreamWriter:
             'apparent_temperature_p10', 'apparent_temperature', 'apparent_temperature_p90'
         ]):
             t_val = step_arr[vname]
-            t_clamped = np.where(np.isnan(t_val), -128, np.clip(np.round(t_val * 1.0), -128, 127)).astype(np.int8)
+            t_clamped = np.where(np.isnan(t_val), -128, np.clip(round_half_up(t_val * 1.0), -128, 127)).astype(np.int8)
             bytes_arr[..., 1 + i] = t_clamped.view(np.uint8)
 
         # 7..9: pressions (uint8 non signé, P - 850)
         for i, vname in enumerate(['pressure_p10', 'pressure', 'pressure_p90']):
             p_val = step_arr[vname]
-            p_clamped = np.where(np.isnan(p_val), 0, np.clip(np.round(p_val - 850.0), 0, 255)).astype(np.uint8)
+            p_clamped = np.where(np.isnan(p_val), 0, np.clip(round_half_up(p_val - 850.0), 0, 255)).astype(np.uint8)
             bytes_arr[..., 7 + i] = p_clamped
 
         # 10..17: pourcentages (int8, 0..100 ou -1)
@@ -759,7 +764,7 @@ class ExtendedStreamWriter:
             step_arr['total_cloud_cover_p90'] if 'total_cloud_cover_p90' in step_arr.dtype.names else tcc,
         ]
         for i, arr in enumerate(pct_vars):
-            pct_clamped = np.where(np.isnan(arr) | (arr < 0), -1, np.clip(np.round(arr), 0, 100)).astype(np.int8)
+            pct_clamped = np.where(np.isnan(arr) | (arr < 0), -1, np.clip(round_half_up(arr), 0, 100)).astype(np.int8)
             bytes_arr[..., 10 + i] = pct_clamped.view(np.uint8)
 
         bytes_raw = bytes_arr.reshape((total_pts, 18))
@@ -840,7 +845,7 @@ class ExtendedStreamWriter:
                 f_bin.readinto(row_buf)
                 for x in range(nx):
                     lon = -180.0 + x * 0.25
-                    shift = max(-2, min(2, int(np.round(lon / 90.0))))
+                    shift = max(-2, min(2, round_half_up_int(lon / 90.0)))
                     pt_aifs_base = x * self.point_byte_size + self.aifs_rel_offset
                     day_offset = 0
                     for d_idx in range(n_days):
@@ -945,7 +950,7 @@ class ExtendedStreamWriter:
 
             # Injection automatique des cumuls journaliers exacts (Tag 6 deprecated) si non encore injectés
             if not self.daily_precip_injected and hasattr(self, 'daily_precip_7days') and self.daily_precip_7days is not None:
-                rounded_daily = np.round(self.daily_precip_7days * 10.0) / 10.0
+                rounded_daily = round_half_up(self.daily_precip_7days * 10.0) / 10.0
                 self.write_medium_daily_precipitations(rounded_daily)
                 del self.daily_precip_7days
                 self.daily_precip_7days = None

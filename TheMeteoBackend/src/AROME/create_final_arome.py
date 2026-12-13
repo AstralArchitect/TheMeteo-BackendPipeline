@@ -24,6 +24,14 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 import numpy as np
 
+try:
+    from src.utils.rounding import round_half_up_scalar, round_half_up_int
+except ImportError:
+    try:
+        from utils.rounding import round_half_up_scalar, round_half_up_int
+    except ImportError:
+        from rounding import round_half_up_scalar, round_half_up_int
+
 _AROME_HIST_THREAD: Optional[threading.Thread] = None
 
 try:
@@ -50,23 +58,22 @@ except ImportError:
         )
 
 try:
-    from src.utils.fast_binary_serializer import (
-        serialize_arome_numba,
-        prepare_numba_constants,
-        HAS_NUMBA
-    )
+    from src.c_bridge.serializer import serialize_short_term_bin
+    HAS_C_SERIALIZER = True
 except ImportError:
     try:
-        from utils.fast_binary_serializer import (
-            serialize_arome_numba,
-            prepare_numba_constants,
-            HAS_NUMBA
-        )
+        from c_bridge.serializer import serialize_short_term_bin
+        HAS_C_SERIALIZER = True
     except ImportError:
-        HAS_NUMBA = False
+        HAS_C_SERIALIZER = False
+
+try:
+    import numba as nb
+    HAS_NUMBA = True
+except ImportError:
+    HAS_NUMBA = False
 
 if HAS_NUMBA:
-    import numba as nb
 
     @nb.njit(parallel=True, fastmath=True)
     def clean_clouds_and_wind_numba(
@@ -235,7 +242,7 @@ def serialize_short_term_point_fast(
             wg_val = float(s['wind_gust_speed'])
 
         def round_precip(val: float) -> float:
-            return round(val) if val > 2.0 else val
+            return round_half_up_scalar(val) if val > 2.0 else val
 
         tp_val = round_precip(float(s['total_precipitation']))
         sp_val = round_precip(float(s['snow_precipitation']))
@@ -265,17 +272,17 @@ def serialize_short_term_point_fast(
         def to_temp_i8(val: float) -> int:
             if np.isnan(val):
                 return -128
-            return max(-128, min(127, int(round(val * 2.0))))
+            return max(-128, min(127, round_half_up_int(val * 2.0)))
 
         def to_press_u8(val: float) -> int:
             if np.isnan(val):
                 return 0
-            return max(0, min(255, int(round(val - 850.0))))
+            return max(0, min(255, round_half_up_int(val - 850.0)))
 
         def to_i8(val: float) -> int:
             if np.isnan(val) or val < 0:
                 return -1
-            return max(0, min(100, int(round(val))))
+            return max(0, min(100, round_half_up_int(val)))
 
         temp_i8 = to_temp_i8(float(s['temperature']))
         if (wmo_u8 == 45 or wmo_u8 == 48) and temp_i8 != -128:
@@ -558,8 +565,12 @@ def assemble_72h_matrix(
             lats_arome = 55.4 - np.arange(n_lat, dtype=np.float32) * 0.025
             lons_arome = -12.0 + np.arange(n_lon, dtype=np.float32) * 0.025
 
-            y_ifs = np.clip(np.round((90.0 - lats_arome) / 0.25).astype(np.int32), 0, n_ifs_lat - 1)
-            x_ifs = (np.round((lons_arome + 180.0) / 0.25).astype(np.int32)) % n_ifs_lon
+            ifs_grid = ifs_arr[0]
+            ifs_lats = np.asarray(ifs_grid['latitude'][:, 0], dtype=np.float32)
+            ifs_lons = (np.asarray(ifs_grid['longitude'][0, :], dtype=np.float32) + 180.0) % 360.0 - 180.0
+            y_ifs = np.abs(ifs_lats[:, None] - lats_arome[None, :]).argmin(axis=0)
+            lon_delta = np.abs((ifs_lons[:, None] - lons_arome[None, :] + 180.0) % 360.0 - 180.0)
+            x_ifs = lon_delta.argmin(axis=0)
 
             # Lecture des métadonnées du run IFS si disponibles pour calage temporel précis
             ifs_meta_path = resolved_ifs_path.parent / "ifs_short_metadata.json"
@@ -603,8 +614,11 @@ def assemble_72h_matrix(
                     print(f"🌐 [Horizon +{end_latest_idx-12:02d}h à +60h UTC] Complétion via l'historique IFS Short (archive compressée)...")
                     lats_arome = 55.4 - np.arange(n_lat, dtype=np.float32) * 0.025
                     lons_arome = -12.0 + np.arange(n_lon, dtype=np.float32) * 0.025
-                    y_ifs = np.clip(np.round((90.0 - lats_arome) / 0.25).astype(np.int32), 0, hist_ifs.shape[1] - 1)
-                    x_ifs = (np.round((lons_arome + 180.0) / 0.25).astype(np.int32)) % hist_ifs.shape[2]
+                    hist_lats = np.linspace(90.0, -90.0, hist_ifs.shape[1], dtype=np.float32)
+                    hist_lons = np.linspace(-180.0, 180.0, hist_ifs.shape[2], endpoint=False, dtype=np.float32)
+                    y_ifs = np.abs(hist_lats[:, None] - lats_arome[None, :]).argmin(axis=0)
+                    lon_delta = np.abs((hist_lons[:, None] - lons_arome[None, :] + 180.0) % 360.0 - 180.0)
+                    x_ifs = lon_delta.argmin(axis=0)
                     start_ifs_fill = max(0, end_latest_idx - 1)
                     for h in range(start_ifs_fill, TARGET_WINDOW_HOURS):
                         ifs_slice = hist_ifs[h, y_ifs[:, None], x_ifs[None, :]]
@@ -839,34 +853,28 @@ def create_final_arome_bin(
     print(f"⏱️ Horodatage de base (-12h): {datetime.fromtimestamp(base_window_ts_utc, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC")
     print(f"⏱️ Dernier Run AROME        : {run_dt.strftime('%Y-%m-%d %H:%M:%S')} UTC ({run_hour:02d}z)")
 
-    # 4. Pré-allocation du fichier binaire
+    # 4. Pré-allocation et sérialisation haute performance (C universel OpenMP + F16C + mmap) ou fallback multiprocessing
     output_bin.parent.mkdir(parents=True, exist_ok=True)
-    print(f"\nInitialisation du conteneur ({gb_size:.2f} Go)...", flush=True)
-    with open(output_bin, "wb") as f:
-        f.seek(total_expected_bytes - 1)
-        f.write(b"\x00")
 
-    # 5. Sérialisation haute performance (Niveau 2 : Numba JIT multithreadé) ou fallback multiprocessing
-    if HAS_NUMBA:
-        print(f"⚡ Sérialisation ultra-rapide Numba JIT (Intel TBB, {num_proc} threads CPU)...", flush=True)
-        t_numba_start = time.time()
-        header_static, step_zigzag, h_len, p_size = prepare_numba_constants("AROME", reference_00z_ts, n_steps=TARGET_WINDOW_HOURS)
-        out_mmap = np.memmap(output_bin, dtype=np.uint8, mode='r+', shape=(n_lat, n_lon * point_byte_size))
-        serialize_arome_numba(
+    if HAS_C_SERIALIZER:
+        print(f"⚡ Sérialisation universelle C (OpenMP + F16C + mmap, {num_proc} threads CPU)...", flush=True)
+        res_c = serialize_short_term_bin(
             grid=arome_arr,
-            out=out_mmap,
-            header_static=header_static,
-            step_zigzag=step_zigzag,
-            pt_size=point_byte_size,
-            header_len=h_len,
-            temp_scale=2.0
+            out_bin_path=output_bin,
+            model_name="AROME",
+            reference_00z_ts=reference_00z_ts,
+            temp_scale=2.0,
+            n_threads=num_proc
         )
-        out_mmap.flush()
-        del out_mmap
-        t_numba_elapsed = time.time() - t_numba_start
-        mb_rate = (total_expected_bytes / (1024 ** 2)) / max(0.001, t_numba_elapsed)
-        print(f"  ✓ {total_points:,} points AROME sérialisés avec succès en {t_numba_elapsed:.2f}s ! ({mb_rate:.1f} Mo/s)", flush=True)
+        t_c_elapsed = res_c["elapsed_ms"] / 1000.0
+        mb_rate = (total_expected_bytes / (1024 ** 2)) / max(0.001, t_c_elapsed)
+        print(f"  ✓ {total_points:,} points AROME sérialisés avec succès en {t_c_elapsed:.2f}s ! ({mb_rate:.1f} Mo/s)", flush=True)
     else:
+        print(f"\nInitialisation du conteneur ({gb_size:.2f} Go)...", flush=True)
+        with open(output_bin, "wb") as f:
+            f.seek(total_expected_bytes - 1)
+            f.write(b"\x00")
+
         chunk_size = max(1, n_lat // (num_proc * 4))
         lat_chunks = []
         curr = 0
@@ -932,9 +940,9 @@ def create_final_arome_bin(
     try:
         import random
         try:
-            from src.themeteo_pb2 import ShortTermPointPayload
-        except ImportError:
             from src.proto.themeteo_pb2 import ShortTermPointPayload
+        except ImportError:
+            from src.themeteo_pb2 import ShortTermPointPayload
 
         rand_idx = random.randint(0, total_points - 1)
         with open(output_bin, "rb") as f_check:

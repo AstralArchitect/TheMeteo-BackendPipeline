@@ -28,24 +28,24 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 
+try:
+    from src.utils.rounding import round_half_up, round_half_up_scalar, round_half_up_int
+except ImportError:
+    from utils.rounding import round_half_up, round_half_up_scalar, round_half_up_int
+
 project_root = Path(__file__).resolve().parent.parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 try:
-    from src.utils.fast_binary_serializer import (
-        serialize_extended_numba,
-        HAS_NUMBA
-    )
+    from src.c_bridge.serializer import serialize_extended_bin
+    HAS_C_SERIALIZER = True
 except ImportError:
     try:
-        from utils.fast_binary_serializer import (
-            serialize_extended_numba,
-            HAS_NUMBA
-        )
+        from c_bridge.serializer import serialize_extended_bin
+        HAS_C_SERIALIZER = True
     except ImportError:
-        serialize_extended_numba = None
-        HAS_NUMBA = False
+        HAS_C_SERIALIZER = False
 
 try:
     from src.AIFS.generate_aifs_global_forecast import SCENARIO_DTYPE
@@ -116,7 +116,7 @@ def serialize_medium_step_fast(s: np.ndarray, hour_offset: int) -> bytes:
 
     # Tag 2: packed_floats_f16 (bytes, 9 variables Float16 = 18 octets) -> (2<<3)|2 = 0x12, len = 0x12
     def round_precip(val: float) -> float:
-        return round(val) if val > 2.0 else val
+        return round_half_up_scalar(val) if val > 2.0 else val
 
     floats_16 = struct.pack(
         "<9e",
@@ -143,17 +143,17 @@ def serialize_medium_step_fast(s: np.ndarray, hour_offset: int) -> bytes:
     def to_temp_i8(val: float) -> int:
         if np.isnan(val):
             return -128
-        return max(-128, min(127, int(round(val * 1.0))))
+        return max(-128, min(127, round_half_up_int(val * 1.0)))
 
     def to_press_u8(val: float) -> int:
         if np.isnan(val):
             return 0
-        return max(0, min(255, int(round(val - 850.0))))
+        return max(0, min(255, round_half_up_int(val - 850.0)))
 
     def to_i8(val: float) -> int:
         if np.isnan(val) or val < 0:
             return -1
-        return max(0, min(100, int(round(val))))
+        return max(0, min(100, round_half_up_int(val)))
 
     tcc_p50 = float(s['total_cloud_cover'])
     tcc_p10 = float(s['total_cloud_cover_p10']) if 'total_cloud_cover_p10' in s.dtype.names else tcc_p50
@@ -224,7 +224,7 @@ def serialize_long_term_scenario_fast(scen: np.ndarray) -> bytes:
             if vname in scen.dtype.names:
                 arr = np.asarray(scen[vname], dtype=np.float32)
                 if vname == 'precipitation':
-                    arr = np.where(arr > 2.0, np.round(arr), arr)
+                    arr = np.where(arr > 2.0, round_half_up(arr), arr)
                 arr_f16 = arr.astype('<e')
                 f_vecs.append(arr_f16[:4] if arr_f16.size >= 4 else np.pad(arr_f16, (0, 4 - arr_f16.size)))
             else:
@@ -262,7 +262,7 @@ def serialize_long_term_scenario_fast(scen: np.ndarray) -> bytes:
             if vname in scen.dtype.names:
                 arr = np.asarray(scen[vname])
                 arr4 = arr[:4] if arr.size >= 4 else np.pad(arr, (0, 4 - arr.size), constant_values=-128)
-                t_clamped = np.where(np.isnan(arr4), -128, np.clip(np.round(arr4 * 1.0), -128, 127)).astype(np.int8)
+                t_clamped = np.where(np.isnan(arr4), -128, np.clip(round_half_up(arr4 * 1.0), -128, 127)).astype(np.int8)
                 b_vecs.append(t_clamped)
             else:
                 b_vecs.append(np.full(4, -128, dtype=np.int8))
@@ -272,7 +272,7 @@ def serialize_long_term_scenario_fast(scen: np.ndarray) -> bytes:
             if vname in scen.dtype.names:
                 arr = np.asarray(scen[vname])
                 arr4 = arr[:4] if arr.size >= 4 else np.pad(arr, (0, 4 - arr.size), constant_values=0)
-                p_clamped = np.where(np.isnan(arr4), 0, np.clip(np.round(arr4 - 850.0), 0, 255)).astype(np.uint8)
+                p_clamped = np.where(np.isnan(arr4), 0, np.clip(round_half_up(arr4 - 850.0), 0, 255)).astype(np.uint8)
                 b_vecs.append(p_clamped)
             else:
                 b_vecs.append(np.zeros(4, dtype=np.uint8))
@@ -282,7 +282,7 @@ def serialize_long_term_scenario_fast(scen: np.ndarray) -> bytes:
             if vname in scen.dtype.names:
                 arr = np.asarray(scen[vname])
                 arr4 = arr[:4] if arr.size >= 4 else np.pad(arr, (0, 4 - arr.size), constant_values=-1)
-                pct_clamped = np.where(np.isnan(arr4) | (arr4 < 0), -1, np.clip(np.round(arr4), 0, 100)).astype(np.int8)
+                pct_clamped = np.where(np.isnan(arr4) | (arr4 < 0), -1, np.clip(round_half_up(arr4), 0, 100)).astype(np.int8)
                 b_vecs.append(pct_clamped)
             else:
                 b_vecs.append(np.full(4, -1, dtype=np.int8))
@@ -370,7 +370,7 @@ def serialize_extended_point_fast(
     long_term_parts = []
     if long_term_series is not None:
         n_days = len(long_term_series)
-        shift = max(-2, min(2, int(np.round(lon / 90.0))))
+        shift = max(-2, min(2, round_half_up_int(lon / 90.0)))
         for d_idx in range(n_days):
             day_num = 8 + d_idx
             day_ts = reference_00z_ts + (day_num * 86400)
@@ -735,36 +735,29 @@ def create_final_extended_bin(
     print(f"⏱️ 00:00 UTC du Jour J0     : {datetime.fromtimestamp(reference_00z_ts, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC")
     print(f"⏱️ Dernier Run IFS          : {run_dt.strftime('%Y-%m-%d %H:%M:%S')} UTC ({run_hour:02d}z)")
 
-    # 4. Pré-allocation du fichier binaire
+    # 4. Sérialisation haute performance (C universel OpenMP + F16C + mmap) ou fallback multiprocessing
     output_bin.parent.mkdir(parents=True, exist_ok=True)
-    print(f"\nInitialisation du conteneur ({gb_size:.2f} Go)...", flush=True)
-    with open(output_bin, "wb") as f:
-        f.seek(total_expected_bytes - 1)
-        f.write(b"\x00")
 
-    # 5. Sérialisation haute performance (Niveau 2 : Numba JIT multithreadé) ou fallback multiprocessing
-    has_f16 = any(med_arr.dtype[f].kind == 'f' and med_arr.dtype[f].itemsize == 2 for f in med_arr.dtype.names)
-    if not has_f16 and HAS_NUMBA and serialize_extended_numba is not None:
-        print(f"⚡ Sérialisation ultra-rapide Numba JIT (Intel TBB, {num_proc} threads CPU)...", flush=True)
-        t_numba_start = time.time()
-        out_mmap = np.memmap(output_bin, dtype=np.uint8, mode='r+', shape=(n_lat, n_lon * point_byte_size))
-        dummy_aifs = aifs_arr if aifs_arr is not None else np.empty((0, 0, 0, 0), dtype=SCENARIO_DTYPE)
-        serialize_extended_numba(
-            med_arr=med_arr,
-            aifs_arr=dummy_aifs,
-            out=out_mmap,
+    if HAS_C_SERIALIZER:
+        print(f"⚡ Sérialisation universelle C (OpenMP + F16C + mmap, {num_proc} threads CPU)...", flush=True)
+        res_c = serialize_extended_bin(
+            med_grid=med_arr,
+            aifs_grid=aifs_arr,
+            out_bin_path=output_bin,
             reference_00z_ts=int(reference_00z_ts),
             hour_offsets=np.array(hour_offsets, dtype=np.int32),
             run_hour=int(run_hour),
-            pt_size=int(point_byte_size),
-            has_aifs=bool(aifs_arr is not None)
+            n_threads=num_proc
         )
-        out_mmap.flush()
-        del out_mmap
-        t_numba_elapsed = time.time() - t_numba_start
-        mb_rate = (total_expected_bytes / (1024 ** 2)) / max(0.001, t_numba_elapsed)
-        print(f"  ✓ {total_points:,} points Étendus sérialisés avec succès en {t_numba_elapsed:.2f}s ! ({mb_rate:.1f} Mo/s)", flush=True)
+        t_c_elapsed = res_c["elapsed_ms"] / 1000.0
+        mb_rate = (total_expected_bytes / (1024 ** 2)) / max(0.001, t_c_elapsed)
+        print(f"  ✓ {total_points:,} points Étendus sérialisés avec succès en {t_c_elapsed:.2f}s ! ({mb_rate:.1f} Mo/s)", flush=True)
     else:
+        print(f"\nInitialisation du conteneur ({gb_size:.2f} Go)...", flush=True)
+        with open(output_bin, "wb") as f:
+            f.seek(total_expected_bytes - 1)
+            f.write(b"\x00")
+
         chunk_size = max(1, n_lat // (num_proc * 4))
         lat_chunks = []
         curr = 0

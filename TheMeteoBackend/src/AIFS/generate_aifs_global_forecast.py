@@ -27,6 +27,11 @@ from datetime import datetime, timezone
 from typing import Tuple, Dict, Any, Optional, List, Callable
 import numpy as np
 
+try:
+    from src.utils.rounding import round_half_up, round_half_up_numba
+except ImportError:
+    from utils.rounding import round_half_up, round_half_up_numba
+
 project_root = Path(__file__).resolve().parent.parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
@@ -207,7 +212,7 @@ if HAS_NUMBA:
     def _clamp_temp_i8(val: float) -> np.uint8:
         if np.isnan(val):
             return np.uint8(128)  # -128 en int8
-        v = int(np.round(val))
+        v = int(round_half_up_numba(val))
         if v < -128:
             v = -128
         elif v > 127:
@@ -218,7 +223,7 @@ if HAS_NUMBA:
     def _clamp_press_u8(val: float) -> np.uint8:
         if np.isnan(val):
             return np.uint8(0)
-        v = int(np.round(val - 850.0))
+        v = int(round_half_up_numba(val - 850.0))
         if v < 0:
             v = 0
         elif v > 255:
@@ -229,7 +234,7 @@ if HAS_NUMBA:
     def _clamp_pct_i8(val: float) -> np.uint8:
         if np.isnan(val) or val < 0.0:
             return np.int8(-1).view(np.uint8)
-        v = int(np.round(val))
+        v = int(round_half_up_numba(val))
         if v < 0:
             v = 0
         elif v > 100:
@@ -460,7 +465,7 @@ if HAS_NUMBA:
                 q_target = buf_daily_tp[i50]
                 med_n_wet = buf_daily_n[i50]
 
-                final_sum = np.round(q_target * 10.0) / 10.0
+                final_sum = round_half_up_numba(q_target * 10.0) / 10.0
                 if final_sum < 0.05:
                     final_sum = 0.0
                 out_precip_sum[x, sc_out] = final_sum
@@ -525,20 +530,20 @@ if HAS_NUMBA:
                             n_active += 1
 
                     if w_tot <= 0.0 or n_active == 0:
-                        share = np.round((final_sum / max(1.0, float(n_active))) * 10.0) / 10.0
+                        share = round_half_up_numba((final_sum / max(1.0, float(n_active))) * 10.0) / 10.0
                         for t in range(4):
                             if step_active[t]:
                                 step_precip[t] = share
                     else:
                         for t in range(4):
                             if step_active[t]:
-                                step_precip[t] = np.round((final_sum * (step_weight[t] / w_tot)) * 10.0) / 10.0
+                                step_precip[t] = round_half_up_numba((final_sum * (step_weight[t] / w_tot)) * 10.0) / 10.0
 
                     # Ajustement du reliquat d'arrondi sur le pas actif au poids maximal pour conservation stricte
                     alloc_sum = 0.0
                     for t in range(4):
                         alloc_sum += step_precip[t]
-                    diff = np.round((final_sum - alloc_sum) * 10.0) / 10.0
+                    diff = round_half_up_numba((final_sum - alloc_sum) * 10.0) / 10.0
                     if diff != 0.0:
                         best_t = -1
                         best_w = -1.0
@@ -548,7 +553,7 @@ if HAS_NUMBA:
                                 best_t = t
                         if best_t >= 0:
                             new_val = step_precip[best_t] + diff
-                            step_precip[best_t] = np.round(new_val * 10.0) / 10.0 if new_val > 0.0 else 0.0
+                            step_precip[best_t] = round_half_up_numba(new_val * 10.0) / 10.0 if new_val > 0.0 else 0.0
 
                 # 2. Centiles des variables synoptiques et encodage des 4 pas solaires
                 buf_t = np.empty(M, dtype=np.float32)
@@ -984,7 +989,7 @@ def parse_aifs_stream(
     # Pré-allocation des tampons réutilisables pour 1 latitude (~24 Mo total en L3/RAM, 0 mmap global)
     row_bin_buf = np.empty(N_LON * 5443, dtype=np.uint8)
     lons = np.linspace(-180.0, 179.75, N_LON, dtype=np.float32)
-    shift_arr = np.clip(np.round(lons / 90.0).astype(np.int32), -2, 2)
+    shift_arr = np.clip(round_half_up(lons / 90.0).astype(np.int32), -2, 2)
     lat_buf_8 = np.empty((8, N_VARS, N_MEMBERS, N_LON), dtype=np.float32)
     out_probs = np.empty((N_LON, MAX_SCENARIOS), dtype=np.float32)
     out_valid = np.empty((N_LON, MAX_SCENARIOS), dtype=np.uint8)
@@ -1311,7 +1316,7 @@ def run_global_forecast_generation(
 
     row_bin_buf = np.empty(N_LON * 5443, dtype=np.uint8)
     lons = np.linspace(-180.0, 179.75, N_LON, dtype=np.float32)
-    shift_arr = np.clip(np.round(lons / 90.0).astype(np.int32), -2, 2)
+    shift_arr = np.clip(round_half_up(lons / 90.0).astype(np.int32), -2, 2)
     lat_buf_8 = np.empty((8, N_VARS, N_MEMBERS, N_LON), dtype=np.float32)
     out_probs = np.empty((N_LON, MAX_SCENARIOS), dtype=np.float32)
     out_valid = np.empty((N_LON, MAX_SCENARIOS), dtype=np.uint8)

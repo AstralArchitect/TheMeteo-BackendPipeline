@@ -17,6 +17,11 @@ from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 import threading
 
+try:
+    from src.utils.rounding import round_half_up_int
+except ImportError:
+    from utils.rounding import round_half_up_int
+
 # Suppression des barres de progression interactives (multiurl / tqdm)
 # qui polluent stdout/journald avec des caractères de contrôle (\r) affichés comme [blob data]
 try:
@@ -556,7 +561,7 @@ class AdaptiveBandwidthController:
                     if m not in measured:
                         weight = 1
                     else:
-                        weight = max(1, min(4, int(round(measured[m] / min_rate))))
+                        weight = max(1, min(4, round_half_up_int(measured[m] / min_rate)))
                     ring.extend([m] * weight)
 
                 rot = self._mirror_rr_counter % len(ring)
@@ -745,11 +750,11 @@ class AdaptiveBandwidthController:
                     gain = self.r4_mbps / r1_ref
 
                     if gain >= 2.5:
-                        calibrated = int(round(4.0 * gain * 0.95))
+                        calibrated = round_half_up_int(4.0 * gain * 0.95)
                         calibrated = max(10, min(self.max_threads, calibrated))
                         self.mode = "RAMP_UP"
                     elif gain >= 1.7:
-                        calibrated = int(round(4.0 * gain * 0.85))
+                        calibrated = round_half_up_int(4.0 * gain * 0.85)
                         calibrated = max(8, min(16, calibrated))
                         self.mode = "RAMP_UP"
                     elif gain >= 1.25:
@@ -854,7 +859,7 @@ class AdaptiveBandwidthController:
                 if (bw_ratio < 0.78 or ceiling_ratio < 0.72) and old_threads > max(self.min_threads, 6):
                     ref_bw = max(self.prev_epoch_bw, self.best_regime_bw)
                     ref_threads = self.best_regime_threads if self.best_regime_bw >= self.prev_epoch_bw else old_threads
-                    prop_threads = int(round(ref_threads * (curr_bw / max(0.1, ref_bw)))) + 2
+                    prop_threads = round_half_up_int(ref_threads * (curr_bw / max(0.1, ref_bw))) + 2
                     new_threads = max(6, min(old_threads - 2, prop_threads))
                     self.mode = "CRUISE"
                     self.cruise_epochs = 0

@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""
+Bridge Python (ctypes) vers le serialiseur Protobuf 3 universel en C (libthemeteo.so) :
+  - Short Term AROME ((n_lat, n_lon, n_steps), temp_scale=2.0)
+  - Short Term IFS 0.25° / 0.1° ((n_steps, n_lat, n_lon), temp_scale=1.0)
+  - Short Term maillage variable ((n_steps, n_points), temp_scale=1.0)
+  - Extended Medium + Long Term 0.25° (med_grid + aifs_grid optionnel)
+"""
+
+import ctypes
+from pathlib import Path
+from typing import Any, Dict, Optional, Sequence, Union
+
+import numpy as np
+
+from src.c_bridge.core import get_c_lib
+
+TM_LAYOUT_LAT_LON_STEP = 0
+TM_LAYOUT_STEP_LAT_LON = 1
+TM_LAYOUT_STEP_POINTS = 2
+
+
+class TmSerializeResult(ctypes.Structure):
+    _fields_ = [
+        ("point_byte_size", ctypes.c_int32),
+        ("header_len", ctypes.c_int32),
+        ("n_points", ctypes.c_int32),
+        ("total_bytes", ctypes.c_int64),
+        ("elapsed_ms", ctypes.c_double),
+    ]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "point_byte_size": int(self.point_byte_size),
+            "header_len": int(self.header_len),
+            "n_points": int(self.n_points),
+            "total_bytes": int(self.total_bytes),
+            "elapsed_ms": float(self.elapsed_ms),
+        }
+
+
+def _configure_serializer_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
+    lib = get_c_lib(so_path)
+    if getattr(lib, "_tm_serializer_configured", False):
+        return lib
+
+    lib.tm_serialize_short_term_buf.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_char_p,
+        ctypes.c_int64,
+        ctypes.c_float,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.POINTER(TmSerializeResult),
+    ]
+    lib.tm_serialize_short_term_buf.restype = ctypes.c_int
+
+    lib.tm_serialize_short_term_bin.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_char_p,
+        ctypes.c_int64,
+        ctypes.c_float,
+        ctypes.c_int32,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.POINTER(TmSerializeResult),
+    ]
+    lib.tm_serialize_short_term_bin.restype = ctypes.c_int
+
+    lib.tm_serialize_extended_bin.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.POINTER(TmSerializeResult),
+    ]
+    lib.tm_serialize_extended_bin.restype = ctypes.c_int
+
+    lib.tm_serialize_medium_term_buf.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.POINTER(TmSerializeResult),
+    ]
+    lib.tm_serialize_medium_term_buf.restype = ctypes.c_int
+
+    lib._tm_serializer_configured = True
+    return lib
+
+
+def _resolve_short_layout_and_scale(
+    grid: np.ndarray,
+    model_name: str,
+    temp_scale: Optional[float],
+    layout: Optional[int],
+    sanitize_valid_wind: Optional[bool],
+):
+    if grid.dtype.itemsize != 81:
+        raise TypeError(f"grid.dtype doit faire 81 octets/point, recu {grid.dtype.itemsize}")
+    if not grid.flags["C_CONTIGUOUS"]:
+        grid = np.ascontiguousarray(grid)
+
+    is_arome = model_name.strip().upper() == "AROME"
+    if layout is None:
+        if grid.ndim == 2:
+            layout = TM_LAYOUT_STEP_POINTS
+        elif grid.ndim == 3:
+            layout = TM_LAYOUT_LAT_LON_STEP if is_arome else TM_LAYOUT_STEP_LAT_LON
+        else:
+            raise ValueError(f"Dimensions grid non supportees : {grid.shape}")
+
+    if layout in (TM_LAYOUT_LAT_LON_STEP, TM_LAYOUT_STEP_LAT_LON):
+        if grid.ndim != 3:
+            raise ValueError(f"Layout 3D attendu pour {grid.shape}")
+        dim0, dim1, dim2 = int(grid.shape[0]), int(grid.shape[1]), int(grid.shape[2])
+    elif layout == TM_LAYOUT_STEP_POINTS:
+        if grid.ndim != 2:
+            raise ValueError(f"Layout 2D attendu pour {grid.shape}")
+        dim0, dim1, dim2 = int(grid.shape[0]), int(grid.shape[1]), 0
+    else:
+        raise ValueError(f"Layout inconnu : {layout}")
+
+    if temp_scale is None:
+        temp_scale = 2.0 if is_arome else 1.0
+    if sanitize_valid_wind is None:
+        sanitize_valid_wind = is_arome
+    return grid, layout, dim0, dim1, dim2, temp_scale, sanitize_valid_wind
+
+
+def serialize_short_term_buf(
+    grid: np.ndarray,
+    out_buf: np.ndarray,
+    model_name: str,
+    reference_00z_ts: int,
+    temp_scale: Optional[float] = None,
+    layout: Optional[int] = None,
+    sanitize_valid_wind: Optional[bool] = None,
+    n_threads: int = 0,
+    so_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Serialise une grille ou tranche Court Terme directement dans un tampon NumPy uint8 pre-alloue."""
+    if not out_buf.flags["C_CONTIGUOUS"]:
+        raise ValueError("out_buf doit etre contigu en memoire (C_CONTIGUOUS)")
+    grid, layout, dim0, dim1, dim2, temp_scale, sanitize_valid_wind = _resolve_short_layout_and_scale(
+        grid, model_name, temp_scale, layout, sanitize_valid_wind
+    )
+    lib = _configure_serializer_lib(so_path)
+    res = TmSerializeResult()
+    rc = lib.tm_serialize_short_term_buf(
+        grid.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_int32(layout),
+        ctypes.c_int32(dim0),
+        ctypes.c_int32(dim1),
+        ctypes.c_int32(dim2),
+        model_name.encode("utf-8"),
+        ctypes.c_int64(reference_00z_ts),
+        ctypes.c_float(temp_scale),
+        ctypes.c_int32(1 if sanitize_valid_wind else 0),
+        out_buf.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_size_t(out_buf.nbytes),
+        ctypes.c_int32(n_threads),
+        ctypes.byref(res),
+    )
+    if rc != 0:
+        msg = lib.tm_strerror(rc).decode("utf-8", errors="replace")
+        raise RuntimeError(f"tm_serialize_short_term_buf erreur {rc}: {msg}")
+    return res.to_dict()
+
+
+def serialize_short_term_bin(
+    grid: np.ndarray,
+    out_bin_path: Union[str, Path],
+    model_name: str,
+    reference_00z_ts: int,
+    temp_scale: Optional[float] = None,
+    layout: Optional[int] = None,
+    sanitize_valid_wind: Optional[bool] = None,
+    n_threads: int = 0,
+    so_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Serialise universellement un tableau Court Terme (AROME, IFS 0.25°, IFS 0.1° ou maillage variable)
+    vers un fichier .bin Protobuf 3 via C + mmap + OpenMP + F16C.
+    """
+    grid, layout, dim0, dim1, dim2, temp_scale, sanitize_valid_wind = _resolve_short_layout_and_scale(
+        grid, model_name, temp_scale, layout, sanitize_valid_wind
+    )
+
+    out_path = Path(out_bin_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    lib = _configure_serializer_lib(so_path)
+    res = TmSerializeResult()
+    rc = lib.tm_serialize_short_term_bin(
+        grid.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_int32(layout),
+        ctypes.c_int32(dim0),
+        ctypes.c_int32(dim1),
+        ctypes.c_int32(dim2),
+        model_name.encode("utf-8"),
+        ctypes.c_int64(reference_00z_ts),
+        ctypes.c_float(temp_scale),
+        ctypes.c_int32(1 if sanitize_valid_wind else 0),
+        str(out_path).encode("utf-8"),
+        ctypes.c_int32(n_threads),
+        ctypes.byref(res),
+    )
+    if rc != 0:
+        msg = lib.tm_strerror(rc).decode("utf-8", errors="replace")
+        raise RuntimeError(f"tm_serialize_short_term_bin erreur {rc}: {msg}")
+    return res.to_dict()
+
+
+def serialize_extended_bin(
+    med_grid: np.ndarray,
+    aifs_grid: Optional[np.ndarray],
+    out_bin_path: Union[str, Path],
+    reference_00z_ts: int,
+    hour_offsets: Sequence[int],
+    run_hour: int,
+    lat_max: float = 90.0,
+    lon_min: float = -180.0,
+    grid_step_deg: float = 0.25,
+    n_threads: int = 0,
+    so_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Serialise universellement le conteneur Etendu (IFS Moyen Terme + AIFS Long Terme optionnel)
+    vers un fichier .bin Protobuf 3 via C + mmap + OpenMP + F16C.
+    """
+    if med_grid.ndim != 3 or med_grid.dtype.itemsize != 66:
+        raise TypeError(
+            f"med_grid doit etre (n_steps, n_lat, n_lon) avec itemsize=66, recu {med_grid.shape} ({med_grid.dtype.itemsize}B)"
+        )
+    if not med_grid.flags["C_CONTIGUOUS"]:
+        med_grid = np.ascontiguousarray(med_grid)
+
+    n_steps, n_lat, n_lon = int(med_grid.shape[0]), int(med_grid.shape[1]), int(med_grid.shape[2])
+    offsets_arr = np.ascontiguousarray(hour_offsets, dtype=np.int32)
+    if offsets_arr.size != n_steps:
+        raise ValueError(f"hour_offsets ({offsets_arr.size}) != n_steps ({n_steps})")
+
+    aifs_ptr = None
+    n_long_days = 0
+    if aifs_grid is not None:
+        if aifs_grid.ndim != 4 or aifs_grid.shape[1:] != (n_lat, n_lon, 3) or aifs_grid.dtype.itemsize != 328:
+            raise TypeError(
+                f"aifs_grid doit etre (n_days, {n_lat}, {n_lon}, 3) avec itemsize=328, "
+                f"recu {aifs_grid.shape} ({aifs_grid.dtype.itemsize}B)"
+            )
+        if not aifs_grid.flags["C_CONTIGUOUS"]:
+            aifs_grid = np.ascontiguousarray(aifs_grid)
+        aifs_ptr = aifs_grid.ctypes.data_as(ctypes.c_void_p)
+        n_long_days = int(aifs_grid.shape[0])
+
+    out_path = Path(out_bin_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    lib = _configure_serializer_lib(so_path)
+    res = TmSerializeResult()
+    rc = lib.tm_serialize_extended_bin(
+        med_grid.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_int32(n_steps),
+        ctypes.c_int32(n_lat),
+        ctypes.c_int32(n_lon),
+        aifs_ptr,
+        ctypes.c_int32(n_long_days),
+        ctypes.c_int64(reference_00z_ts),
+        offsets_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.c_int32(run_hour),
+        ctypes.c_double(lat_max),
+        ctypes.c_double(lon_min),
+        ctypes.c_double(grid_step_deg),
+        str(out_path).encode("utf-8"),
+        ctypes.c_int32(n_threads),
+        ctypes.byref(res),
+    )
+    if rc != 0:
+        msg = lib.tm_strerror(rc).decode("utf-8", errors="replace")
+        raise RuntimeError(f"tm_serialize_extended_bin erreur {rc}: {msg}")
+    return res.to_dict()
+
+
+def serialize_medium_term_buf(
+    med_grid: np.ndarray,
+    out_buf: np.ndarray,
+    reference_00z_ts: int,
+    hour_offsets: Sequence[int],
+    n_threads: int = 0,
+    so_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Serialise une tranche Moyen Terme (n_steps, n_points) 66B/pt directement dans out_buf."""
+    if med_grid.ndim != 2 or med_grid.dtype.itemsize != 66:
+        raise TypeError(
+            f"med_grid doit etre 2D (n_steps, n_points) avec itemsize=66, recu {med_grid.shape} ({med_grid.dtype.itemsize}B)"
+        )
+    if not med_grid.flags["C_CONTIGUOUS"]:
+        med_grid = np.ascontiguousarray(med_grid)
+    if not out_buf.flags["C_CONTIGUOUS"]:
+        raise ValueError("out_buf doit etre C_CONTIGUOUS")
+
+    n_steps, n_points = int(med_grid.shape[0]), int(med_grid.shape[1])
+    offsets_arr = np.ascontiguousarray(hour_offsets, dtype=np.int32)
+    if offsets_arr.size != n_steps:
+        raise ValueError(f"len(hour_offsets) ({offsets_arr.size}) != n_steps ({n_steps})")
+
+    lib = _configure_serializer_lib(so_path)
+    res = TmSerializeResult()
+    rc = lib.tm_serialize_medium_term_buf(
+        med_grid.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_int32(n_steps),
+        ctypes.c_int32(n_points),
+        ctypes.c_int64(reference_00z_ts),
+        offsets_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        out_buf.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_size_t(out_buf.nbytes),
+        ctypes.c_int32(n_threads),
+        ctypes.byref(res),
+    )
+    if rc != 0:
+        msg = lib.tm_strerror(rc).decode("utf-8", errors="replace")
+        raise RuntimeError(f"tm_serialize_medium_term_buf erreur {rc}: {msg}")
+    return res.to_dict()

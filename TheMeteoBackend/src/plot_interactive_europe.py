@@ -17,6 +17,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any
 import numpy as np
+
+try:
+    from src.utils.rounding import round_half_up_int
+except ImportError:
+    from utils.rounding import round_half_up_int
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 from matplotlib.widgets import Slider, Button
@@ -709,7 +714,7 @@ class InteractiveEuropeForecastViewer:
 
     def _on_slider_changed(self, val):
         """Gestionnaire de changement de valeur du slider."""
-        new_step = int(round(val))
+        new_step = round_half_up_int(val)
         if new_step != self.curr_step:
             self.curr_step = new_step
             self._update_map_field_fast()

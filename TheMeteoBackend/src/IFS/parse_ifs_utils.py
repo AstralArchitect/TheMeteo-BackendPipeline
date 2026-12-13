@@ -29,6 +29,11 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 import numpy as np
 from datetime import datetime, timedelta, timezone
 
+try:
+    from src.utils.rounding import round_half_up, round_half_up_numba
+except ImportError:
+    from utils.rounding import round_half_up, round_half_up_numba
+
 
 # Configuration Windows pour les bibliothèques ecCodes si nécessaire
 if sys.platform == 'win32':
@@ -567,8 +572,8 @@ if HAS_NUMBA:
                 else:
                     tp_50 = 0.0
 
-                tp_10 = np.round(b_tp[i10]) if b_tp[i10] > 2.0 else b_tp[i10]
-                tp_90 = np.round(b_tp[i90]) if b_tp[i90] > 2.0 else b_tp[i90]
+                tp_10 = round_half_up_numba(b_tp[i10]) if b_tp[i10] > 2.0 else b_tp[i10]
+                tp_90 = round_half_up_numba(b_tp[i90]) if b_tp[i90] > 2.0 else b_tp[i90]
 
                 if has_sf:
                     _quickselect_kth(b_sf, mid_hi)
@@ -577,7 +582,7 @@ if HAS_NUMBA:
                         sf_raw = 0.5 * (b_sf[mid_lo] + b_sf[mid_hi])
                     else:
                         sf_raw = b_sf[mid_hi]
-                    sf_50 = np.round(sf_raw) if sf_raw > 2.0 else sf_raw
+                    sf_50 = round_half_up_numba(sf_raw) if sf_raw > 2.0 else sf_raw
                 else:
                     sf_50 = 0.0
 
@@ -641,9 +646,9 @@ if HAS_NUMBA:
                     buf[j + 1] = key
                 med = 0.5 * (buf[24] + buf[25])
                 if med > 2.0:
-                    out_daily[y, x] = np.round(med)
+                    out_daily[y, x] = round_half_up_numba(med)
                 else:
-                    out_daily[y, x] = np.round(med * 10.0) / 10.0
+                    out_daily[y, x] = round_half_up_numba(med * 10.0) / 10.0
 else:
     def _compute_median_daily_precip_kernel(
         delta_tp_50: np.ndarray,
@@ -652,7 +657,7 @@ else:
     ):
         scaled = delta_tp_50 * duration_scale
         med = np.median(scaled, axis=0)
-        out_daily[:] = np.where(med > 2.0, np.round(med), np.round(med * 10.0) / 10.0)
+        out_daily[:] = np.where(med > 2.0, round_half_up(med), round_half_up(med * 10.0) / 10.0)
 
 
 def _as_u16_view_f16(arr: np.ndarray) -> np.ndarray:
@@ -671,7 +676,9 @@ def build_step_array(
     var_buffers: Dict[str, np.ndarray],
     output_dtype: np.dtype,
     wmo_func: Optional[Callable] = None,
-    in_place: bool = True
+    in_place: bool = True,
+    grid_latitudes: Optional[np.ndarray] = None,
+    grid_longitudes: Optional[np.ndarray] = None
 ) -> np.ndarray:
     """
     Construit la matrice 2D [lat, lon] au format structuré 'output_dtype' à partir des buffers physiques bruts.
@@ -679,18 +686,31 @@ def build_step_array(
       • Mode Court Terme (Déterministe membre 0 / wmo_func court terme)
       • Mode Moyen Terme (Percentiles P10 / P50 / P90 via kernel Numba fusionné < 0.4s/pas, 0 copie 3D)
     """
-    n_lat, n_lon = 721, 1440
+    if not var_buffers:
+        raise ValueError("Aucun champ IFS disponible pour construire l'échéance.")
+    first_buffer = next(iter(var_buffers.values()))
+    if first_buffer.ndim < 2:
+        raise ValueError(f"Un champ IFS doit avoir au moins deux dimensions, reçu {first_buffer.shape}.")
+    n_lat, n_lon = first_buffer.shape[-2:]
+
+    if grid_latitudes is None:
+        grid_latitudes = np.linspace(90.0, -90.0, n_lat, dtype=np.float32)
+    if grid_longitudes is None:
+        grid_longitudes = np.linspace(-180.0, 180.0, n_lon, endpoint=False, dtype=np.float32)
+    if grid_latitudes.shape != (n_lat,) or grid_longitudes.shape != (n_lon,):
+        raise ValueError(
+            f"Axes de grille incompatibles avec les champs IFS {(n_lat, n_lon)} : "
+            f"{grid_latitudes.shape}, {grid_longitudes.shape}."
+        )
+
     step_arr = np.zeros((n_lat, n_lon), dtype=output_dtype)
     names = output_dtype.names
 
     # Coordonnées géographiques 2D
-    lats_1d = np.linspace(90.0, -90.0, n_lat, dtype=np.float32)
-    lons_1d = np.linspace(-180.0, 179.75, n_lon, dtype=np.float32)
-    lons_2d, lats_2d = np.meshgrid(lons_1d, lats_1d)
     if 'latitude' in names:
-        step_arr['latitude'] = lats_2d
+        step_arr['latitude'] = grid_latitudes[:, None]
     if 'longitude' in names:
-        step_arr['longitude'] = lons_2d
+        step_arr['longitude'] = grid_longitudes[None, :]
     if 'valid_point' in names:
         step_arr['valid_point'] = True
     if 'low_cloud_cover' in names:
@@ -699,8 +719,6 @@ def build_step_array(
         step_arr['medium_cloud_cover'] = np.nan
     if 'high_cloud_cover' in names:
         step_arr['high_cloud_cover'] = np.nan
-    del lons_2d, lats_2d, lats_1d, lons_1d
-
     is_medium = ('temperature_p10' in names or 'temperature_p90' in names or 'probability_of_instability' in names)
 
     # Voie rapide Numba fusionnée pour IFS Moyen Terme (élimine 10 passes partition/median et ~1 Go de RAM temporaire)
@@ -940,7 +958,7 @@ def build_step_array(
     if 'sf' in var_buffers:
         sf_source = (var_buffers['sf'] * 3.0) if is_medium else var_buffers['sf']
         sf_raw = np.median(sf_source, axis=0) if is_medium else sf_source[0]
-        sf_val = np.where(sf_raw > 2.0, np.round(sf_raw), sf_raw)
+        sf_val = np.where(sf_raw > 2.0, round_half_up(sf_raw), sf_raw)
         if 'snow_precipitation' in names:
             step_arr['snow_precipitation'] = sf_val
         if 'snow_precipitation_p50' in names:
@@ -967,7 +985,12 @@ def build_step_array(
                 step_arr['total_cloud_cover_p50'] = tcc_val
 
         # 8. Probabilité de pluie (%) : d'ensemble en Moyen Terme (seuil >= 0.1 mm/3h), déterministe pure en Court Terme
-    if 'tp' in var_buffers and 'probability_of_precip' in names:
+    if not is_medium and 'ensemble_pop' in var_buffers and 'probability_of_precip' in names:
+        ensemble_pop = var_buffers['ensemble_pop']
+        if ensemble_pop.ndim == 3:
+            ensemble_pop = ensemble_pop[0]
+        step_arr['probability_of_precip'] = np.clip(ensemble_pop, 0.0, 100.0)
+    elif 'tp' in var_buffers and 'probability_of_precip' in names:
         if is_medium:
             step_arr['probability_of_precip'] = np.mean((var_buffers['tp'] * 3.0) > 0.1, axis=0, dtype=np.float32) * 100.0
         else:
@@ -1003,13 +1026,13 @@ def build_step_array(
                 step_arr['total_precipitation_p50'] = tp_med
             if 'total_precipitation_p10' in names:
                 p10 = tp_buf[5]
-                step_arr['total_precipitation_p10'] = np.where(p10 > 2.0, np.round(p10), p10)
+                step_arr['total_precipitation_p10'] = np.where(p10 > 2.0, round_half_up(p10), p10)
             if 'total_precipitation_p90' in names:
                 p90 = tp_buf[44]
-                step_arr['total_precipitation_p90'] = np.where(p90 > 2.0, np.round(p90), p90)
+                step_arr['total_precipitation_p90'] = np.where(p90 > 2.0, round_half_up(p90), p90)
         else:
             tp0 = var_buffers['tp'][0]
-            tp0_round = np.where(tp0 > 2.0, np.round(tp0), tp0)
+            tp0_round = np.where(tp0 > 2.0, round_half_up(tp0), tp0)
             if 'total_precipitation' in names:
                 step_arr['total_precipitation'] = tp0_round
             if 'precipitation_q90' in names:
@@ -1908,7 +1931,7 @@ def interpolate_ifs_medium_step(step_prev: np.ndarray, step_next: np.ndarray) ->
         if f in names:
             interp = 0.5 * (step_prev[f] + step_next[f])
             if 'precipitation' in f:
-                interp = np.where(interp > 2.0, np.round(interp), interp)
+                interp = np.where(interp > 2.0, round_half_up(interp), interp)
             out[f] = interp
 
     # 3. Champs bornés [0, 100]%

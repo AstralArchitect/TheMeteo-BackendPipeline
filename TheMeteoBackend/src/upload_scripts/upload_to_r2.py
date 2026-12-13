@@ -215,10 +215,26 @@ def run_r2_upload(
         arome_bin = ram_arome_bin if ram_arome_bin.exists() else disk_arome_bin
         arome_json = ram_arome_json if ram_arome_json.exists() else disk_arome_json
 
+        ram_ifs01_bin = ram_base / "ifs_short_term_0p1.bin"
+        ram_ifs01_json = ram_base / "ifs_short_term_0p1_metadata.json"
+        disk_ifs01_bin = data_dir / "ifs_short_term_0p1.bin"
+        disk_ifs01_json = data_dir / "ifs_short_term_0p1_metadata.json"
+
+        ifs01_bin = ram_ifs01_bin if ram_ifs01_bin.exists() else disk_ifs01_bin
+        ifs01_json = ram_ifs01_json if ram_ifs01_json.exists() else disk_ifs01_json
+
+        ram_ifs_med01_bin = ram_base / "ifs_medium_term_0p1.bin"
+        ram_ifs_med01_json = ram_base / "ifs_medium_term_0p1_metadata.json"
+        disk_ifs_med01_bin = data_dir / "ifs_medium_term_0p1.bin"
+        disk_ifs_med01_json = data_dir / "ifs_medium_term_0p1_metadata.json"
+
+        ifs_med01_bin = ram_ifs_med01_bin if ram_ifs_med01_bin.exists() else disk_ifs_med01_bin
+        ifs_med01_json = ram_ifs_med01_json if ram_ifs_med01_json.exists() else disk_ifs_med01_json
+
         products = [
             {
                 "name": "ifs_short_term",
-                "tag": "IFS Court Terme (Monde 25 km)",
+                "tag": "IFS Court Terme (Monde 9 km)",
                 "bin": ifs_bin,
                 "json": ifs_json,
                 "bin_key": "ifs_short_term.bin",
@@ -233,6 +249,24 @@ def run_r2_upload(
                 "json_key": "global_extended_forecast_metadata.json"
             }
         ]
+        if (only_products and "ifs_short_term_0p1" in only_products) or (only_products is None and ifs01_bin.exists()):
+            products.append({
+                "name": "ifs_short_term_0p1",
+                "tag": "IFS Court Terme 0.1° (Maillage Variable)",
+                "bin": ifs01_bin,
+                "json": ifs01_json,
+                "bin_key": "ifs_short_term_0p1.bin",
+                "json_key": "ifs_short_term_0p1_metadata.json"
+            })
+        if (only_products and "ifs_medium_term_0p1" in only_products) or (only_products is None and ifs_med01_bin.exists()):
+            products.append({
+                "name": "ifs_medium_term_0p1",
+                "tag": "IFS Moyen Terme 0.1° (Maillage Variable)",
+                "bin": ifs_med01_bin,
+                "json": ifs_med01_json,
+                "bin_key": "ifs_medium_term_0p1.bin",
+                "json_key": "ifs_medium_term_0p1_metadata.json"
+            })
         if (only_products and "arome_short_term" in only_products) or (only_products is None and arome_bin.exists()):
             products.append({
                 "name": "arome_short_term",
@@ -337,7 +371,7 @@ def run_r2_upload(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Téléverse les fichiers binaires TheMeteo vers Cloudflare R2")
-    parser.add_argument("--only", nargs="+", choices=["arome_short_term", "ifs_short_term", "global_extended_forecast"], help="Téléverse uniquement certains produits")
+    parser.add_argument("--only", nargs="+", choices=["arome_short_term", "ifs_short_term", "ifs_short_term_0p1", "ifs_medium_term_0p1", "global_extended_forecast"], help="Téléverse uniquement certains produits")
     parser.add_argument("--dry-run", action="store_true", help="Affiche les fichiers à téléverser sans exécuter le transfert")
     args = parser.parse_args()
 

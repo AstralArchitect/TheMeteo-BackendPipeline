@@ -40,6 +40,12 @@ ECMWF_SCHEDULE = [
     (18, 6 + 32 / 60),  # 18z -> fin diffusion 00h27 UTC (pas 0-144h), disponible vers 00h32 UTC
 ]
 
+# Les fichiers IFS 0.1° (0p1, runs 00z et 12z) arrivent ~2h apres les fichiers 0.25°
+ECMWF_0P1_SCHEDULE = [
+    (0, 9 + 35 / 60),   # 00z -> disponible vers 09h35 UTC
+    (12, 9 + 35 / 60),  # 12z -> disponible vers 21h35 UTC
+]
+
 
 def get_latest_local_state(state_file: Path = Path("data/.pipeline_state.json")) -> Dict[str, Any]:
     """Charge l'état du dernier run traité localement."""
@@ -52,6 +58,8 @@ def get_latest_local_state(state_file: Path = Path("data/.pipeline_state.json"))
     return {
         "arome_latest_run": None,
         "ifs_latest_run": None,
+        "ifs_0p1_latest_run": None,
+        "ifs_medium_0p1_latest_run": None,
         "aifs_latest_run": None,
         "last_success_utc": None
     }
@@ -159,6 +167,64 @@ def check_ecmwf_upstream(timeout: float = 18.0) -> Tuple[Optional[str], Optional
         return None, None, f"Sonde ECMWF en attente ou indisponible ({e})"
 
 
+def check_ecmwf_0p1_upstream(timeout: float = 12.0) -> Tuple[Optional[str], Optional[str], str]:
+    """
+    Sonde ECMWF Open Data (0p1) par requetes HEAD legeres pour detecter les derniers
+    runs complets disponibles pour IFS Short 0.1° et IFS Medium 0.1° (publies ~2h apres 0.25°).
+    """
+    session = requests.Session()
+    now_utc = datetime.now(timezone.utc)
+    t_start = time.monotonic()
+
+    mirrors = (
+        ("google", "https://storage.googleapis.com/ecmwf-open-data"),
+        ("ecmwf", "https://data.ecmwf.int/forecasts"),
+        ("aws", "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"),
+    )
+
+    short_iso: Optional[str] = None
+    med_iso: Optional[str] = None
+
+    for day_offset in range(0, 3):
+        dt = now_utc - timedelta(days=day_offset)
+        ymd = dt.strftime("%Y%m%d")
+        for rt in (12, 0):
+            if time.monotonic() - t_start > timeout:
+                break
+            cand_dt = datetime(dt.year, dt.month, dt.day, rt, 0, tzinfo=timezone.utc)
+            if cand_dt > now_utc:
+                continue
+            run_iso = cand_dt.strftime("%Y-%m-%dT%H:00:00Z")
+            short_step = max(3, 60 - rt)
+            med_step = max(48, 204 - rt)
+
+            for _, base in mirrors:
+                if time.monotonic() - t_start > timeout:
+                    break
+                if short_iso is None:
+                    u_oper = f"{base}/{ymd}/{rt:02d}z/ifs/0p1/oper/{ymd}{rt:02d}0000-{short_step}h-oper-fc-sfc.index"
+                    u_enfo_s = f"{base}/{ymd}/{rt:02d}z/ifs/0p1/enfo/{ymd}{rt:02d}0000-{short_step}h-enfo-ef-sfc.index"
+                    if _probe_head_with_retries(session, u_oper, max_retries=1, timeout=3.5) == 200 and \
+                       _probe_head_with_retries(session, u_enfo_s, max_retries=1, timeout=3.5) == 200:
+                        short_iso = run_iso
+
+                if med_iso is None:
+                    u_enfo_m = f"{base}/{ymd}/{rt:02d}z/ifs/0p1/enfo/{ymd}{rt:02d}0000-{med_step}h-enfo-ef-sfc.index"
+                    if _probe_head_with_retries(session, u_enfo_m, max_retries=1, timeout=3.5) == 200:
+                        med_iso = run_iso
+
+                if short_iso is not None and med_iso is not None:
+                    break
+
+            if short_iso is not None and med_iso is not None:
+                break
+        if short_iso is not None and med_iso is not None:
+            break
+
+    msg = f"ECMWF 0.1° : Short={short_iso or 'En attente'} | Medium={med_iso or 'En attente'}"
+    return short_iso, med_iso, msg
+
+
 def get_operational_schedule_status() -> Dict[str, Any]:
     """
     Calcule l'état précis du calendrier opérationnel des modèles météo
@@ -217,11 +283,34 @@ def get_operational_schedule_status() -> Dict[str, Any]:
                         "eta_str": _format_eta(eta_mins)
                     }
 
+    # 3. Prochain ECMWF 0.1° attendu (~2h apres 0.25°)
+    next_ecmwf_0p1 = None
+    min_ecmwf_0p1_wait = timedelta(days=99)
+    for hour, delay in ECMWF_0P1_SCHEDULE:
+        for day_offset in [0, 1]:
+            run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
+            avail_dt = run_dt + timedelta(hours=delay)
+            if avail_dt > now_utc:
+                wait_time = avail_dt - now_utc
+                if wait_time < min_ecmwf_0p1_wait:
+                    min_ecmwf_0p1_wait = wait_time
+                    avail_local = avail_dt.replace(tzinfo=timezone.utc).astimezone()
+                    eta_mins = int(wait_time.total_seconds() / 60)
+                    next_ecmwf_0p1 = {
+                        "run": f"{hour:02d}z",
+                        "expected_local": avail_local.strftime("%H:%M"),
+                        "expected_utc": avail_dt.strftime("%H:%M UTC"),
+                        "expected_display": f"{avail_local.strftime('%H:%M')} locale ({avail_dt.strftime('%H:%M')} UTC)",
+                        "eta_minutes": eta_mins,
+                        "eta_str": _format_eta(eta_mins)
+                    }
+
     return {
         "current_time_local": now_local.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "current_time_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "next_arome": next_arome,
-        "next_ecmwf": next_ecmwf
+        "next_ecmwf": next_ecmwf,
+        "next_ecmwf_0p1": next_ecmwf_0p1
     }
 
 
@@ -279,11 +368,14 @@ def should_trigger_pipeline(state_file: Path = Path("data/.pipeline_state.json")
     local_state = get_latest_local_state(state_file)
     arome_latest, arome_ok, arome_msg = check_arome_upstream() if check_arome else (None, False, "AROME désactivé")
     ifs_latest, aifs_latest, ecmwf_msg = check_ecmwf_upstream()
+    ifs_0p1_short_latest, ifs_0p1_med_latest, ecmwf_0p1_msg = check_ecmwf_0p1_upstream()
 
     arome_is_new = (check_arome and arome_ok and is_strictly_newer_run(arome_latest, local_state.get("arome_latest_run")))
     ifs_is_new = is_strictly_newer_run(ifs_latest, local_state.get("ifs_latest_run"))
+    ifs_0p1_is_new = is_strictly_newer_run(ifs_0p1_short_latest, local_state.get("ifs_0p1_latest_run"))
+    ifs_medium_0p1_is_new = is_strictly_newer_run(ifs_0p1_med_latest, local_state.get("ifs_medium_0p1_latest_run"))
 
-    needs_trigger = arome_is_new or ifs_is_new
+    needs_trigger = arome_is_new or ifs_is_new or ifs_0p1_is_new or ifs_medium_0p1_is_new
 
     report = {
         "needs_trigger": needs_trigger,
@@ -294,7 +386,14 @@ def should_trigger_pipeline(state_file: Path = Path("data/.pipeline_state.json")
         "ifs_upstream": ifs_latest,
         "ifs_local": local_state.get("ifs_latest_run"),
         "ifs_is_new": ifs_is_new,
+        "ifs_0p1_upstream": ifs_0p1_short_latest,
+        "ifs_0p1_local": local_state.get("ifs_0p1_latest_run"),
+        "ifs_0p1_is_new": ifs_0p1_is_new,
+        "ifs_medium_0p1_upstream": ifs_0p1_med_latest,
+        "ifs_medium_0p1_local": local_state.get("ifs_medium_0p1_latest_run"),
+        "ifs_medium_0p1_is_new": ifs_medium_0p1_is_new,
         "ecmwf_status": ecmwf_msg,
+        "ecmwf_0p1_status": ecmwf_0p1_msg,
         "last_success_utc": local_state.get("last_success_utc"),
         "schedule": get_operational_schedule_status()
     }

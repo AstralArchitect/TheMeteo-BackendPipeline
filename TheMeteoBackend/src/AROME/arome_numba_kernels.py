@@ -13,6 +13,11 @@ Ce module fournit des accélérations C/SIMD/OpenMP pour :
 import numpy as np
 
 try:
+    from src.utils.rounding import round_half_up_numba
+except ImportError:
+    from utils.rounding import round_half_up_numba
+
+try:
     import numba as nb
     HAS_NUMBA = True
 except ImportError:
@@ -115,9 +120,9 @@ if HAS_NUMBA:
                     graupel_p = det_gp
                     water_p = det_wp
 
-                out_final_tp[y, x] = np.round(total_p) if total_p > 2.0 else total_p
+                out_final_tp[y, x] = round_half_up_numba(total_p) if total_p > 2.0 else total_p
                 scaled_snow = total_p * (det_sp / max(det_tp, 0.001)) if det_tp >= 0.05 else (total_p if t <= 0.0 else 0.0)
-                out_final_snow[y, x] = np.round(scaled_snow) if scaled_snow > 2.0 else scaled_snow
+                out_final_snow[y, x] = round_half_up_numba(scaled_snow) if scaled_snow > 2.0 else scaled_snow
 
                 storm_p = storm_prob_2d[y, x] if storm_prob_2d is not None else 0.0
                 if np.isnan(storm_p):
@@ -724,7 +729,7 @@ if HAS_NUMBA:
                                 q_cible = 0.5 * (q_members[mid_m - 1] + q_members[mid_m])
                                 n_med = 0.5 * (n_members[mid_m - 1] + n_members[mid_m])
 
-                            n_pluie = int(np.round(n_med))
+                            n_pluie = int(round_half_up_numba(n_med))
 
                             if q_cible >= rain_threshold and n_pluie >= 1:
                                 for i in range(ep_len):
@@ -971,19 +976,19 @@ if HAS_NUMBA:
                     graupel_p = det_gp
                     water_p = det_wp
 
-                scaled_tp = np.round(total_p) if total_p > 2.0 else total_p
+                scaled_tp = round_half_up_numba(total_p) if total_p > 2.0 else total_p
                 raw_scaled_snow = total_p * (det_sp / max(det_tp, 0.001)) if det_tp >= 0.05 else (total_p if t <= 0.0 else 0.0)
-                scaled_snow = np.round(raw_scaled_snow) if raw_scaled_snow > 2.0 else raw_scaled_snow
+                scaled_snow = round_half_up_numba(raw_scaled_snow) if raw_scaled_snow > 2.0 else raw_scaled_snow
 
                 raw_q90_p = step_q90_precip[y, x] if has_q90_p else det_tp
                 if np.isnan(raw_q90_p) or raw_q90_p < 0.0:
                     raw_q90_p = 0.0
-                final_q90_p = np.round(raw_q90_p) if raw_q90_p > 2.0 else raw_q90_p
+                final_q90_p = round_half_up_numba(raw_q90_p) if raw_q90_p > 2.0 else raw_q90_p
 
                 raw_cond_p = step_cond_precip[y, x] if has_cond_p else det_tp
                 if np.isnan(raw_cond_p) or raw_cond_p < 0.0:
                     raw_cond_p = 0.0
-                final_cond_p = np.round(raw_cond_p) if raw_cond_p > 2.0 else raw_cond_p
+                final_cond_p = round_half_up_numba(raw_cond_p) if raw_cond_p > 2.0 else raw_cond_p
 
                 storm_p = step_storm_prob[y, x] if has_storm else 0.0
                 if np.isnan(storm_p):

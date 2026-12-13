@@ -20,6 +20,11 @@ from datetime import datetime, timezone, timedelta
 from typing import Tuple, Dict, Any, List, Optional
 import numpy as np
 
+try:
+    from src.utils.rounding import round_half_up_int
+except ImportError:
+    from utils.rounding import round_half_up_int
+
 # Matplotlib
 import matplotlib.pyplot as plt
 import matplotlib.cm as cm
@@ -78,8 +83,8 @@ def load_point_surface_data_fast(
     step_to_idx = {st: idx for idx, st in enumerate(target_steps)}
     target_set = set(target_steps)
 
-    lat_idx = int(round(np.clip((90.0 - lat_target) / 0.25, 0, 720)))
-    lon_idx = int(round(np.clip((lon_target + 180.0) / 0.25, 0, 1439)))
+    lat_idx = round_half_up_int(np.clip((90.0 - lat_target) / 0.25, 0, 720))
+    lon_idx = round_half_up_int(np.clip((lon_target + 180.0) / 0.25, 0, 1439))
     pt_1d_idx = lat_idx * 1440 + lon_idx
 
     t2m_arr = np.zeros((n_steps, 50), dtype=np.float32)
