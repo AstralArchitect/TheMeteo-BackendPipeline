@@ -106,7 +106,10 @@ def load_config() -> Dict[str, Any]:
 
     hb = int(cfg.get("heartbeat_interval_sec", 300))
     cfg["heartbeat_interval_sec"] = max(MIN_HEARTBEAT_SEC, min(MAX_HEARTBEAT_SEC, hb))
-    cfg["api_url"] = str(cfg.get("api_url", "")).strip().rstrip("/")
+    raw_url = str(cfg.get("api_url", "")).strip().rstrip("/")
+    if raw_url and not raw_url.startswith(("http://", "https://")):
+        raw_url = f"https://{raw_url}"
+    cfg["api_url"] = raw_url
     cfg["ingest_api_token"] = str(cfg.get("ingest_api_token", "")).strip()
     if not cfg.get("server_id"):
         cfg["server_id"] = socket.gethostname() or "themeteo-home"
