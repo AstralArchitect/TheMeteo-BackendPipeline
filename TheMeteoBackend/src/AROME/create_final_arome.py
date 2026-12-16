@@ -513,166 +513,195 @@ def assemble_72h_matrix(
 
     # 4. Complétion dynamique des heures manquantes jusqu'à +60h via les prévisions IFS Short
     if end_latest_idx < TARGET_WINDOW_HOURS:
-        # Recherche robuste du fichier IFS Short dans les runs récents et emplacements standard
-        resolved_ifs_path = None
-        candidates = []
-        if ifs_short_npy:
-            p_ifs = Path(ifs_short_npy)
-            if p_ifs.is_file():
-                candidates.append(p_ifs)
-            elif p_ifs.is_dir():
-                run_dirs = sorted([d for d in p_ifs.iterdir() if d.is_dir() and (d / "ifs_short_term_final.npy").exists()])
-                if run_dirs:
-                    candidates.append(run_dirs[-1] / "ifs_short_term_final.npy")
-                candidates.append(p_ifs / "ifs_short_term_final.npy")
+        start_ifs_fill = max(0, end_latest_idx - 1)
+        precip_only_fields = ('total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond')
+        skip_coord_fields = ('latitude', 'longitude', 'valid_point')
+        used_ifs = False
 
-        try:
-            from src.utils.ram_storage import get_ram_base_dir
-            ram_base = get_ram_base_dir()
-            ram_ifs_dir = ram_base / "ifs_short"
-            if ram_ifs_dir.exists():
-                ram_run_dirs = sorted([d for d in ram_ifs_dir.iterdir() if d.is_dir() and (d / "ifs_short_term_final.npy").exists()])
-                if ram_run_dirs:
-                    candidates.append(ram_run_dirs[-1] / "ifs_short_term_final.npy")
-            candidates.append(ram_base / "ifs_short_term_final.npy")
-        except Exception:
-            pass
+        # Priorité 1 : Cache léger dédié data/ifs_0p1_arome_completion.npz (0.03s, zéro décompression zstd)
+        completion_cache_path = Path("data/ifs_0p1_arome_completion.npz")
+        if ifs_short_npy is not None:
+            cand_cache = Path(ifs_short_npy).parent / "ifs_0p1_arome_completion.npz"
+            if cand_cache.exists():
+                completion_cache_path = cand_cache
 
-        ifs_dir = Path("data/ifs_short")
-        if ifs_dir.exists():
-            run_dirs = sorted([d for d in ifs_dir.iterdir() if d.is_dir() and (d / "ifs_short_term_final.npy").exists()])
-            if run_dirs:
-                candidates.append(run_dirs[-1] / "ifs_short_term_final.npy")
-
-        candidates.extend([
-            Path("data/ifs_short_term_final.npy"),
-            Path("data/ifs/ifs_short_term_final.npy")
-        ])
-
-        for candidate in candidates:
+        if completion_cache_path.exists():
             try:
-                if candidate and candidate.exists() and candidate.stat().st_size > 1_000_000:
-                    resolved_ifs_path = candidate
-                    break
-            except Exception:
-                pass
+                with np.load(completion_cache_path) as zf:
+                    c_data = zf["data_3h"]
+                    c_lats = np.asarray(zf["lats"], dtype=np.float32)
+                    c_lons = np.asarray(zf["lons"], dtype=np.float32)
+                    c_ts = np.asarray(zf["step_timestamps_utc"], dtype=np.int64)
 
-        if resolved_ifs_path is not None:
-            print(f"🌐 [Horizon +{end_latest_idx-12:02d}h à +60h UTC] Complétion dynamique des {TARGET_WINDOW_HOURS - end_latest_idx} pas restants via les prévisions IFS Short ({resolved_ifs_path})...")
-            ifs_arr = np.load(resolved_ifs_path, mmap_mode='r')
-            n_ifs_steps, n_ifs_lat, n_ifs_lon = ifs_arr.shape
+                min_needed_ts = base_window_ts_utc + start_ifs_fill * 3600
+                if c_ts.size >= 2 and int(c_ts[-1]) >= min_needed_ts:
+                    print(f"🌐 [Horizon +{end_latest_idx-12:02d}h à +60h UTC] Complétion rapide via cache IFS 0.1° ({completion_cache_path})...")
+                    lats_arome = 55.4 - np.arange(n_lat, dtype=np.float32) * 0.025
+                    lons_arome = -12.0 + np.arange(n_lon, dtype=np.float32) * 0.025
+                    y_ifs = np.abs(c_lats[:, None] - lats_arome[None, :]).argmin(axis=0)
+                    x_ifs = np.abs(((c_lons[:, None] - lons_arome[None, :] + 180.0) % 360.0) - 180.0).argmin(axis=0)
 
-            lats_arome = 55.4 - np.arange(n_lat, dtype=np.float32) * 0.025
-            lons_arome = -12.0 + np.arange(n_lon, dtype=np.float32) * 0.025
+                    lin_fields = (
+                        'temperature', 'apparent_temperature', 'pressure', 'wind_gust_speed',
+                        'probability_of_precip', 'probability_of_thunderstorm',
+                        'total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond',
+                    )
+                    clip_fields = (
+                        'relative_humidity', 'total_cloud_cover',
+                        'low_cloud_cover', 'medium_cloud_cover', 'high_cloud_cover',
+                    )
 
-            ifs_grid = ifs_arr[0]
-            ifs_lats = np.asarray(ifs_grid['latitude'][:, 0], dtype=np.float32)
-            ifs_lons = (np.asarray(ifs_grid['longitude'][0, :], dtype=np.float32) + 180.0) % 360.0 - 180.0
-            y_ifs = np.abs(ifs_lats[:, None] - lats_arome[None, :]).argmin(axis=0)
-            lon_delta = np.abs((ifs_lons[:, None] - lons_arome[None, :] + 180.0) % 360.0 - 180.0)
-            x_ifs = lon_delta.argmin(axis=0)
+                    for h in range(start_ifs_fill, TARGET_WINDOW_HOURS):
+                        target_ts = base_window_ts_utc + h * 3600
+                        if target_ts <= int(c_ts[0]):
+                            i0, i1, alpha = 0, 0, 0.0
+                        elif target_ts >= int(c_ts[-1]):
+                            i0 = i1 = int(c_ts.size - 1)
+                            alpha = 0.0
+                        else:
+                            pos = int(np.searchsorted(c_ts, target_ts, side="right")) - 1
+                            i0 = max(0, min(pos, int(c_ts.size - 2)))
+                            i1 = i0 + 1
+                            span = float(c_ts[i1] - c_ts[i0])
+                            alpha = float(target_ts - c_ts[i0]) / span if span > 0 else 0.0
 
-            # Lecture des métadonnées du run IFS si disponibles pour calage temporel précis
-            ifs_meta_path = resolved_ifs_path.parent / "ifs_short_metadata.json"
-            ifs_run_hour = 0
-            if ifs_meta_path.exists():
+                        p0 = c_data[i0][y_ifs[:, None], x_ifs[None, :]]
+                        if alpha == 0.0 or i0 == i1:
+                            fields_to_copy = precip_only_fields if h == end_latest_idx - 1 else mat_72.dtype.names
+                            for field in fields_to_copy:
+                                if field in p0.dtype.names and field not in skip_coord_fields:
+                                    mat_72[field][:, :, h] = p0[field]
+                            continue
+
+                        p1 = c_data[i1][y_ifs[:, None], x_ifs[None, :]]
+                        w0, w1 = 1.0 - alpha, alpha
+                        if h == end_latest_idx - 1:
+                            for field in precip_only_fields:
+                                if field in p0.dtype.names and field in mat_72.dtype.names:
+                                    mat_72[field][:, :, h] = w0 * p0[field] + w1 * p1[field]
+                            continue
+
+                        for field in lin_fields:
+                            if field in p0.dtype.names and field in mat_72.dtype.names:
+                                mat_72[field][:, :, h] = w0 * p0[field] + w1 * p1[field]
+                        for field in clip_fields:
+                            if field in p0.dtype.names and field in mat_72.dtype.names:
+                                mat_72[field][:, :, h] = np.clip(w0 * p0[field] + w1 * p1[field], 0.0, 100.0)
+
+                        ws0 = np.maximum(0.0, p0['wind_speed'])
+                        ws1 = np.maximum(0.0, p1['wind_speed'])
+                        rad0 = np.deg2rad(p0['wind_direction'])
+                        rad1 = np.deg2rad(p1['wind_direction'])
+                        u = w0 * (-ws0 * np.sin(rad0)) + w1 * (-ws1 * np.sin(rad1))
+                        v = w0 * (-ws0 * np.cos(rad0)) + w1 * (-ws1 * np.cos(rad1))
+                        mat_72['wind_speed'][:, :, h] = np.hypot(u, v)
+                        mat_72['wind_direction'][:, :, h] = (np.rad2deg(np.arctan2(-u, -v)) + 360.0) % 360.0
+
+                        wmo_src = p0 if alpha < 0.5 else p1
+                        wmo_interp = wmo_src['wmo_int'].copy()
+                        is_fog = (wmo_interp == 45) | (wmo_interp == 48)
+                        if np.any(is_fog):
+                            wmo_interp[is_fog] = np.where(mat_72['temperature'][:, :, h][is_fog] <= 0.0, 48, 45)
+                        mat_72['wmo_int'][:, :, h] = wmo_interp
+
+                    used_ifs = True
+            except Exception as e:
+                print(f"⚠️ [Cache IFS 0.1°] Erreur lecture {completion_cache_path} ({e}), bascule vers repli...", flush=True)
+
+        # Priorité 2 : Fichier ifs_short_term_final.npy explicite si présent
+        if not used_ifs:
+            resolved_ifs_path = None
+            candidates = []
+            if ifs_short_npy:
+                p_ifs = Path(ifs_short_npy)
+                if p_ifs.is_file():
+                    candidates.append(p_ifs)
+                elif p_ifs.is_dir():
+                    run_dirs = sorted([d for d in p_ifs.iterdir() if d.is_dir() and (d / "ifs_short_term_final.npy").exists()])
+                    if run_dirs:
+                        candidates.append(run_dirs[-1] / "ifs_short_term_final.npy")
+                    candidates.append(p_ifs / "ifs_short_term_final.npy")
+
+            for candidate in candidates:
                 try:
-                    with open(ifs_meta_path, "r", encoding="utf-8") as f_meta:
-                        m_data = json.load(f_meta)
-                        if "runtime" in m_data:
-                            ifs_dt = datetime.fromisoformat(m_data["runtime"].replace("Z", "+00:00"))
-                            ifs_run_hour = ifs_dt.hour
+                    if candidate and candidate.exists() and candidate.stat().st_size > 1_000_000:
+                        resolved_ifs_path = candidate
+                        break
                 except Exception:
                     pass
 
-            # Complétion des pas restants via IFS Short (y compris le dernier pas de pluie AROME end_latest_idx - 1)
-            start_ifs_fill = max(0, end_latest_idx - 1)
-            for h in range(start_ifs_fill, TARGET_WINDOW_HOURS):
-                forecast_h = (h - 12) - ifs_run_hour
-                if n_ifs_steps == TARGET_WINDOW_HOURS:
-                    ifs_step_idx = h
-                else:
-                    ifs_step_idx = min(n_ifs_steps - 1, max(0, forecast_h // 3))
+            if resolved_ifs_path is not None:
+                print(f"🌐 [Horizon +{end_latest_idx-12:02d}h à +60h UTC] Complétion dynamique des {TARGET_WINDOW_HOURS - end_latest_idx} pas restants via IFS Short ({resolved_ifs_path})...")
+                ifs_arr = np.load(resolved_ifs_path, mmap_mode='r')
+                n_ifs_steps = ifs_arr.shape[0]
+                lats_arome = 55.4 - np.arange(n_lat, dtype=np.float32) * 0.025
+                lons_arome = -12.0 + np.arange(n_lon, dtype=np.float32) * 0.025
+                ifs_grid = ifs_arr[0]
+                ifs_lats = np.asarray(ifs_grid['latitude'][:, 0], dtype=np.float32)
+                ifs_lons = (np.asarray(ifs_grid['longitude'][0, :], dtype=np.float32) + 180.0) % 360.0 - 180.0
+                y_ifs = np.abs(ifs_lats[:, None] - lats_arome[None, :]).argmin(axis=0)
+                x_ifs = np.abs((ifs_lons[:, None] - lons_arome[None, :] + 180.0) % 360.0 - 180.0).argmin(axis=0)
 
-                ifs_slice = ifs_arr[ifs_step_idx, y_ifs[:, None], x_ifs[None, :]]
-                if h == end_latest_idx - 1:
-                    # Pour le dernier pas AROME, on complète les champs de précipitation depuis IFS
-                    for field in ['total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond']:
-                        if field in ifs_slice.dtype.names and field in mat_72.dtype.names:
-                            mat_72[field][:, :, h] = ifs_slice[field]
-                else:
-                    for field in mat_72.dtype.names:
-                        if field in ifs_slice.dtype.names and field not in ['latitude', 'longitude', 'valid_point']:
-                            mat_72[field][:, :, h] = ifs_slice[field]
+                ifs_meta_path = resolved_ifs_path.parent / "ifs_short_metadata.json"
+                ifs_run_hour = 0
+                if ifs_meta_path.exists():
+                    try:
+                        with open(ifs_meta_path, "r", encoding="utf-8") as f_meta:
+                            m_data = json.load(f_meta)
+                            if "runtime" in m_data:
+                                ifs_run_hour = datetime.fromisoformat(m_data["runtime"].replace("Z", "+00:00")).hour
+                    except Exception:
+                        pass
 
-        else:
-            # Repli de secours : extraction depuis l'archive d'historique IFS Short 0.1° (ou 0.25° legacy)
-            used_archive = False
+                for h in range(start_ifs_fill, TARGET_WINDOW_HOURS):
+                    forecast_h = (h - 12) - ifs_run_hour
+                    ifs_step_idx = h if n_ifs_steps == TARGET_WINDOW_HOURS else min(n_ifs_steps - 1, max(0, forecast_h // 3))
+                    ifs_slice = ifs_arr[ifs_step_idx, y_ifs[:, None], x_ifs[None, :]]
+                    fields_to_copy = precip_only_fields if h == end_latest_idx - 1 else mat_72.dtype.names
+                    for field in fields_to_copy:
+                        if field in ifs_slice.dtype.names and field not in skip_coord_fields:
+                            mat_72[field][:, :, h] = ifs_slice[field]
+                used_ifs = True
+
+        # Priorité 3 : Repli archive compressée ifs_short_0p1 (corrigé via ts_to_idx + vectorisation)
+        if not used_ifs:
             try:
-                hist_ifs01, _, hist_ifs01_tmp = load_short_term_history("ifs_short_0p1", cutoff_ts=base_window_ts_utc)
-                if hist_ifs01 is not None and hist_ifs01.shape[0] == TARGET_WINDOW_HOURS:
-                    from src.utils.variable_mesh_0p1 import load_or_build_variable_mesh_0p1, lookup_point_index
+                hist_ifs01, ts_ifs01, hist_ifs01_tmp = load_short_term_history("ifs_short_0p1", cutoff_ts=base_window_ts_utc)
+                if hist_ifs01 is not None and ts_ifs01:
+                    from src.utils.variable_mesh_0p1 import load_or_build_variable_mesh_0p1, build_grid_to_0p1_index_map
                     mesh = load_or_build_variable_mesh_0p1()
                     if hist_ifs01.shape[1] == int(mesh["active_indices"].size):
-                        print(f"🌐 [Horizon +{end_latest_idx-12:02d}h à +60h UTC] Complétion via l'historique IFS Short 0.1° (archive compressée)...")
                         lats_arome = 55.4 - np.arange(n_lat, dtype=np.float32) * 0.025
                         lons_arome = -12.0 + np.arange(n_lon, dtype=np.float32) * 0.025
-                        tile_mask, tile_offsets = mesh["tile_mask"], mesh["tile_offsets"]
-                        idx_arome = np.empty((n_lat, n_lon), dtype=np.int32)
-                        for y_a in range(n_lat):
-                            la = float(lats_arome[y_a])
-                            for x_a in range(n_lon):
-                                idx_arome[y_a, x_a], _, _, _ = lookup_point_index(la, float(lons_arome[x_a]), tile_mask, tile_offsets)
-                        start_ifs_fill = max(0, end_latest_idx - 1)
+                        idx_arome = build_grid_to_0p1_index_map(mesh["tile_mask"], mesh["tile_offsets"], lats_arome, lons_arome)
+                        max_avail_ts = max(ts_ifs01.keys())
+                        fallback_idx = ts_ifs01[max_avail_ts]
+                        filled_cnt = 0
                         for h in range(start_ifs_fill, TARGET_WINDOW_HOURS):
-                            ifs_slice = hist_ifs01[h, idx_arome, 0]
-                            if h == end_latest_idx - 1:
-                                for field in ['total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond']:
-                                    if field in ifs_slice.dtype.names and field in mat_72.dtype.names:
-                                        mat_72[field][:, :, h] = ifs_slice[field]
+                            target_ts = base_window_ts_utc + h * 3600
+                            src_idx = ts_ifs01.get(target_ts)
+                            if src_idx is not None:
+                                filled_cnt += 1
                             else:
-                                for field in mat_72.dtype.names:
-                                    if field in ifs_slice.dtype.names and field not in ['latitude', 'longitude', 'valid_point']:
-                                        mat_72[field][:, :, h] = ifs_slice[field]
-                        used_archive = True
+                                src_idx = fallback_idx
+                            ifs_slice = hist_ifs01[src_idx, idx_arome, 0]
+                            fields_to_copy = precip_only_fields if h == end_latest_idx - 1 else mat_72.dtype.names
+                            for field in fields_to_copy:
+                                if field in ifs_slice.dtype.names and field not in skip_coord_fields:
+                                    mat_72[field][:, :, h] = ifs_slice[field]
+                        if filled_cnt > 0:
+                            print(f"🌐 [Horizon +{end_latest_idx-12:02d}h à +60h UTC] Complétion via l'historique IFS Short 0.1° ({filled_cnt} pas exacts)...")
+                            used_ifs = True
                 if hist_ifs01_tmp is not None:
                     cleanup_history_temp_dir(hist_ifs01_tmp)
             except Exception:
                 pass
 
-            if not used_archive:
-                try:
-                    hist_ifs, _, hist_ifs_tmp = load_short_term_history("ifs_short", cutoff_ts=base_window_ts_utc)
-                    if hist_ifs is not None and hist_ifs.shape[0] == TARGET_WINDOW_HOURS:
-                        print(f"🌐 [Horizon +{end_latest_idx-12:02d}h à +60h UTC] Complétion via l'historique IFS Short (archive compressée)...")
-                        lats_arome = 55.4 - np.arange(n_lat, dtype=np.float32) * 0.025
-                        lons_arome = -12.0 + np.arange(n_lon, dtype=np.float32) * 0.025
-                        hist_lats = np.linspace(90.0, -90.0, hist_ifs.shape[1], dtype=np.float32)
-                        hist_lons = np.linspace(-180.0, 180.0, hist_ifs.shape[2], endpoint=False, dtype=np.float32)
-                        y_ifs = np.abs(hist_lats[:, None] - lats_arome[None, :]).argmin(axis=0)
-                        lon_delta = np.abs((hist_lons[:, None] - lons_arome[None, :] + 180.0) % 360.0 - 180.0)
-                        x_ifs = lon_delta.argmin(axis=0)
-                        start_ifs_fill = max(0, end_latest_idx - 1)
-                        for h in range(start_ifs_fill, TARGET_WINDOW_HOURS):
-                            ifs_slice = hist_ifs[h, y_ifs[:, None], x_ifs[None, :]]
-                            if h == end_latest_idx - 1:
-                                for field in ['total_precipitation', 'snow_precipitation', 'precipitation_q90', 'precipitation_cond']:
-                                    if field in ifs_slice.dtype.names and field in mat_72.dtype.names:
-                                        mat_72[field][:, :, h] = ifs_slice[field]
-                            else:
-                                for field in mat_72.dtype.names:
-                                    if field in ifs_slice.dtype.names and field not in ['latitude', 'longitude', 'valid_point']:
-                                        mat_72[field][:, :, h] = ifs_slice[field]
-                        cleanup_history_temp_dir(hist_ifs_tmp)
-                        used_archive = True
-                except Exception:
-                    pass
-
-            if not used_archive:
-                print(f"⚠️ [Horizon +{end_latest_idx-12:02d}h à +60h UTC] IFS Short introuvable dans data/ : prolongation de la dernière échéance AROME ({end_latest_idx-1-12}h).")
-                last_slice = mat_72[:, :, end_latest_idx - 1]
-                for h in range(end_latest_idx, TARGET_WINDOW_HOURS):
-                    mat_72[:, :, h] = last_slice
+        if not used_ifs:
+            print(f"⚠️ [Horizon +{end_latest_idx-12:02d}h à +60h UTC] IFS Short introuvable dans data/ : prolongation de la dernière échéance AROME ({end_latest_idx-1-12}h).")
+            last_slice = mat_72[:, :, end_latest_idx - 1]
+            for h in range(end_latest_idx, TARGET_WINDOW_HOURS):
+                mat_72[:, :, h] = last_slice
 
     # 5. Nettoyage et interpolation temporelle des nuages et du vent sur le domaine AROME (0..end_latest_idx-1)
     valid_mask = mat_72['valid_point'][:, :, 0]

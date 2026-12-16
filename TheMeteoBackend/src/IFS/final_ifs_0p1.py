@@ -47,6 +47,7 @@ from src.utils.short_term_history import (
 )
 from src.utils.variable_mesh_0p1 import (
     build_0p25_to_0p1_index_map,
+    build_grid_to_0p1_index_map,
     build_metadata_mesh_descriptor,
     load_or_build_variable_mesh_0p1,
     lookup_point_index,
@@ -240,6 +241,67 @@ def downscale_ifs_short_0p1_to_0p25(
     }
 
 
+def save_ifs_0p1_arome_completion_cache(
+    raw_3h: np.ndarray,
+    steps: List[int],
+    run_dt: datetime,
+    data_dir: Path,
+    use_variable_mesh: bool = True,
+) -> Path:
+    """
+    Sauvegarde un cache non compresse (~86 Mo) du domaine AROME (55.4..37.5N, -12.0..16.0E)
+    depuis data_3h.npy pour completer instantanement la fin d'AROME jusqu'a +60h UTC.
+    """
+    t0 = time.perf_counter()
+    data_dir = Path(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    out_path = data_dir / "ifs_0p1_arome_completion.npz"
+
+    lats = np.round(55.4 - np.arange(180, dtype=np.float64) * 0.1, 2)
+    lons = np.round(-12.0 + np.arange(281, dtype=np.float64) * 0.1, 2)
+
+    if use_variable_mesh:
+        mesh = load_or_build_variable_mesh_0p1()
+        idx_2d = build_grid_to_0p1_index_map(
+            mesh["tile_mask"], mesh["tile_offsets"], lats_1d=lats, lons_1d=lons
+        )
+        crop_3h = np.ascontiguousarray(raw_3h[:, idx_2d])
+    else:
+        y_idx = np.clip(np.round((90.0 - lats) * 10.0).astype(np.int32), 0, 1800)
+        x_idx = np.mod(np.round((lons + 180.0) * 10.0).astype(np.int32), 3600)
+        flat_idx = (y_idx[:, None] * 3600 + x_idx[None, :])
+        crop_3h = np.ascontiguousarray(raw_3h[:, flat_idx])
+
+    step_timestamps_utc = np.array(
+        [int(run_dt.timestamp()) + int(s) * 3600 for s in steps], dtype=np.int64
+    )
+
+    tmp_path = out_path.with_name(f".{out_path.stem}.tmp.{os.getpid()}.npz")
+    try:
+        np.savez(
+            tmp_path,
+            data_3h=crop_3h,
+            lats=lats.astype(np.float32),
+            lons=lons.astype(np.float32),
+            step_timestamps_utc=step_timestamps_utc,
+        )
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+
+    dt_s = time.perf_counter() - t0
+    sz_mb = out_path.stat().st_size / (1024 * 1024)
+    print(
+        f"  ✓ Cache completion AROME exporte ({sz_mb:.1f} Mo) en {dt_s:.2f}s -> {out_path}",
+        flush=True,
+    )
+    return out_path
+
+
 def create_final_ifs_0p1_bin(
     parsed_root: Optional[Path] = None,
     output_bin: Optional[Path] = None,
@@ -429,6 +491,17 @@ def create_final_ifs_0p1_bin(
         f"    - Serialisation C      : {t_ser_wall_s:6.2f}s ({100.0 * t_ser_wall_s / max(1e-6, stream_s):4.1f}%) [C pur: {t_ser_c_ms / 1000.0:.2f}s]\n"
         f"    - Ecriture .bin + flush: {t_write_s:6.2f}s ({100.0 * t_write_s / max(1e-6, stream_s):4.1f}%)"
     )
+
+    try:
+        save_ifs_0p1_arome_completion_cache(
+            raw_3h=raw_3h,
+            steps=steps,
+            run_dt=run_dt,
+            data_dir=data_dir,
+            use_variable_mesh=use_variable_mesh,
+        )
+    except Exception as e:
+        print(f"  ⚠️ Echec export cache completion AROME (non bloquant) : {e}", flush=True)
 
     del chunk_72, chunk_bin, raw_3h
     gc.collect()

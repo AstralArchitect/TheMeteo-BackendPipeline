@@ -63,6 +63,15 @@ else
     sudo systemctl daemon-reload 2>/dev/null || true
 fi
 
+# 4. Désinstallation de themeteo-telemetry
+if [ -f "$ROOT_DIR/themeteo-telemetry/uninstall.sh" ]; then
+    echo ""
+    echo "------------------------------------------------------------------------------"
+    echo "📡 4/4 Désinstallation de themeteo-telemetry..."
+    echo "------------------------------------------------------------------------------"
+    bash "$ROOT_DIR/themeteo-telemetry/uninstall.sh"
+fi
+
 echo ""
 echo "=============================================================================="
 echo "✅ TOUS LES SERVICES THEMETEO ONT ÉTÉ DÉSINSTALLÉS AVEC SUCCÈS !"

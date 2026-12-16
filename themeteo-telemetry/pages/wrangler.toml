@@ -1,0 +1,16 @@
+name = "themeteo-dashboard"
+pages_build_output_dir = "public"
+compatibility_date = "2025-01-01"
+
+[vars]
+WORKER_API_URL = "https://themeteo-telemetry-api.matthieu-jlp-poncet.workers.dev"
+
+# Secrets à configurer dans Cloudflare Dashboard -> Pages -> themeteo-dashboard -> Settings -> Variables and Secrets :
+# - READ_API_TOKEN        : (Secret) identique au READ_API_TOKEN du Worker
+# - CF_ACCESS_TEAM_DOMAIN : (Optionnel, dans [vars]) ex: "mon-equipe.cloudflareaccess.com"
+# - CF_ACCESS_AUD         : (Optionnel, dans [vars]) Application Audience (AUD) Tag de Cloudflare Access
+#
+# Optionnel : Service Binding direct vers le Worker (évite WORKER_API_URL) :
+# [[services]]
+# binding = "TELEMETRY_WORKER"
+# service = "themeteo-telemetry-api"

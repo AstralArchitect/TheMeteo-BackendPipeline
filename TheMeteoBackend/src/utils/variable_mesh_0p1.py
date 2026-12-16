@@ -419,30 +419,30 @@ def lookup_point_index(
     return base_off + local_idx, grid_lat, grid_lon, is_hr
 
 
-def build_0p25_to_0p1_index_map(
+def build_grid_to_0p1_index_map(
     tile_mask: np.ndarray,
     tile_offsets: np.ndarray,
-    n_lat: int = 721,
-    n_lon: int = 1440,
+    lats_1d: np.ndarray,
+    lons_1d: np.ndarray,
 ) -> np.ndarray:
     """
-    Construit en NumPy vectorise la table de correspondance (n_lat * n_lon,) -> point_index 0.1°
-    identique bit a bit a `lookup_point_index(90 - 0.25*y, -180 + 0.25*x)`.
+    Construit en NumPy vectorise la table de correspondance (len(lats_1d), len(lons_1d)) -> point_index 0.1°
+    identique bit a bit a `lookup_point_index(lat, lon)` sur toute grille reguliere lat/lon.
     """
-    lats_1d = np.clip(90.0 - np.arange(n_lat, dtype=np.float64) * 0.25, -89.99, 89.99)
-    lons_1d = ((np.arange(n_lon, dtype=np.float64) * 0.25) % 360.0) - 180.0
+    lats_c = np.clip(np.asarray(lats_1d, dtype=np.float64), -89.99, 89.99)
+    lons_w = ((np.asarray(lons_1d, dtype=np.float64) + 180.0) % 360.0) - 180.0
 
-    gy_1d = np.clip(round_half_up((90.0 - lats_1d) * 10.0).astype(np.int32), 0, N_TILES_Y * 10 - 1)
-    gx_1d = (round_half_up((lons_1d + 180.0) * 10.0).astype(np.int32)) % (N_TILES_X * 10)
+    gy_1d = np.clip(round_half_up((90.0 - lats_c) * 10.0).astype(np.int32), 0, N_TILES_Y * 10 - 1)
+    gx_1d = (round_half_up((lons_w + 180.0) * 10.0).astype(np.int32)) % (N_TILES_X * 10)
     ty_hr_1d = gy_1d // 10
     tx_hr_1d = gx_1d // 10
     dy_hr_1d = gy_1d % 10
     dx_hr_1d = gx_1d % 10
 
-    ty_1d = np.clip(np.floor(90.0 - lats_1d).astype(np.int32), 0, N_TILES_Y - 1)
-    tx_1d = np.clip(np.floor(lons_1d + 180.0).astype(np.int32), 0, N_TILES_X - 1)
-    lat_in_1d = (90.0 - lats_1d) - ty_1d
-    lon_in_1d = (lons_1d + 180.0) - tx_1d
+    ty_1d = np.clip(np.floor(90.0 - lats_c).astype(np.int32), 0, N_TILES_Y - 1)
+    tx_1d = np.clip(np.floor(lons_w + 180.0).astype(np.int32), 0, N_TILES_X - 1)
+    lat_in_1d = (90.0 - lats_c) - ty_1d
+    lon_in_1d = (lons_w + 180.0) - tx_1d
 
     dy_fb_1d = np.clip(round_half_up(lat_in_1d * 10.0).astype(np.int32), 0, 9)
     dx_fb_1d = np.clip(round_half_up(lon_in_1d * 10.0).astype(np.int32), 0, 9)
@@ -459,7 +459,25 @@ def build_0p25_to_0p1_index_map(
     idx_lr_fb = off_fb + (iy_lr_1d[:, None] * 2 + ix_lr_1d[None, :])
 
     idx_map = np.where(is_hr_rounded, idx_rounded, np.where(is_hr_fb, idx_hr_fb, idx_lr_fb))
-    return np.ascontiguousarray(idx_map.ravel(), dtype=np.int32)
+    return np.ascontiguousarray(idx_map, dtype=np.int32)
+
+
+def build_0p25_to_0p1_index_map(
+    tile_mask: np.ndarray,
+    tile_offsets: np.ndarray,
+    n_lat: int = 721,
+    n_lon: int = 1440,
+) -> np.ndarray:
+    """
+    Construit en NumPy vectorise la table de correspondance (n_lat * n_lon,) -> point_index 0.1°
+    identique bit a bit a `lookup_point_index(90 - 0.25*y, -180 + 0.25*x)`.
+    """
+    lats_1d = np.clip(90.0 - np.arange(n_lat, dtype=np.float64) * 0.25, -89.99, 89.99)
+    lons_1d = ((np.arange(n_lon, dtype=np.float64) * 0.25) % 360.0) - 180.0
+    return np.ascontiguousarray(
+        build_grid_to_0p1_index_map(tile_mask, tile_offsets, lats_1d, lons_1d).ravel(),
+        dtype=np.int32,
+    )
 
 
 DEFAULT_LOOKUP_PROGRAM = "; ".join([

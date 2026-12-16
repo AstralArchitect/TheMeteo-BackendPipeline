@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""
+CLI Tool: themeteo-telemetry
+Affiche l'état en direct du collecteur ou force un push manuel vers Cloudflare Worker.
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+# Résoudre les liens symboliques pour retrouver le dossier source
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from telemetry_daemon import collect_snapshot, load_config, push_event  # noqa: E402
+
+
+def _fmt_duration(sec: float) -> str:
+    sec = max(0, int(sec))
+    h = sec // 3600
+    m = (sec % 3600) // 60
+    s = sec % 60
+    if h > 0:
+        return f"{h}h {m:02d}m"
+    if m > 0:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def print_status(as_json: bool = False) -> int:
+    cfg = load_config()
+    snap = collect_snapshot(cfg=cfg, event_type="cli_status", sample_sec=0.25)
+    if as_json:
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
+        return 0
+
+    hw = snap["hardware"]
+    slp = snap["sleep"]
+    wx = snap["weather"]
+    net = hw.get("network", {})
+
+    print("==============================================================================")
+    print(f"📡 THEMETEO TELEMETRY — {snap['server_id']} ({snap['status']})")
+    print("==============================================================================")
+    print(f"🌐 Endpoint Worker : {cfg['api_url'] or '(non configuré dans telemetry.conf)'}")
+    print(f"⏱️  Cadence éveil   : {cfg['heartbeat_interval_sec']}s | Uptime : {_fmt_duration(snap.get('uptime_sec') or 0)}")
+    print(f"🧠 CPU             : {hw.get('cpu_percent')}% | Load : {hw.get('load_1m')} | Freq : {hw.get('cpu_freq_avg_ghz')} GHz")
+    print(f"⚡ Énergie / TDP   : {hw.get('power_limit_w')} W / {hw.get('hw_max_power_w')} W | Temp CPU : {hw.get('cpu_temp_c')} °C")
+    print(f"💾 RAM & tmpfs     : {hw.get('ram_used_gb')}/{hw.get('ram_total_gb')} Go ({hw.get('ram_percent')}%) | tmpfs : {hw.get('tmpfs_themeteo_mb')} Mo")
+    print(f"🔌 Réseau          : {net.get('interface')} ({net.get('operstate')})")
+    print(f"🌙 RTCWake         : {slp.get('sleep_hw_label') or 'N/A'} | Blocage : {slp.get('block_reason') or 'Aucun'}")
+    if slp.get("planned_wake_utc"):
+        print(f"⏰ Prochain réveil : {slp.get('planned_wake_utc')} ({slp.get('next_run_label') or '-'})")
+    print("------------------------------------------------------------------------------")
+    for k, m in (wx.get("models") or {}).items():
+        print(f"  • {m.get('label', k):<32} : run={m.get('latest_run') or 'N/A'}")
+    print("==============================================================================")
+    return 0
+
+
+def cmd_push() -> int:
+    cfg = load_config()
+    if not cfg["api_url"] or not cfg["ingest_api_token"]:
+        print("❌ Erreur : api_url et ingest_api_token doivent être renseignés dans telemetry.conf", file=sys.stderr)
+        return 1
+    print(f"📡 Envoi d'un snapshot manuel vers {cfg['api_url']}/api/ingest ...")
+    ok, msg = push_event(event_type="manual", timeout_sec=cfg["http_timeout_sec"])
+    if ok:
+        print(f"✅ Succès : {msg}")
+        return 0
+    print(f"❌ Échec : {msg}", file=sys.stderr)
+    return 1
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="TheMeteo Telemetry CLI")
+    sub = parser.add_subparsers(dest="command")
+
+    p_status = sub.add_parser("status", help="Afficher le snapshot collecté localement")
+    p_status.add_argument("--json", action="store_true", help="Sortie JSON brute")
+
+    sub.add_parser("push", help="Forcer un envoi immédiat vers le Worker Cloudflare")
+
+    parser.add_argument("--json", action="store_true", help="Sortie JSON brute (raccourci pour status --json)")
+
+    args = parser.parse_args()
+    if args.command == "push":
+        sys.exit(cmd_push())
+    else:
+        sys.exit(print_status(as_json=getattr(args, "json", False)))
+
+
+if __name__ == "__main__":
+    main()

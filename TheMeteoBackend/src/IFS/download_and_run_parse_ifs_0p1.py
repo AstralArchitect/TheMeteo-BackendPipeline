@@ -28,21 +28,19 @@ from src.utils.ram_storage import get_ram_path
 from src.utils.variable_mesh_0p1 import load_or_build_variable_mesh_0p1
 
 
-def download_and_parse_ifs_0p1(
+def parse_ifs_0p1_downloaded(
+    ymd: str,
+    run_hour: int,
+    dl_results: Dict[int, Dict[str, Any]],
+    dl_summary: Dict[str, Any],
     output_root: Optional[Path] = None,
-    source: str = "google",
-    date_arg: Optional[str] = None,
-    time_arg: Optional[int] = None,
-    max_step: int = 0,
-    threads: int = 8,
     c_threads: int = 0,
     use_variable_mesh: bool = True,
     keep_grib: bool = False,
-    force_download: bool = False,
 ) -> Path:
     """
-    Telecharge le run IFS 0.1° Court Terme et le parse en C directement dans tmpfs.
-    Retourne le chemin du dossier de run cree (<output_root>/<YYYYMMDD_HHz>).
+    Parse en C les fichiers GRIB2 IFS 0.1° deja telecharges vers data_3h.npy + metadata.json,
+    puis purge les GRIB bruts en RAM. Retourne le dossier du run (<output_root>/<YYYYMMDD_HHz>).
     """
     t_total_0 = time.perf_counter()
 
@@ -51,20 +49,8 @@ def download_and_parse_ifs_0p1(
     output_root = Path(output_root)
     output_root.mkdir(parents=True, exist_ok=True)
 
-    grib_cache_root = get_ram_path("_tmp_ifs_0p1_grib")
-
-    # 1. Telechargement multi-miroirs 0p1
-    ymd, run_hour, dl_results, dl_summary = download_ifs_short_0p1_all(
-        cache_root=grib_cache_root,
-        source=source,
-        date_arg=date_arg,
-        time_arg=time_arg,
-        max_step_override=max_step,
-        threads=threads,
-        force_download=force_download,
-    )
     steps: List[int] = dl_summary["steps"]
-    grib_run_dir: Path = dl_summary["cache_dir"]
+    grib_run_dir: Path = Path(dl_summary["cache_dir"])
 
     # 2. Masque maillage variable (terres + iles en 0.1° / oceans en 0.5°) ou grille complete 0.1°
     active_indices: Optional[np.ndarray] = None
@@ -168,6 +154,46 @@ def download_and_parse_ifs_0p1(
         f"(DL: {dl_summary['dl_wall_s']:.2f}s | Parse C: {parse_wall_s:.2f}s) -> {npy_path}"
     )
     return run_out_dir
+
+
+def download_and_parse_ifs_0p1(
+    output_root: Optional[Path] = None,
+    source: str = "google",
+    date_arg: Optional[str] = None,
+    time_arg: Optional[int] = None,
+    max_step: int = 0,
+    threads: int = 8,
+    c_threads: int = 0,
+    use_variable_mesh: bool = True,
+    keep_grib: bool = False,
+    force_download: bool = False,
+) -> Path:
+    """
+    Telecharge le run IFS 0.1° Court Terme et le parse en C directement dans tmpfs.
+    Retourne le chemin du dossier de run cree (<output_root>/<YYYYMMDD_HHz>).
+    """
+    grib_cache_root = get_ram_path("_tmp_ifs_0p1_grib")
+
+    # 1. Telechargement multi-miroirs 0p1
+    ymd, run_hour, dl_results, dl_summary = download_ifs_short_0p1_all(
+        cache_root=grib_cache_root,
+        source=source,
+        date_arg=date_arg,
+        time_arg=time_arg,
+        max_step_override=max_step,
+        threads=threads,
+        force_download=force_download,
+    )
+    return parse_ifs_0p1_downloaded(
+        ymd=ymd,
+        run_hour=run_hour,
+        dl_results=dl_results,
+        dl_summary=dl_summary,
+        output_root=output_root,
+        c_threads=c_threads,
+        use_variable_mesh=use_variable_mesh,
+        keep_grib=keep_grib,
+    )
 
 
 def main() -> int:

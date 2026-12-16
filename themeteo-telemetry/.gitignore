@@ -1,0 +1,8 @@
+telemetry.conf
+status.json
+outbox.json
+__pycache__/
+*.pyc
+.wrangler/
+.dev.vars
+node_modules/

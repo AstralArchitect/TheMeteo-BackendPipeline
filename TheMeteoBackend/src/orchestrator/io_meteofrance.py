@@ -1,0 +1,116 @@
+"""Corps 1 — Téléchargement Météo-France (AROME S3 OVH + PE-AROME WCS)."""
+
+import logging
+import os
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from src.orchestrator.config import PipelineConfig
+from src.orchestrator.state import StateStore
+
+
+@dataclass
+class AromeDownloadResult:
+    skipped: bool = False
+    skip_reason: str = ""
+    target_run: Optional[str] = None
+    raw_dir: Optional[Path] = None
+
+
+def download_arome(
+    cfg: PipelineConfig,
+    state: StateStore,
+    stop_event: threading.Event,
+    logger: Optional[logging.Logger] = None,
+) -> AromeDownloadResult:
+    """
+    Sonde le dernier run AROME S3 complet, vérifie s'il est plus récent que l'état local,
+    puis télécharge le déterministe SP1/SP2 et l'ensemble PE-AROME en RAM tmpfs.
+    """
+    from src.download_scripts.download_arome import (
+        PEARO_MAX_HOURS,
+        detect_latest_deterministic_s3_run,
+        download_deterministic_sp1,
+        download_pearo_ensemble_precip,
+        resolve_api_key,
+    )
+    from src.watcher.upstream_checker import is_strictly_newer_run
+
+    if stop_event.is_set():
+        return AromeDownloadResult(skipped=True, skip_reason="Arrêt demandé.")
+
+    det_run, det_runs_list = detect_latest_deterministic_s3_run(logger=logger)
+    target_run = det_run
+    if cfg.run_time is not None:
+        t_str = str(cfg.run_time).lower().strip().rstrip("z")
+        if "t" in t_str:
+            target_run = str(cfg.run_time).replace(".", ":")
+        elif t_str.isdigit():
+            run_h = int(t_str)
+            matching = [r for r in det_runs_list if f"T{run_h:02d}:" in r]
+            target_run = (
+                matching[-1]
+                if matching
+                else f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}T{run_h:02d}:00:00Z"
+            )
+        else:
+            matching = [r for r in det_runs_list if t_str in r.lower()]
+            target_run = matching[-1] if matching else str(cfg.run_time)
+
+    latest_arome_local = state.get().get("arome_latest_run")
+    if not cfg.force and latest_arome_local and not is_strictly_newer_run(target_run, latest_arome_local):
+        return AromeDownloadResult(
+            skipped=True,
+            skip_reason=f"Le run détecté ({target_run}) a DÉJÀ été traité et validé localement ({latest_arome_local}). Skip.",
+        )
+
+    run_dt = datetime.strptime(target_run.replace(".", ":"), "%Y-%m-%dT%H:%M:%SZ")
+    run_hour = run_dt.hour
+    if run_hour in (6, 18):
+        arome_phys_max = 42
+    elif run_hour == 12:
+        arome_phys_max = 48
+    else:
+        arome_phys_max = 51
+
+    eff_max_hours = min(arome_phys_max, max(1, 51 - run_hour))
+    raw_dir = cfg.ram_arome_dir / "raw"
+
+    t0 = time.time()
+    print("\n" + "=" * 70, flush=True)
+    print("⚡ [Météo-France] Téléchargement AROME S3 OVH + PE-AROME vers RAM...", flush=True)
+    print("=" * 70, flush=True)
+
+    download_deterministic_sp1(
+        output_dir=str(raw_dir),
+        target_run=target_run,
+        max_hours=eff_max_hours,
+        concurrency=cfg.threads,
+        logger=logger,
+    )
+    if stop_event.is_set():
+        return AromeDownloadResult(skipped=True, skip_reason="Arrêt demandé.")
+
+    resolved_key = resolve_api_key()
+    if resolved_key and not stop_event.is_set():
+        try:
+            wcs_delay = float(os.getenv("WCS_REQUEST_DELAY", "0.15"))
+            download_pearo_ensemble_precip(
+                output_dir=str(raw_dir),
+                target_run=target_run,
+                api_key=resolved_key,
+                max_hours=min(eff_max_hours, PEARO_MAX_HOURS),
+                concurrency=min(cfg.threads, 8),
+                request_delay=wcs_delay,
+                logger=logger,
+            )
+        except Exception as err:
+            if logger:
+                logger.warning(f"Avertissement téléchargement PE-AROME : {err}")
+
+    print(f"✓ [AROME] Téléchargement terminé en {time.time() - t0:.1f}s ({target_run})", flush=True)
+    return AromeDownloadResult(skipped=False, target_run=target_run, raw_dir=raw_dir)

@@ -1,0 +1,23 @@
+name = "themeteo-telemetry-api"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "themeteo-telemetry-db"
+database_id = "24bf3f0b-6b6c-4d8d-b9bf-4930db9797d3"
+
+[vars]
+STALE_ONLINE_SEC = "900"
+MISSED_WAKE_GRACE_SEC = "900"
+RETENTION_DAYS = "90"
+ALLOWED_ORIGIN = ""
+CF_ACCESS_TEAM_DOMAIN = ""
+CF_ACCESS_AUD = ""
+
+# Secrets à définir via `npx wrangler secret put` :
+# - INGEST_API_TOKEN : utilisé par l'agent Linux (POST /api/ingest)
+# - READ_API_TOKEN   : utilisé par la Pages Function (GET /api/*)
+
+[triggers]
+crons = ["15 3 * * *"]

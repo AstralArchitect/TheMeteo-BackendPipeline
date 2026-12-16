@@ -1009,11 +1009,28 @@ def write_status(
         pass
 
 
+def _notify_telemetry(event_type: str, extra: Optional[Dict[str, Any]] = None, timeout_sec: float = 4.0) -> None:
+    """Notifie l'agent themeteo-telemetry de manière non bloquante avant/après veille."""
+    try:
+        telemetry_dir = DIR.parent / "themeteo-telemetry"
+        if not telemetry_dir.exists():
+            return
+        if str(telemetry_dir) not in sys.path:
+            sys.path.insert(0, str(telemetry_dir))
+        from telemetry_daemon import push_event
+        push_event(event_type=event_type, extra=extra or {}, timeout_sec=timeout_sec, sample_sec=0.15)
+    except Exception:
+        pass
+
+
 def execute_suspend(
     wake_target_ts: float,
     configured_sleep_mode: str = "auto",
     env_mode: str = "desktop",
-    busy_lock_path: str = DEFAULT_BUSY_LOCK_PATH
+    busy_lock_path: str = DEFAULT_BUSY_LOCK_PATH,
+    is_snooze: bool = False,
+    next_run_label: str = "",
+    next_run_utc_str: str = ""
 ) -> Tuple[bool, float, bool]:
     """
     Arme l'alarme matérielle RTC et suspend le système de manière adaptative :
@@ -1062,6 +1079,19 @@ def execute_suspend(
     t_before = time.time()
     used_async_systemctl = False
 
+    _notify_telemetry(
+        "pre_sleep",
+        {
+            "wake_target_ts": safe_target_ts,
+            "sleep_hw_mode": eff_mode,
+            "sleep_hw_label": sleep_label,
+            "is_snooze": is_snooze,
+            "next_run_label": next_run_label,
+            "next_run_expected_utc": next_run_utc_str,
+        },
+        timeout_sec=4.0,
+    )
+
     if not is_s3 or eff_mode == "freeze":
         # Mode S0ix (s2idle / freeze) : appel synchrone direct via rtcwake -m freeze
         # (systemctl suspend n'est jamais appelé car il ne supporte pas le fallback S0ix sans S3)
@@ -1074,6 +1104,7 @@ def execute_suspend(
             t_fin_mono, t_fin_boot = _monotonic_clock()
             duree_err = max(0.0, max(t_fin_mono - t_debut, t_fin_boot - t_debut_boot))
             logger.error(f"❌ Échec de la mise en veille S0ix ('rtcwake -m freeze') : {ex}")
+            _notify_telemetry("sleep_aborted", {"reason": f"s0ix_error: {ex}"}, timeout_sec=3.0)
             return False, duree_err, False
     else:
         # Mode S3 (Suspend-to-RAM / deep) disponible
@@ -1097,6 +1128,7 @@ def execute_suspend(
                     t_fin_mono, t_fin_boot = _monotonic_clock()
                     duree_err = max(0.0, max(t_fin_mono - t_debut, t_fin_boot - t_debut_boot))
                     logger.error(f"❌ Échec de 'rtcwake -m mem' : {ex2}")
+                    _notify_telemetry("sleep_aborted", {"reason": f"s3_error: {ex2}"}, timeout_sec=3.0)
                     return False, duree_err, False
         else:
             # Serveur dédié avec S3 disponible : appel synchrone direct sans dépendre de polkit desktop
@@ -1108,6 +1140,7 @@ def execute_suspend(
                 t_fin_mono, t_fin_boot = _monotonic_clock()
                 duree_err = max(0.0, max(t_fin_mono - t_debut, t_fin_boot - t_debut_boot))
                 logger.error(f"❌ Échec de la mise en veille S3 ('rtcwake -m mem') : {ex}")
+                _notify_telemetry("sleep_aborted", {"reason": f"s3_server_error: {ex}"}, timeout_sec=3.0)
                 return False, duree_err, False
 
     # Détection de la reprise et mesure de la durée réelle AVANT toute pause post-réveil :
@@ -1123,6 +1156,7 @@ def execute_suspend(
             resumed = True
         else:
             logger.warning(f"⚠️ Réveil immédiat ou mise en veille interrompue après {duree_reelle:.1f}s (rtcwake -m {eff_mode}).")
+            _notify_telemetry("sleep_aborted", {"reason": f"immediate_wake_{duree_reelle:.1f}s"}, timeout_sec=3.0)
             return False, duree_reelle, False
     else:
         last_mono, last_boot = _monotonic_clock()
@@ -1144,6 +1178,7 @@ def execute_suspend(
             duree_reelle = max(0.0, max(cur_mono - t_debut, cur_boot - t_debut_boot))
             alert_30s_triggered = True
             logger.warning("⚠️ La mise en veille n'a pas été détectée après 30s (interrompue ou réveil immédiat).")
+            _notify_telemetry("sleep_aborted", {"reason": "suspend_not_detected_30s"}, timeout_sec=3.0)
             return False, duree_reelle, True
 
     logger.info("=" * 72)
@@ -1152,6 +1187,15 @@ def execute_suspend(
     logger.info("⏳ Pause de 10s pour rétablissement du réseau et des interfaces...")
     logger.info("=" * 72)
     time.sleep(10.0)
+    _notify_telemetry(
+        "post_wake",
+        {
+            "actual_sleep_sec": round(duree_reelle, 1),
+            "sleep_hw_mode": eff_mode,
+            "sleep_hw_label": sleep_label,
+        },
+        timeout_sec=5.0,
+    )
     return True, duree_reelle, False
 
 
@@ -1324,7 +1368,10 @@ def run_daemon():
                 wake_target_ts,
                 cfg["sleep_mode"],
                 env_mode=env_mode,
-                busy_lock_path=cfg["busy_lock_path"]
+                busy_lock_path=cfg["busy_lock_path"],
+                is_snooze=is_snooze,
+                next_run_label=next_run_label,
+                next_run_utc_str=next_run_dt_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
             )
             if _get_last_suspend_attempted():
                 new_echecs, pause_sec, status_code = evaluate_suspend_result(

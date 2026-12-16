@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TheMeteo — Supervision Serveur</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot" id="brand-dot"></div>
+        <div>
+          <h1>TheMeteo <span class="muted">Telemetry</span></h1>
+          <p class="subtitle" id="server-subtitle">Connexion à l'API Cloudflare...</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <div class="range-pills" role="group" aria-label="Fenêtre temporelle">
+          <button class="pill active" data-range="24h">24h</button>
+          <button class="pill" data-range="7d">7j</button>
+          <button class="pill" data-range="30d">30j</button>
+        </div>
+        <button class="btn-refresh" id="btn-refresh" title="Actualiser maintenant">
+          <span class="refresh-icon">↻</span> Actualiser
+        </button>
+      </div>
+    </header>
+
+    <main id="main-content">
+      <!-- Bandeau Hero d'état -->
+      <section class="hero-card" id="hero-card">
+        <div class="hero-left">
+          <div class="status-badge" id="status-badge">CHARGEMENT...</div>
+          <h2 class="hero-title" id="hero-title">Chargement de l'état serveur...</h2>
+          <p class="hero-desc" id="hero-desc"></p>
+        </div>
+        <div class="hero-right">
+          <div class="hero-metric">
+            <span class="metric-label" id="countdown-label">Prochain réveil RTC</span>
+            <span class="metric-value mono" id="countdown-value">—</span>
+            <span class="metric-sub" id="countdown-sub">—</span>
+          </div>
+          <div class="hero-metric">
+            <span class="metric-label">Dernier contact</span>
+            <span class="metric-value mono" id="last-seen-value">—</span>
+            <span class="metric-sub" id="last-seen-sub">—</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Modèles météo -->
+      <section class="section">
+        <div class="section-header">
+          <h3>Modèles Météorologiques</h3>
+          <span class="section-meta" id="weather-meta">—</span>
+        </div>
+        <div class="models-grid" id="models-grid"></div>
+      </section>
+
+      <!-- Santé matérielle & Énergie -->
+      <section class="section">
+        <div class="section-header">
+          <h3>Santé Matérielle &amp; Énergie</h3>
+          <span class="section-meta" id="hw-meta">—</span>
+        </div>
+        <div class="hw-grid" id="hw-grid"></div>
+      </section>
+
+      <!-- Timeline & Graphiques -->
+      <section class="section">
+        <div class="section-header">
+          <h3>Timeline &amp; Courbes Historiques</h3>
+          <div class="kpi-row" id="timeline-kpis"></div>
+        </div>
+        <div class="card timeline-card">
+          <div class="timeline-bar" id="timeline-bar"></div>
+          <div class="timeline-axis" id="timeline-axis"></div>
+          <div class="timeline-legend">
+            <span><i class="dot st-sleep"></i>Veille S3/S0ix</span>
+            <span><i class="dot st-snooze"></i>Snooze</span>
+            <span><i class="dot st-run"></i>Calcul Météo</span>
+            <span><i class="dot st-online"></i>Éveillé (Idle/Bureau)</span>
+            <span><i class="dot st-anomaly"></i>Anomalie (Crash / Réveil raté)</span>
+          </div>
+        </div>
+        <div class="charts-grid" id="charts-grid"></div>
+      </section>
+
+      <!-- Historique Runs + Logs & Événements Veille -->
+      <section class="section two-col">
+        <div class="card">
+          <div class="section-header">
+            <h3>Historique des Runs Pipeline</h3>
+            <span class="section-meta" id="runs-count">—</span>
+          </div>
+          <div class="list-scroll" id="runs-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="section-header">
+            <h3>Logs d'Erreur &amp; Cycles Veille/Réveil</h3>
+            <div class="tab-pills">
+              <button class="tab-btn active" data-tab="logs">Logs</button>
+              <button class="tab-btn" data-tab="sleeps">Veille / Réveil</button>
+            </div>
+          </div>
+          <div class="list-scroll" id="logs-panel"></div>
+          <div class="list-scroll hidden" id="sleeps-panel"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="tooltip hidden" id="tooltip"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
