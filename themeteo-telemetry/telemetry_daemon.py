@@ -25,7 +25,19 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from command_executor import (  # noqa: E402
+    REMOTE_CONTROL_VERSION,
+    acquire_command_busy_lock,
+    ack_command,
+    check_reboot_capability,
+    collect_git_info,
+    execute_git_action,
+    execute_reboot,
+    is_other_process_busy,
+    release_command_busy_lock,
+)
 
 DIR = Path(__file__).resolve().parent
 CONFIG_PATH = DIR / "telemetry.conf"
@@ -59,8 +71,6 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("themeteo_telemetry")
-
-_LAST_NET_SAMPLE: Dict[str, Any] = {}
 
 
 def load_config() -> Dict[str, Any]:
@@ -210,14 +220,30 @@ def _read_rapl_energy_uj() -> Optional[int]:
     return None
 
 
-def _sample_cpu_and_power(sample_sec: float = 0.35) -> Tuple[Optional[float], Optional[float]]:
+def _read_net_bytes(iface: str) -> Optional[Tuple[int, int]]:
+    base = Path(f"/sys/class/net/{iface}")
+    try:
+        rx_b = int((base / "statistics/rx_bytes").read_text(encoding="utf-8").strip())
+        tx_b = int((base / "statistics/tx_bytes").read_text(encoding="utf-8").strip())
+        return rx_b, tx_b
+    except Exception:
+        return None
+
+
+def _sample_cpu_power_and_net(
+    sample_sec: float = 0.35,
+    preferred_iface: str = "eno1",
+) -> Tuple[Optional[float], Optional[float], Dict[str, Any]]:
+    iface = _resolve_net_interface(preferred_iface)
     stat1 = _read_proc_stat_totals()
     e1 = _read_rapl_energy_uj()
-    t1 = time.monotonic()
+    net1 = _read_net_bytes(iface)
+    t1 = _clock_boottime()
     time.sleep(sample_sec)
-    t2 = time.monotonic()
+    t2 = _clock_boottime()
     stat2 = _read_proc_stat_totals()
     e2 = _read_rapl_energy_uj()
+    net2 = _read_net_bytes(iface)
 
     cpu_pct: Optional[float] = None
     if stat1 and stat2:
@@ -231,7 +257,29 @@ def _sample_cpu_and_power(sample_sec: float = 0.35) -> Tuple[Optional[float], Op
     if e1 is not None and e2 is not None and dt_sec > 0.05 and e2 >= e1:
         actual_power_w = round(((e2 - e1) / 1_000_000.0) / dt_sec, 1)
 
-    return cpu_pct, actual_power_w
+    base = Path(f"/sys/class/net/{iface}")
+    operstate = "unknown"
+    try:
+        if (base / "operstate").exists():
+            operstate = (base / "operstate").read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+
+    rx_mbps: Optional[float] = None
+    tx_mbps: Optional[float] = None
+    if net1 and net2 and dt_sec > 0.05 and net2[0] >= net1[0] and net2[1] >= net1[1]:
+        rx_mbps = round(((net2[0] - net1[0]) * 8.0) / (dt_sec * 1_000_000.0), 2)
+        tx_mbps = round(((net2[1] - net1[1]) * 8.0) / (dt_sec * 1_000_000.0), 2)
+
+    net_info: Dict[str, Any] = {
+        "interface": iface,
+        "operstate": operstate,
+        "rx_bytes": net2[0] if net2 else None,
+        "tx_bytes": net2[1] if net2 else None,
+        "rx_mbps": rx_mbps,
+        "tx_mbps": tx_mbps,
+    }
+    return cpu_pct, actual_power_w, net_info
 
 
 def _collect_cpu_freqs_and_load() -> Dict[str, Any]:
@@ -264,7 +312,7 @@ def _collect_cpu_freqs_and_load() -> Dict[str, Any]:
 
 
 def _collect_temperatures() -> Dict[str, Optional[float]]:
-    cpu_candidates: List[Tuple[int, float]] = []
+    cpu_candidates: List[Tuple[int, float, float]] = []
     nvme_temps: List[float] = []
 
     for hwmon in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
@@ -279,7 +327,7 @@ def _collect_temperatures() -> Dict[str, Optional[float]]:
             try:
                 raw_val = int(inp_path.read_text(encoding="utf-8").strip())
                 temp_c = round(raw_val / 1000.0, 1)
-                if not (-20.0 <= temp_c <= 130.0):
+                if not (5.0 <= temp_c <= 125.0):
                     continue
             except Exception:
                 continue
@@ -296,16 +344,16 @@ def _collect_temperatures() -> Dict[str, Optional[float]]:
                 nvme_temps.append(temp_c)
             elif name in ("k10temp", "zenpower"):
                 prio = 0 if ("tctl" in label or "tdie" in label) else 1
-                cpu_candidates.append((prio, temp_c))
+                cpu_candidates.append((prio, -temp_c, temp_c))
             elif name == "coretemp":
                 prio = 0 if "package" in label else 1
-                cpu_candidates.append((prio, temp_c))
+                cpu_candidates.append((prio, -temp_c, temp_c))
             elif "x86_pkg_temp" in name:
-                cpu_candidates.append((2, temp_c))
+                cpu_candidates.append((2, -temp_c, temp_c))
             elif "acpitz" in name:
-                cpu_candidates.append((4, temp_c))
+                cpu_candidates.append((4, -temp_c, temp_c))
 
-    cpu_temp = min(cpu_candidates, key=lambda x: x[0])[1] if cpu_candidates else None
+    cpu_temp = min(cpu_candidates, key=lambda x: (x[0], x[1]))[2] if cpu_candidates else None
     nvme_temp = round(max(nvme_temps), 1) if nvme_temps else None
     return {"cpu_temp_c": cpu_temp, "nvme_temp_c": nvme_temp}
 
@@ -405,48 +453,22 @@ def _resolve_net_interface(preferred: str) -> str:
     return preferred or "eno1"
 
 
-def _collect_network(preferred_iface: str) -> Dict[str, Any]:
-    global _LAST_NET_SAMPLE
-    iface = _resolve_net_interface(preferred_iface)
-    base = Path(f"/sys/class/net/{iface}")
-    out: Dict[str, Any] = {
-        "interface": iface,
-        "operstate": "unknown",
-        "rx_bytes": None,
-        "tx_bytes": None,
-        "rx_mbps": None,
-        "tx_mbps": None,
-    }
-    try:
-        if (base / "operstate").exists():
-            out["operstate"] = (base / "operstate").read_text(encoding="utf-8").strip()
-        rx_b = int((base / "statistics/rx_bytes").read_text(encoding="utf-8").strip())
-        tx_b = int((base / "statistics/tx_bytes").read_text(encoding="utf-8").strip())
-        out["rx_bytes"] = rx_b
-        out["tx_bytes"] = tx_b
-
-        now_m = time.monotonic()
-        prev = _LAST_NET_SAMPLE
-        if prev.get("iface") == iface and prev.get("ts"):
-            dt = now_m - prev["ts"]
-            if dt > 0.5 and rx_b >= prev["rx_b"] and tx_b >= prev["tx_b"]:
-                out["rx_mbps"] = round(((rx_b - prev["rx_b"]) * 8.0) / (dt * 1_000_000.0), 2)
-                out["tx_mbps"] = round(((tx_b - prev["tx_b"]) * 8.0) / (dt * 1_000_000.0), 2)
-        _LAST_NET_SAMPLE = {"iface": iface, "ts": now_m, "rx_b": rx_b, "tx_b": tx_b}
-    except Exception:
-        pass
-    return out
-
-
-def _next_expected_run(schedule: List[Tuple[int, float]], now_utc: datetime) -> Dict[str, Any]:
+def _next_expected_run(
+    schedule: List[Tuple[int, float]],
+    now_utc: datetime,
+    latest_run: Optional[str] = None,
+) -> Dict[str, Any]:
     candidates: List[Tuple[datetime, str]] = []
     for day_offset in (-1, 0, 1):
         base_day = (now_utc + timedelta(days=day_offset)).replace(hour=0, minute=0, second=0, microsecond=0)
         for run_h, delay_h in schedule:
             avail_dt = base_day + timedelta(hours=run_h + delay_h)
+            run_dt = base_day + timedelta(hours=run_h)
+            run_iso = run_dt.strftime("%Y-%m-%dT%H:00:00Z")
+            if latest_run and run_iso <= latest_run:
+                continue
             if avail_dt > now_utc:
-                run_dt = base_day + timedelta(hours=run_h)
-                candidates.append((avail_dt, run_dt.strftime("%Y-%m-%dT%H:00:00Z")))
+                candidates.append((avail_dt, run_iso))
     candidates.sort(key=lambda x: x[0])
     if not candidates:
         return {"run": None, "expected_utc": None, "eta_sec": None}
@@ -468,46 +490,74 @@ def _parse_local_dt_to_ts(local_str: Optional[str]) -> Optional[int]:
         return None
 
 
-def _collect_weather_models(data_dir: Path) -> Dict[str, Any]:
+def _find_extended_parsed_at(st: Dict[str, Any], recent_runs: List[Dict[str, Any]]) -> Optional[str]:
+    candidates: List[Dict[str, Any]] = []
+    if isinstance(st.get("last_run_report"), dict):
+        candidates.append(st["last_run_report"])
+    candidates.extend(reversed(recent_runs))
+    for run in candidates:
+        if run.get("status") != "SUCCESS":
+            continue
+        for step in run.get("steps") or []:
+            if step.get("name") == "Upload R2 Prévision Étendue" and step.get("status") == "COMPLETED":
+                if run.get("finished_utc"):
+                    return run["finished_utc"]
+
+    ifs_latest = st.get("ifs_latest_run")
+    if ifs_latest and ifs_latest == st.get("ifs_medium_0p1_latest_run") and st.get("ifs_medium_0p1_parsed_at_utc"):
+        return st.get("ifs_medium_0p1_parsed_at_utc")
+    if ifs_latest and st.get("ifs_med_parsed_run") == ifs_latest and st.get("ifs_med_parsed_at_utc"):
+        return st.get("ifs_med_parsed_at_utc")
+    return st.get("last_success_utc")
+
+
+def _collect_weather_models(data_dir: Path, recent_runs: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     state_file = data_dir / ".pipeline_state.json"
     st = _read_json_safe(state_file) or {}
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    recent_runs = recent_runs or []
+
+    arome_latest = st.get("arome_latest_run")
+    ifs_short_latest = st.get("ifs_0p1_latest_run") or st.get("ifs_short_latest_run")
+    ifs_med_latest = st.get("ifs_medium_0p1_latest_run")
+    aifs_latest = st.get("aifs_latest_run")
+    ext_latest = st.get("ifs_latest_run")
 
     models = {
         "arome": {
             "label": "AROME 0.025° (France)",
-            "latest_run": st.get("arome_latest_run"),
+            "latest_run": arome_latest,
             "parsed_run": st.get("arome_parsed_run"),
             "parsed_at_utc": st.get("arome_parsed_at_utc"),
-            "next_expected": _next_expected_run(AROME_SCHEDULE, now_utc),
+            "next_expected": _next_expected_run(AROME_SCHEDULE, now_utc, latest_run=arome_latest),
         },
         "ifs_short_0p1": {
             "label": "IFS Court Terme 0.1° / 0.25°",
-            "latest_run": st.get("ifs_0p1_latest_run") or st.get("ifs_short_latest_run"),
+            "latest_run": ifs_short_latest,
             "parsed_run": st.get("ifs_0p1_parsed_run") or st.get("ifs_short_parsed_run"),
             "parsed_at_utc": st.get("ifs_0p1_parsed_at_utc") or st.get("ifs_short_parsed_at_utc"),
-            "next_expected": _next_expected_run(ECMWF_0P1_SHORT_SCHEDULE, now_utc),
+            "next_expected": _next_expected_run(ECMWF_0P1_SHORT_SCHEDULE, now_utc, latest_run=ifs_short_latest),
         },
         "ifs_medium_0p1": {
             "label": "IFS Moyen Terme 0.1°",
-            "latest_run": st.get("ifs_medium_0p1_latest_run"),
+            "latest_run": ifs_med_latest,
             "parsed_run": st.get("ifs_medium_0p1_parsed_run"),
             "parsed_at_utc": st.get("ifs_medium_0p1_parsed_at_utc"),
-            "next_expected": _next_expected_run(ECMWF_0P1_MEDIUM_SCHEDULE, now_utc),
+            "next_expected": _next_expected_run(ECMWF_0P1_MEDIUM_SCHEDULE, now_utc, latest_run=ifs_med_latest),
         },
         "aifs": {
             "label": "AIFS Long Terme 0.25°",
-            "latest_run": st.get("aifs_latest_run"),
+            "latest_run": aifs_latest,
             "parsed_run": st.get("aifs_parsed_run"),
             "parsed_at_utc": st.get("aifs_parsed_at_utc"),
-            "next_expected": _next_expected_run(AIFS_SCHEDULE, now_utc),
+            "next_expected": _next_expected_run(AIFS_SCHEDULE, now_utc, latest_run=aifs_latest),
         },
         "extended": {
             "label": "Global Extended (Moyen + Long)",
-            "latest_run": st.get("ifs_latest_run"),
-            "parsed_run": st.get("ifs_med_parsed_run") or st.get("ifs_latest_run"),
-            "parsed_at_utc": st.get("ifs_med_parsed_at_utc") or st.get("last_success_utc"),
-            "next_expected": _next_expected_run(ECMWF_0P1_MEDIUM_SCHEDULE, now_utc),
+            "latest_run": ext_latest,
+            "parsed_run": ext_latest or st.get("ifs_med_parsed_run"),
+            "parsed_at_utc": _find_extended_parsed_at(st, recent_runs),
+            "next_expected": _next_expected_run(ECMWF_0P1_MEDIUM_SCHEDULE, now_utc, latest_run=ext_latest),
         },
     }
 
@@ -573,10 +623,19 @@ def _collect_error_logs(data_dir: Path, limit: int = 20) -> List[Dict[str, Any]]
                     ts = int(rt_us / 1_000_000) if rt_us > 0 else int(time.time())
                     prio = int(entry.get("PRIORITY", 4))
                     level = "ERROR" if prio <= 3 else "WARNING"
-                    unit = entry.get("_SYSTEMD_USER_UNIT") or entry.get("SYSLOG_IDENTIFIER") or "themeteo"
+                    unit = entry.get("_SYSTEMD_USER_UNIT") or ""
+                    if not unit or unit == "init.scope":
+                        unit = (
+                            entry.get("USER_UNIT")
+                            or entry.get("_SYSTEMD_UNIT")
+                            or entry.get("SYSLOG_IDENTIFIER")
+                            or "themeteo"
+                        )
                     msg = str(entry.get("MESSAGE", "")).strip()
                     if not msg:
                         continue
+                    if any(k in msg for k in ("Failed with result", "oom-kill", "terminated abnormally", "Main process exited")):
+                        level = "ERROR"
                     msg = msg[:500]
                     lid = hashlib.sha1(f"{ts}:{unit}:{msg}".encode("utf-8")).hexdigest()[:16]
                     logs.append(
@@ -640,14 +699,27 @@ def collect_snapshot(
     freq_st = _read_json_safe(Path(cfg["frequencyconf_status_path"])) or {}
     lock_info = _read_busy_lock(Path(cfg["busy_lock_path"]))
 
-    cpu_pct, actual_power_w = _sample_cpu_and_power(sample_sec=sample_sec)
+    cpu_pct, actual_power_w, net = _sample_cpu_power_and_net(
+        sample_sec=sample_sec,
+        preferred_iface=cfg.get("net_interface", "eno1"),
+    )
     cpu_extra = _collect_cpu_freqs_and_load()
     temps = _collect_temperatures()
+    if (
+        event_type in ("post_wake", "sleep_aborted")
+        and temps.get("cpu_temp_c") is not None
+        and temps["cpu_temp_c"] < 19.0
+        and temps.get("nvme_temp_c") is not None
+        and temps["nvme_temp_c"] > 35.0
+    ):
+        time.sleep(0.2)
+        temps = _collect_temperatures()
+
     mem = _collect_memory_and_storage()
-    net = _collect_network(cfg.get("net_interface", "eno1"))
-    weather = _collect_weather_models(data_dir)
     recent_runs = _collect_recent_runs(data_dir)
+    weather = _collect_weather_models(data_dir, recent_runs=recent_runs)
     error_logs = _collect_error_logs(data_dir)
+    git_info = collect_git_info(DIR.parent)
 
     pipeline_active = bool(lock_info.get("active") or rtcwake_st.get("pipeline_is_active"))
     if event_type == "pre_sleep":
@@ -666,20 +738,33 @@ def collect_snapshot(
     elif rtcwake_st.get("wake_target_local"):
         planned_wake_ts = _parse_local_dt_to_ts(rtcwake_st.get("wake_target_local"))
 
+    if status != "SLEEPING" and planned_wake_ts is not None and planned_wake_ts < (now_ts - 60):
+        planned_wake_ts = None
+
     planned_wake_utc = (
         datetime.fromtimestamp(planned_wake_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if planned_wake_ts
         else None
     )
 
-    is_snooze = bool(extra.get("is_snooze") if "is_snooze" in extra else rtcwake_st.get("is_snooze", False))
+    if event_type in ("post_wake", "sleep_aborted", "boot") or status == "RUNNING":
+        is_snooze = False
+        can_sleep_now = False
+    else:
+        is_snooze = bool(extra.get("is_snooze") if "is_snooze" in extra else rtcwake_st.get("is_snooze", False))
+        can_sleep_now = rtcwake_st.get("can_sleep_now")
+
+    if event_type == "pre_sleep":
+        sleep_reason = extra.get("reason") or ("snooze" if is_snooze else "post_run")
+    else:
+        sleep_reason = extra.get("reason")
 
     sleep_info = {
         "sleep_hw_mode": extra.get("sleep_hw_mode") or rtcwake_st.get("sleep_hw_mode"),
         "sleep_hw_label": extra.get("sleep_hw_label") or rtcwake_st.get("sleep_hw_label"),
         "s3_supported": rtcwake_st.get("s3_supported"),
         "is_snooze": is_snooze,
-        "can_sleep_now": rtcwake_st.get("can_sleep_now"),
+        "can_sleep_now": can_sleep_now,
         "block_reason": rtcwake_st.get("block_reason"),
         "human_presence_detected": rtcwake_st.get("human_presence_detected"),
         "user_idle_seconds": rtcwake_st.get("user_idle_seconds"),
@@ -695,7 +780,7 @@ def collect_snapshot(
         "planned_wake_utc": planned_wake_utc,
         "consecutive_failures": rtcwake_st.get("consecutive_failures", 0),
         "actual_sleep_sec": extra.get("actual_sleep_sec"),
-        "reason": extra.get("reason") or ("snooze" if is_snooze else ("post_run" if event_type == "pre_sleep" else None)),
+        "reason": sleep_reason,
     }
 
     hardware = {
@@ -736,6 +821,12 @@ def collect_snapshot(
         "sleep": sleep_info,
         "hardware": hardware,
         "weather": weather,
+        "git": git_info,
+        "capabilities": {
+            "remote_control_version": REMOTE_CONTROL_VERSION,
+            "reboot_nopasswd": check_reboot_capability(),
+            "git_available": bool(git_info.get("available")),
+        },
         "recent_runs": recent_runs,
         "error_logs": error_logs,
     }
@@ -777,15 +868,14 @@ def _post_json(url: str, token: str, payload: Any, timeout_sec: float) -> Tuple[
         return False, str(e)
 
 
-def push_event(
+def push_event_detailed(
     event_type: str = "heartbeat",
     extra: Optional[Dict[str, Any]] = None,
     timeout_sec: Optional[float] = None,
     sample_sec: float = 0.25,
-) -> Tuple[bool, str]:
+) -> Tuple[bool, str, Dict[str, Any]]:
     """
-    Collecte un snapshot et le pousse vers Cloudflare Worker.
-    Utilisable directement par rtcwake_daemon.py et par le CLI.
+    Collecte un snapshot, le pousse vers Cloudflare Worker et retourne (ok, raw_msg, parsed_json).
     """
     cfg = load_config()
     snapshot = collect_snapshot(cfg=cfg, event_type=event_type, extra=extra, sample_sec=sample_sec)
@@ -794,7 +884,7 @@ def push_event(
     api_url = cfg["api_url"]
     token = cfg["ingest_api_token"]
     if not api_url or not token:
-        return False, "not_configured"
+        return False, "not_configured", {}
 
     ingest_url = f"{api_url}/api/ingest"
     eff_timeout = timeout_sec if timeout_sec is not None else (
@@ -807,17 +897,136 @@ def push_event(
         ok, msg = _post_json(ingest_url, token, {"batch": batch}, eff_timeout)
         if ok:
             _save_outbox([])
-            return True, msg
+            try:
+                return True, msg, json.loads(msg) if msg else {}
+            except Exception:
+                return True, msg, {}
     else:
         ok, msg = _post_json(ingest_url, token, snapshot, eff_timeout)
         if ok:
-            return True, msg
+            try:
+                return True, msg, json.loads(msg) if msg else {}
+            except Exception:
+                return True, msg, {}
 
     if event_type in ("pre_sleep", "post_wake", "sleep_aborted", "boot"):
         outbox.append(snapshot)
         _save_outbox(outbox)
 
-    return False, msg
+    return False, msg, {}
+
+
+def push_event(
+    event_type: str = "heartbeat",
+    extra: Optional[Dict[str, Any]] = None,
+    timeout_sec: Optional[float] = None,
+    sample_sec: float = 0.25,
+) -> Tuple[bool, str]:
+    """
+    Collecte un snapshot et le pousse vers Cloudflare Worker.
+    Utilisable directement par rtcwake_daemon.py et par le CLI.
+    """
+    ok, msg, _ = push_event_detailed(
+        event_type=event_type,
+        extra=extra,
+        timeout_sec=timeout_sec,
+        sample_sec=sample_sec,
+    )
+    return ok, msg
+
+
+def poll_pending_command(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    api_url = cfg["api_url"]
+    token = cfg["ingest_api_token"]
+    if not api_url or not token:
+        return None
+    url = f"{api_url}/api/commands/poll?server_id={cfg['server_id']}"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "TheMeteo-Telemetry/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=cfg["http_timeout_sec"]) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data.get("pending_command")
+    except Exception:
+        return None
+
+
+def process_pending_command(
+    cmd: Optional[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    repo_dir: Optional[Path] = None,
+    ack_fn: Optional[Callable[..., Tuple[bool, int, Dict[str, Any]]]] = None,
+    reboot_runner: Optional[Callable[[], Tuple[int, str]]] = None,
+    healthcheck_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
+    service_runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+    healthcheck_wait_sec: float = 3.5,
+) -> Tuple[str, bool]:
+    """
+    Traite une commande distante en respectant /tmp/themeteo_busy.lock.
+    Retourne (status_traitement, should_restart_self) où status_traitement vaut
+    'NONE', 'DEFERRED', 'EXECUTED' ou 'FAILED'.
+    """
+    if not cmd or not isinstance(cmd, dict) or not cmd.get("cmd_id"):
+        return "NONE", False
+
+    lock_path = Path(cfg["busy_lock_path"])
+    action = str(cmd.get("action") or "")
+    force = bool(cmd.get("force"))
+    cmd_id = str(cmd["cmd_id"])
+    ack = ack_fn or ack_command
+
+    busy, stage = is_other_process_busy(lock_path)
+    if busy and not (action == "REBOOT" and force):
+        if cmd.get("status") != "DEFERRED":
+            ack(
+                cfg["api_url"],
+                cfg["ingest_api_token"],
+                cfg["server_id"],
+                cmd_id,
+                "DEFERRED",
+                result_message=f"Calcul météo en cours ({stage}) — exécution différée dès la fin du run.",
+            )
+        return "DEFERRED", False
+
+    acquired = acquire_command_busy_lock(lock_path, stage=f"remote_{action.lower()}")
+    if not acquired and not (action == "REBOOT" and force):
+        return "DEFERRED", False
+
+    try:
+        if action == "REBOOT":
+            ok, msg = execute_reboot(cmd, cfg, ack_fn=ack, reboot_runner=reboot_runner)
+            return ("EXECUTED" if ok else "FAILED"), False
+        elif action in ("GIT_PULL", "GIT_ROLLBACK"):
+            ok, restart_self, msg = execute_git_action(
+                cmd,
+                cfg,
+                repo_dir=repo_dir or DIR.parent,
+                ack_fn=ack,
+                healthcheck_fn=healthcheck_fn,
+                service_runner=service_runner,
+                healthcheck_wait_sec=healthcheck_wait_sec,
+            )
+            return ("EXECUTED" if ok else "FAILED"), restart_self
+        else:
+            ack(
+                cfg["api_url"],
+                cfg["ingest_api_token"],
+                cfg["server_id"],
+                cmd_id,
+                "FAILED",
+                result_message=f"Action inconnue : {action}",
+            )
+            return "FAILED", False
+    finally:
+        if action != "REBOOT":
+            release_command_busy_lock(lock_path)
 
 
 def flush_outbox_only(cfg: Dict[str, Any]) -> bool:
@@ -862,64 +1071,140 @@ def run_daemon() -> None:
     signal.signal(signal.SIGTERM, _sig_handler)
 
     # Attente courte au boot si le réseau vient de monter
-    ok, msg = push_event("boot", timeout_sec=cfg["http_timeout_sec"])
+    ok, msg, resp_data = push_event_detailed("boot", timeout_sec=cfg["http_timeout_sec"])
     if ok:
         logger.info("✓ Snapshot initial 'boot' envoyé vers Cloudflare Worker.")
     elif msg != "not_configured":
         logger.warning(f"⚠️ Échec push initial 'boot' ({msg}) — mis en file d'attente.")
 
-    last_push_mono = time.monotonic()
+    pending_cmd: Optional[Dict[str, Any]] = resp_data.get("pending_command") if ok else None
+    last_push_wall = time.time()
     last_mono = time.monotonic()
     last_boot = _clock_boottime()
     pending_wake_retry = False
+    deferred_cmd_active = False
+
+    def _interruptible_sleep(sec: float) -> None:
+        end_t = time.monotonic() + sec
+        while running and time.monotonic() < end_t:
+            time.sleep(min(1.0, max(0.05, end_t - time.monotonic())))
+
+    def _handle_command_if_any(cmd_obj: Optional[Dict[str, Any]]) -> None:
+        nonlocal pending_cmd, deferred_cmd_active, running, last_push_wall
+        if not cmd_obj:
+            deferred_cmd_active = False
+            return
+        res_status, restart_self = process_pending_command(cmd_obj, cfg)
+        if res_status == "DEFERRED":
+            deferred_cmd_active = True
+            pending_cmd = cmd_obj
+            return
+        deferred_cmd_active = False
+        pending_cmd = None
+        if res_status in ("EXECUTED", "FAILED"):
+            ok_done, _, _ = push_event_detailed("command_done", timeout_sec=cfg["http_timeout_sec"])
+            if ok_done:
+                last_push_wall = time.time()
+        if restart_self:
+            logger.info("🔄 Code telemetry mis à jour : redémarrage différé du service dans 1s...")
+            subprocess.Popen(
+                ["sh", "-c", "sleep 1 && systemctl --user restart themeteo-telemetry.service"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            running = False
+
+    if pending_cmd:
+        _handle_command_if_any(pending_cmd)
 
     while running:
-        time.sleep(5.0)
-        if not running:
-            break
+        try:
+            _interruptible_sleep(5.0)
+            if not running:
+                break
 
-        cfg = load_config()
-        now_mono = time.monotonic()
-        now_boot = _clock_boottime()
+            cfg = load_config()
+            now_mono = time.monotonic()
+            now_boot = _clock_boottime()
 
-        # Détecte une reprise après veille S3/S0ix (écart CLOCK_BOOTTIME vs CLOCK_MONOTONIC > 15s)
-        boot_jump = (now_boot - last_boot) - (now_mono - last_mono)
-        last_mono = now_mono
-        last_boot = now_boot
+            # Détecte une reprise après veille S3/S0ix (écart CLOCK_BOOTTIME vs CLOCK_MONOTONIC > 15s)
+            boot_jump = (now_boot - last_boot) - (now_mono - last_mono)
+            last_mono = now_mono
+            last_boot = now_boot
 
-        if boot_jump > 15.0:
-            logger.info(f"☀️ Reprise post-veille détectée (+{int(boot_jump)}s) -> push 'post_wake'.")
-            pending_wake_retry = True
-
-        # Vérifie également si status.json est resté sur pre_sleep (ex. poussé par rtcwake_daemon)
-        if not pending_wake_retry and _load_outbox():
-            last_local = _read_json_safe(STATUS_PATH)
-            if last_local and last_local.get("event_type") == "pre_sleep":
-                if (time.time() - float(last_local.get("timestamp_unix", 0))) > 20.0:
+            if boot_jump > 15.0:
+                logger.info(f"☀️ Reprise post-veille détectée (+{int(boot_jump)}s) — attente rtcwake_daemon...")
+                _interruptible_sleep(18.0)
+                if not running:
+                    break
+                last_mono = time.monotonic()
+                last_boot = _clock_boottime()
+                last_local = _read_json_safe(STATUS_PATH)
+                already_pushed = (
+                    last_local
+                    and last_local.get("event_type") in ("post_wake", "sleep_aborted")
+                    and (time.time() - float(last_local.get("timestamp_unix", 0))) < 45.0
+                    and not _load_outbox()
+                )
+                if already_pushed:
+                    logger.info("✓ 'post_wake' déjà envoyé par rtcwake_daemon (doublon évité).")
+                    last_push_wall = float(last_local.get("timestamp_unix", time.time()))
+                    pending_cmd = poll_pending_command(cfg)
+                    if pending_cmd:
+                        _handle_command_if_any(pending_cmd)
+                else:
                     pending_wake_retry = True
 
-        if pending_wake_retry:
-            ok, msg = push_event("post_wake", timeout_sec=cfg["http_timeout_sec"])
-            if ok:
-                logger.info("✓ Push 'post_wake' réussi.")
-                pending_wake_retry = False
-                last_push_mono = now_mono
-            else:
-                if msg == "not_configured":
-                    pending_wake_retry = False
-                else:
-                    logger.debug(f"En attente réseau pour 'post_wake' ({msg})...")
-                    time.sleep(5.0)
-            continue
+            # Si outbox contient un pre_sleep vieux de > 20s sans post_wake
+            if not pending_wake_retry and _load_outbox():
+                last_local = _read_json_safe(STATUS_PATH)
+                if last_local and last_local.get("event_type") == "pre_sleep":
+                    if (time.time() - float(last_local.get("timestamp_unix", 0))) > 20.0:
+                        pending_wake_retry = True
 
-        interval = cfg["heartbeat_interval_sec"]
-        if (now_mono - last_push_mono) >= interval:
-            ok, msg = push_event("heartbeat", timeout_sec=cfg["http_timeout_sec"])
-            last_push_mono = now_mono
-            if ok:
-                logger.info(f"💓 Heartbeat envoyé (prochain dans {interval}s).")
-            elif msg != "not_configured":
-                logger.warning(f"⚠️ Échec heartbeat ({msg}).")
+            if pending_wake_retry:
+                wake_extra = {"actual_sleep_sec": round(boot_jump, 1)} if boot_jump > 15.0 else None
+                ok, msg, rdata = push_event_detailed(
+                    "post_wake", extra=wake_extra, timeout_sec=cfg["http_timeout_sec"]
+                )
+                if ok:
+                    logger.info("✓ Push 'post_wake' réussi.")
+                    pending_wake_retry = False
+                    last_push_wall = time.time()
+                    _handle_command_if_any(rdata.get("pending_command"))
+                else:
+                    if msg == "not_configured":
+                        pending_wake_retry = False
+                    else:
+                        logger.debug(f"En attente réseau pour 'post_wake' ({msg})...")
+                        _interruptible_sleep(5.0)
+                continue
+
+            if deferred_cmd_active:
+                busy, _ = is_other_process_busy(Path(cfg["busy_lock_path"]))
+                if not busy:
+                    fresh_cmd = poll_pending_command(cfg)
+                    _handle_command_if_any(fresh_cmd)
+                    continue
+
+            last_local = _read_json_safe(STATUS_PATH)
+            if last_local and last_local.get("timestamp_unix"):
+                last_push_wall = max(last_push_wall, float(last_local["timestamp_unix"]))
+
+            interval = cfg["heartbeat_interval_sec"]
+            if (time.time() - last_push_wall) >= interval:
+                ok, msg, rdata = push_event_detailed("heartbeat", timeout_sec=cfg["http_timeout_sec"])
+                last_push_wall = time.time()
+                if ok:
+                    logger.info(f"💓 Heartbeat envoyé (prochain dans {interval}s).")
+                    _handle_command_if_any(rdata.get("pending_command"))
+                elif msg != "not_configured":
+                    logger.warning(f"⚠️ Échec heartbeat ({msg}).")
+        except Exception as loop_ex:
+            logger.error(f"⚠️ Erreur inattendue dans la boucle telemetry : {loop_ex}")
+            _interruptible_sleep(5.0)
 
 
 if __name__ == "__main__":

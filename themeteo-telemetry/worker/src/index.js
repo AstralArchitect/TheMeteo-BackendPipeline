@@ -9,6 +9,39 @@ const JWKS_CACHE = {
   keys: new Map(),
 };
 
+let SCHEMA_ENSURED = false;
+
+async function ensureSchema(db) {
+  if (SCHEMA_ENSURED) return;
+  await db.batch([
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS remote_commands (
+        cmd_id TEXT PRIMARY KEY,
+        server_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_ref TEXT,
+        force INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        created_ts INTEGER NOT NULL,
+        created_utc TEXT NOT NULL,
+        expires_ts INTEGER NOT NULL,
+        claimed_ts INTEGER,
+        finished_ts INTEGER,
+        requested_by TEXT,
+        old_commit TEXT,
+        new_commit TEXT,
+        result_message TEXT,
+        output_log TEXT
+      )`
+    ),
+    db.prepare(
+      `CREATE INDEX IF NOT EXISTS idx_remote_commands_server_status
+       ON remote_commands (server_id, status, created_ts ASC)`
+    ),
+  ]);
+  SCHEMA_ENSURED = true;
+}
+
 function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
@@ -224,28 +257,45 @@ function buildSnapshotStatements(db, snap) {
   );
 
   if (["pre_sleep", "post_wake", "sleep_aborted", "boot"].includes(eventType)) {
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO sleep_events (
-            server_id, ts, ts_utc, event_type, sleep_hw_mode, sleep_hw_label,
-            is_snooze, planned_wake_ts, actual_sleep_sec, next_run_label, reason
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          serverId,
-          ts,
-          tsUtc,
-          eventType,
-          slp.sleep_hw_mode || null,
-          slp.sleep_hw_label || null,
-          isSnooze,
-          plannedWakeTs,
-          slp.actual_sleep_sec != null ? Number(slp.actual_sleep_sec) : null,
-          slp.next_run_label || null,
-          slp.reason || null
-        )
-    );
+    if (eventType === "post_wake") {
+      // Déduplique côté D1 si un post_wake est déjà enregistré à ±30s
+      stmts.push({
+        _dedupPostWake: true,
+        serverId,
+        ts,
+        tsUtc,
+        sleepHwMode: slp.sleep_hw_mode || null,
+        sleepHwLabel: slp.sleep_hw_label || null,
+        isSnooze,
+        plannedWakeTs,
+        actualSleepSec: slp.actual_sleep_sec != null ? Number(slp.actual_sleep_sec) : null,
+        nextRunLabel: slp.next_run_label || null,
+        reason: slp.reason || null,
+      });
+    } else {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO sleep_events (
+              server_id, ts, ts_utc, event_type, sleep_hw_mode, sleep_hw_label,
+              is_snooze, planned_wake_ts, actual_sleep_sec, next_run_label, reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            serverId,
+            ts,
+            tsUtc,
+            eventType,
+            slp.sleep_hw_mode || null,
+            slp.sleep_hw_label || null,
+            isSnooze,
+            plannedWakeTs,
+            slp.actual_sleep_sec != null ? Number(slp.actual_sleep_sec) : null,
+            slp.next_run_label || null,
+            slp.reason || null
+          )
+      );
+    }
   }
 
   for (const run of snap.recent_runs || []) {
@@ -375,12 +425,15 @@ function buildTimelineSegments(anchor, points, startTs, endTs, staleOnlineSec, m
 
   if (events.length === 0) {
     return {
-      segments: [],
+      segments: [{ start_ts: startTs, end_ts: endTs, state: "UNMONITORED" }],
       kpis: { sleeping_pct: 0, running_pct: 0, online_pct: 0, anomaly_pct: 0 },
     };
   }
 
   const rawSegments = [];
+  if (!anchor && events[0].ts > startTs) {
+    rawSegments.push({ start_ts: startTs, end_ts: events[0].ts, state: "UNMONITORED" });
+  }
   for (let i = 0; i < events.length; i++) {
     const cur = events[i];
     const segStart = Math.max(startTs, cur.ts);
@@ -427,6 +480,7 @@ function buildTimelineSegments(anchor, points, startTs, endTs, staleOnlineSec, m
   let anomalySec = 0;
 
   for (const s of merged) {
+    if (s.state === "UNMONITORED") continue;
     const d = s.end_ts - s.start_ts;
     totalSec += d;
     if (s.state === "SLEEPING" || s.state === "SLEEPING_SNOOZE") sleepSec += d;
@@ -452,13 +506,37 @@ function downsamplePoints(points, maxPoints = 1500) {
   if (points.length <= maxPoints) return points;
   const step = Math.ceil(points.length / maxPoints);
   const out = [];
-  for (let i = 0; i < points.length; i += step) {
-    out.push(points[i]);
-  }
-  if (out[out.length - 1] !== points[points.length - 1]) {
-    out.push(points[points.length - 1]);
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const isTransition = p.event_type && p.event_type !== "heartbeat";
+    if (i % step === 0 || isTransition || i === points.length - 1) {
+      out.push(p);
+    }
   }
   return out;
+}
+
+async function expireOldCommands(db, nowSec) {
+  await db
+    .prepare(
+      `UPDATE remote_commands SET status = 'EXPIRED', finished_ts = ?
+       WHERE status IN ('PENDING', 'DEFERRED') AND expires_ts < ?`
+    )
+    .bind(nowSec, nowSec)
+    .run();
+}
+
+async function getPendingCommandForServer(db, serverId, nowSec) {
+  await expireOldCommands(db, nowSec);
+  return await db
+    .prepare(
+      `SELECT cmd_id, server_id, action, target_ref, force, status, created_ts, created_utc, expires_ts
+       FROM remote_commands
+       WHERE server_id = ? AND status IN ('PENDING', 'DEFERRED') AND expires_ts >= ?
+       ORDER BY created_ts ASC LIMIT 1`
+    )
+    .bind(serverId, nowSec)
+    .first();
 }
 
 export default {
@@ -474,6 +552,8 @@ export default {
     if (request.method === "GET" && path === "/api/health") {
       return jsonResponse({ ok: true, ts: Math.floor(Date.now() / 1000) }, 200, cors);
     }
+
+    await ensureSchema(env.DB);
 
     if (request.method === "POST" && path === "/api/ingest") {
       const token = extractBearer(request);
@@ -493,17 +573,287 @@ export default {
         return jsonResponse({ error: "Batch must contain 1..50 snapshots" }, 400, cors);
       }
 
-      const stmts = [];
+      const rawStmts = [];
       for (const snap of items) {
         if (!snap || typeof snap !== "object") continue;
-        stmts.push(...buildSnapshotStatements(env.DB, snap));
+        rawStmts.push(...buildSnapshotStatements(env.DB, snap));
+      }
+
+      const stmts = [];
+      for (const st of rawStmts) {
+        if (st && st._dedupPostWake) {
+          const existing = await env.DB.prepare(
+            `SELECT id FROM sleep_events
+             WHERE server_id = ? AND event_type = 'post_wake' AND ABS(ts - ?) <= 30
+             ORDER BY ts DESC LIMIT 1`
+          )
+            .bind(st.serverId, st.ts)
+            .first();
+          if (existing) {
+            stmts.push(
+              env.DB
+                .prepare(
+                  `UPDATE sleep_events
+                   SET ts = ?, ts_utc = ?, actual_sleep_sec = COALESCE(?, actual_sleep_sec)
+                   WHERE id = ?`
+                )
+                .bind(st.ts, st.tsUtc, st.actualSleepSec, existing.id)
+            );
+          } else {
+            stmts.push(
+              env.DB
+                .prepare(
+                  `INSERT INTO sleep_events (
+                    server_id, ts, ts_utc, event_type, sleep_hw_mode, sleep_hw_label,
+                    is_snooze, planned_wake_ts, actual_sleep_sec, next_run_label, reason
+                  ) VALUES (?, ?, ?, 'post_wake', ?, ?, ?, ?, ?, ?, ?)`
+                )
+                .bind(
+                  st.serverId,
+                  st.ts,
+                  st.tsUtc,
+                  st.sleepHwMode,
+                  st.sleepHwLabel,
+                  st.isSnooze,
+                  st.plannedWakeTs,
+                  st.actualSleepSec,
+                  st.nextRunLabel,
+                  st.reason
+                )
+            );
+          }
+        } else {
+          stmts.push(st);
+        }
       }
 
       if (stmts.length > 0) {
         await env.DB.batch(stmts);
       }
 
-      return jsonResponse({ ok: true, ingested: items.length, statements: stmts.length }, 200, cors);
+      const lastSnap = items[items.length - 1] || {};
+      const sid = String(lastSnap.server_id || "themeteo-home").slice(0, 64);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const snapTs = Number(lastSnap.timestamp_unix) || nowSec;
+
+      // Confirme automatiquement un REBOOT en cours dès que le serveur revient après redémarrage
+      const execReboot = await env.DB.prepare(
+        `SELECT cmd_id, claimed_ts FROM remote_commands
+         WHERE server_id = ? AND action = 'REBOOT' AND status = 'EXECUTING'
+         ORDER BY created_ts DESC LIMIT 1`
+      )
+        .bind(sid)
+        .first();
+      if (execReboot) {
+        const bootTs = lastSnap.uptime_sec != null ? snapTs - Number(lastSnap.uptime_sec) : null;
+        const confirmed =
+          lastSnap.event_type === "boot" ||
+          (bootTs != null && execReboot.claimed_ts && bootTs >= Number(execReboot.claimed_ts) - 30);
+        if (confirmed) {
+          await env.DB
+            .prepare(
+              `UPDATE remote_commands
+               SET status = 'SUCCEEDED', finished_ts = ?, result_message = 'Redémarrage confirmé — serveur de retour en ligne.'
+               WHERE cmd_id = ?`
+            )
+            .bind(nowSec, execReboot.cmd_id)
+            .run();
+        }
+      }
+
+      const pendingCommand = await getPendingCommandForServer(env.DB, sid, nowSec);
+      return jsonResponse(
+        {
+          ok: true,
+          ingested: items.length,
+          statements: stmts.length,
+          pending_command: pendingCommand || null,
+        },
+        200,
+        cors
+      );
+    }
+
+    if (request.method === "POST" && path === "/api/commands") {
+      if (!(await authorizeRead(request, env))) {
+        return jsonResponse({ error: "Unauthorized" }, 401, cors);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ error: "Invalid JSON" }, 400, cors);
+      }
+
+      const action = String(body?.action || "").toUpperCase();
+      if (!["REBOOT", "GIT_PULL", "GIT_ROLLBACK"].includes(action)) {
+        return jsonResponse({ error: "Action invalide (REBOOT, GIT_PULL, GIT_ROLLBACK)" }, 400, cors);
+      }
+      const targetRef = body?.target_ref != null ? String(body.target_ref).trim() : null;
+      if (action === "GIT_ROLLBACK" && (!targetRef || !/^[0-9a-fA-F]{7,40}$/.test(targetRef))) {
+        return jsonResponse({ error: "SHA de rollback invalide (7..40 caractères hexadécimaux requis)" }, 400, cors);
+      }
+
+      const serverId = String(body?.server_id || "themeteo-home").slice(0, 64);
+      const force = body?.force ? 1 : 0;
+      const nowSec = Math.floor(Date.now() / 1000);
+      await expireOldCommands(env.DB, nowSec);
+
+      const active = await env.DB.prepare(
+        `SELECT cmd_id, action, status FROM remote_commands
+         WHERE server_id = ? AND (
+           status IN ('PENDING', 'DEFERRED')
+           OR (status = 'EXECUTING' AND COALESCE(claimed_ts, created_ts) > ?)
+         )
+         LIMIT 1`
+      )
+        .bind(serverId, nowSec - 1800)
+        .first();
+
+      if (active) {
+        return jsonResponse(
+          { error: `Une commande (${active.action} / ${active.status}) est déjà en cours ou en attente.` },
+          409,
+          cors
+        );
+      }
+
+      const cmdId = crypto.randomUUID();
+      const createdUtc = new Date(nowSec * 1000).toISOString();
+      const expiresTs = nowSec + 86400;
+      const requestedBy =
+        request.headers.get("Cf-Access-Authenticated-User-Email") ||
+        (body?.requested_by ? String(body.requested_by).slice(0, 120) : "dashboard");
+
+      await env.DB
+        .prepare(
+          `INSERT INTO remote_commands (
+            cmd_id, server_id, action, target_ref, force, status,
+            created_ts, created_utc, expires_ts, requested_by
+          ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)`
+        )
+        .bind(cmdId, serverId, action, targetRef, force, nowSec, createdUtc, expiresTs, requestedBy)
+        .run();
+
+      return jsonResponse(
+        {
+          ok: true,
+          command: {
+            cmd_id: cmdId,
+            server_id: serverId,
+            action,
+            target_ref: targetRef,
+            force,
+            status: "PENDING",
+            created_ts: nowSec,
+            created_utc: createdUtc,
+            expires_ts: expiresTs,
+          },
+        },
+        201,
+        cors
+      );
+    }
+
+    if (request.method === "POST" && path === "/api/commands/cancel") {
+      if (!(await authorizeRead(request, env))) {
+        return jsonResponse({ error: "Unauthorized" }, 401, cors);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ error: "Invalid JSON" }, 400, cors);
+      }
+      const cmdId = String(body?.cmd_id || "").trim();
+      if (!cmdId) {
+        return jsonResponse({ error: "cmd_id requis" }, 400, cors);
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      const res = await env.DB
+        .prepare(
+          `UPDATE remote_commands
+           SET status = 'CANCELLED', finished_ts = ?, result_message = 'Annulée depuis le dashboard.'
+           WHERE cmd_id = ? AND status IN ('PENDING', 'DEFERRED')`
+        )
+        .bind(nowSec, cmdId)
+        .run();
+      if (!res?.meta?.changes) {
+        return jsonResponse({ error: "Commande introuvable ou déjà en cours d'exécution." }, 409, cors);
+      }
+      return jsonResponse({ ok: true, cmd_id: cmdId, status: "CANCELLED" }, 200, cors);
+    }
+
+    if (request.method === "GET" && path === "/api/commands/poll") {
+      const token = extractBearer(request);
+      if (!(await timingSafeEqualStr(token, env.INGEST_API_TOKEN || ""))) {
+        return jsonResponse({ error: "Unauthorized" }, 401, cors);
+      }
+      const sid = String(url.searchParams.get("server_id") || "themeteo-home").slice(0, 64);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const pendingCommand = await getPendingCommandForServer(env.DB, sid, nowSec);
+      return jsonResponse({ ok: true, pending_command: pendingCommand || null }, 200, cors);
+    }
+
+    if (request.method === "POST" && path === "/api/commands/ack") {
+      const token = extractBearer(request);
+      if (!(await timingSafeEqualStr(token, env.INGEST_API_TOKEN || ""))) {
+        return jsonResponse({ error: "Unauthorized" }, 401, cors);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ error: "Invalid JSON" }, 400, cors);
+      }
+      const cmdId = String(body?.cmd_id || "").trim();
+      const status = String(body?.status || "").toUpperCase();
+      if (!cmdId || !["DEFERRED", "EXECUTING", "SUCCEEDED", "FAILED"].includes(status)) {
+        return jsonResponse({ error: "cmd_id ou status invalide" }, 400, cors);
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const resMsg = body?.result_message != null ? String(body.result_message).slice(0, 1000) : null;
+      const outLog = body?.output_log != null ? String(body.output_log).slice(0, 12000) : null;
+      const oldCommit = body?.old_commit != null ? String(body.old_commit).slice(0, 64) : null;
+      const newCommit = body?.new_commit != null ? String(body.new_commit).slice(0, 64) : null;
+
+      if (status === "EXECUTING") {
+        const res = await env.DB
+          .prepare(
+            `UPDATE remote_commands
+             SET status = 'EXECUTING', claimed_ts = ?, result_message = COALESCE(?, result_message), old_commit = COALESCE(?, old_commit)
+             WHERE cmd_id = ? AND status IN ('PENDING', 'DEFERRED') AND expires_ts >= ?`
+          )
+          .bind(nowSec, resMsg, oldCommit, cmdId, nowSec)
+          .run();
+        if (!res?.meta?.changes) {
+          return jsonResponse({ ok: false, cancelled: true, error: "Commande annulée ou expirée" }, 409, cors);
+        }
+        return jsonResponse({ ok: true, cmd_id: cmdId, status: "EXECUTING" }, 200, cors);
+      }
+
+      if (status === "DEFERRED") {
+        await env.DB
+          .prepare(
+            `UPDATE remote_commands SET status = 'DEFERRED', result_message = COALESCE(?, result_message)
+             WHERE cmd_id = ? AND status IN ('PENDING', 'DEFERRED')`
+          )
+          .bind(resMsg, cmdId)
+          .run();
+        return jsonResponse({ ok: true, cmd_id: cmdId, status: "DEFERRED" }, 200, cors);
+      }
+
+      await env.DB
+        .prepare(
+          `UPDATE remote_commands
+           SET status = ?, finished_ts = ?, result_message = ?, output_log = ?,
+               old_commit = COALESCE(?, old_commit), new_commit = COALESCE(?, new_commit)
+           WHERE cmd_id = ?`
+        )
+        .bind(status, nowSec, resMsg, outLog, oldCommit, newCommit, cmdId)
+        .run();
+      return jsonResponse({ ok: true, cmd_id: cmdId, status }, 200, cors);
     }
 
     if (request.method === "GET" && path === "/api/dashboard") {
@@ -550,7 +900,7 @@ export default {
       const sid = stateRow.server_id;
       const statusInfo = computeEffectiveStatus(stateRow, nowSec, staleOnlineSec, missedWakeGraceSec);
 
-      const [anchorRow, hbRes, runsRes, sleepRes, logsRes] = await Promise.all([
+      const [anchorRow, hbRes, runsRes, sleepRes, logsRes, cmdsRes] = await Promise.all([
         env.DB.prepare(
           `SELECT ts, event_type, status, is_snooze, planned_wake_ts
            FROM heartbeats WHERE server_id = ? AND ts < ? ORDER BY ts DESC LIMIT 1`
@@ -583,6 +933,14 @@ export default {
         env.DB.prepare(
           `SELECT log_id, ts, ts_utc, level, source, message
            FROM error_logs WHERE server_id = ? ORDER BY ts DESC LIMIT 30`
+        )
+          .bind(sid)
+          .all(),
+        env.DB.prepare(
+          `SELECT cmd_id, server_id, action, target_ref, force, status,
+                  created_ts, created_utc, expires_ts, claimed_ts, finished_ts,
+                  requested_by, old_commit, new_commit, result_message, output_log
+           FROM remote_commands WHERE server_id = ? ORDER BY created_ts DESC, rowid DESC LIMIT 15`
         )
           .bind(sid)
           .all(),
@@ -637,6 +995,7 @@ export default {
           runs,
           sleep_events: sleepRes.results || [],
           error_logs: logsRes.results || [],
+          commands: cmdsRes.results || [],
         },
         200,
         cors
@@ -676,6 +1035,7 @@ export default {
   },
 
   async scheduled(_controller, env, _ctx) {
+    await ensureSchema(env.DB);
     const retentionDays = Math.max(7, Number(env.RETENTION_DAYS || 90));
     const cutoffTs = Math.floor(Date.now() / 1000) - retentionDays * 86400;
     await env.DB.batch([
@@ -683,6 +1043,7 @@ export default {
       env.DB.prepare("DELETE FROM sleep_events WHERE ts < ?").bind(cutoffTs),
       env.DB.prepare("DELETE FROM error_logs WHERE ts < ?").bind(cutoffTs),
       env.DB.prepare("DELETE FROM pipeline_runs WHERE finished_ts < ?").bind(cutoffTs),
+      env.DB.prepare("DELETE FROM remote_commands WHERE created_ts < ?").bind(cutoffTs),
     ]);
   },
 };

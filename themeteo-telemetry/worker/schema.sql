@@ -90,3 +90,25 @@ CREATE TABLE IF NOT EXISTS error_logs (
 
 CREATE INDEX IF NOT EXISTS idx_error_logs_server_ts
     ON error_logs (server_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS remote_commands (
+    cmd_id TEXT PRIMARY KEY,
+    server_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_ref TEXT,
+    force INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    created_ts INTEGER NOT NULL,
+    created_utc TEXT NOT NULL,
+    expires_ts INTEGER NOT NULL,
+    claimed_ts INTEGER,
+    finished_ts INTEGER,
+    requested_by TEXT,
+    old_commit TEXT,
+    new_commit TEXT,
+    result_message TEXT,
+    output_log TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_remote_commands_server_status
+    ON remote_commands (server_id, status, created_ts ASC);

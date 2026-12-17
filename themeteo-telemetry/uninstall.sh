@@ -18,4 +18,8 @@ if [ -L "/usr/local/bin/themeteo-telemetry" ]; then
     sudo rm -f /usr/local/bin/themeteo-telemetry
 fi
 
+if [ -f "/etc/sudoers.d/themeteo-telemetry" ]; then
+    sudo rm -f /etc/sudoers.d/themeteo-telemetry
+fi
+
 echo "✅ Service themeteo-telemetry désinstallé (telemetry.conf conservé)."

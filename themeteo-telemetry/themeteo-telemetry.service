@@ -9,6 +9,7 @@ WorkingDirectory=/home/matth/Documents/TheMeteo/themeteo-telemetry
 ExecStart=/usr/bin/python3 /home/matth/Documents/TheMeteo/themeteo-telemetry/telemetry_daemon.py
 Restart=always
 RestartSec=15
+SuccessExitStatus=0 143 SIGTERM
 Environment="PYTHONUNBUFFERED=1"
 
 [Install]

@@ -15,7 +15,7 @@ echo "📁 Dossier source : $DIR"
 echo "=============================================================================="
 
 # 1. Rendre exécutables les scripts Python
-chmod +x "$DIR/telemetry_daemon.py" "$DIR/themeteo-telemetry"
+chmod +x "$DIR/telemetry_daemon.py" "$DIR/command_executor.py" "$DIR/themeteo-telemetry"
 
 # 2. Initialiser telemetry.conf depuis l'exemple si absent
 if [ ! -f "$DIR/telemetry.conf" ] && [ -f "$DIR/telemetry.conf.example" ]; then
@@ -28,6 +28,24 @@ fi
 if [ -d "/usr/local/bin" ]; then
     sudo ln -sf "$DIR/themeteo-telemetry" /usr/local/bin/themeteo-telemetry
     echo "✓ CLI 'themeteo-telemetry' synchronisé dans /usr/local/bin/themeteo-telemetry"
+fi
+
+# 3b. Règle sudoers sécurisée (validée via visudo -cf) pour reboot & restart cpu-frequency
+SUDOERS_FILE="/etc/sudoers.d/themeteo-telemetry"
+TMP_SUDOERS="$(mktemp /tmp/themeteo-telemetry-sudoers.XXXXXX)"
+echo "$USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl reboot, /bin/systemctl reboot, /usr/sbin/reboot, /sbin/reboot, /usr/bin/systemctl restart cpu-frequency.service" > "$TMP_SUDOERS"
+if sudo visudo -cf "$TMP_SUDOERS" >/dev/null 2>&1; then
+    sudo install -m 0440 -o root -g root "$TMP_SUDOERS" "$SUDOERS_FILE"
+    echo "✓ Règle sudoers validée et installée dans $SUDOERS_FILE"
+else
+    echo "⚠️  Échec validation visudo : règle sudoers non installée."
+fi
+rm -f "$TMP_SUDOERS"
+
+# 3c. Activation du linger systemd (autonomie headless au boot)
+if command -v loginctl >/dev/null 2>&1; then
+    sudo loginctl enable-linger "$USER" 2>/dev/null || true
+    echo "✓ Linger systemd activé pour $USER."
 fi
 
 # 4. Déploiement de l'unité systemd utilisateur

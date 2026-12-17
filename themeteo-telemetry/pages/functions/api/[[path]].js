@@ -85,10 +85,17 @@ async function verifyAccessJwtIfConfigured(request, env) {
 
 export async function onRequest(context) {
   const { request, env } = context;
+  const reqUrl = new URL(request.url);
+  const path = reqUrl.pathname;
 
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    return new Response(JSON.stringify({ error: "Method Not Allowed" }), {
-      status: 405,
+  const isReadMethod = request.method === "GET" || request.method === "HEAD";
+  const isAllowedPost =
+    request.method === "POST" && (path === "/api/commands" || path === "/api/commands/cancel");
+
+  if (!isReadMethod && !isAllowedPost) {
+    const status = request.method === "POST" ? 403 : 405;
+    return new Response(JSON.stringify({ error: status === 403 ? "Forbidden" : "Method Not Allowed" }), {
+      status,
       headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
     });
   }
@@ -101,7 +108,6 @@ export async function onRequest(context) {
     });
   }
 
-  const reqUrl = new URL(request.url);
   const targetHeaders = new Headers();
   targetHeaders.set("Accept", "application/json");
   if (env.READ_API_TOKEN) {
@@ -111,14 +117,24 @@ export async function onRequest(context) {
   if (accessJwt) {
     targetHeaders.set("Cf-Access-Jwt-Assertion", accessJwt);
   }
+  const accessEmail = request.headers.get("Cf-Access-Authenticated-User-Email");
+  if (accessEmail) {
+    targetHeaders.set("Cf-Access-Authenticated-User-Email", accessEmail);
+  }
+
+  const fetchOpts = {
+    method: request.method,
+    headers: targetHeaders,
+  };
+  if (isAllowedPost) {
+    targetHeaders.set("Content-Type", request.headers.get("Content-Type") || "application/json");
+    fetchOpts.body = await request.text();
+  }
 
   let upstreamResp;
   if (env.TELEMETRY_WORKER) {
     const internalUrl = `https://telemetry-worker${reqUrl.pathname}${reqUrl.search}`;
-    upstreamResp = await env.TELEMETRY_WORKER.fetch(internalUrl, {
-      method: request.method,
-      headers: targetHeaders,
-    });
+    upstreamResp = await env.TELEMETRY_WORKER.fetch(internalUrl, fetchOpts);
   } else {
     const base = (env.WORKER_API_URL || "").trim().replace(/\/+$/, "");
     if (!base) {
@@ -128,10 +144,7 @@ export async function onRequest(context) {
       );
     }
     const targetUrl = `${base}${reqUrl.pathname}${reqUrl.search}`;
-    upstreamResp = await fetch(targetUrl, {
-      method: request.method,
-      headers: targetHeaders,
-    });
+    upstreamResp = await fetch(targetUrl, fetchOpts);
   }
 
   const respHeaders = new Headers(upstreamResp.headers);

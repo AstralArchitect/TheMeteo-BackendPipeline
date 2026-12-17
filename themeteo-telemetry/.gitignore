@@ -1,6 +1,7 @@
 telemetry.conf
 status.json
 outbox.json
+executed_commands.json
 __pycache__/
 *.pyc
 .wrangler/

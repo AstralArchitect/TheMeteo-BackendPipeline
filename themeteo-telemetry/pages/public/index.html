@@ -83,9 +83,30 @@
             <span><i class="dot st-run"></i>Calcul Météo</span>
             <span><i class="dot st-online"></i>Éveillé (Idle/Bureau)</span>
             <span><i class="dot st-anomaly"></i>Anomalie (Crash / Réveil raté)</span>
+            <span><i class="dot st-unmonitored"></i>Non supervisé</span>
           </div>
         </div>
         <div class="charts-grid" id="charts-grid"></div>
+      </section>
+
+      <!-- Contrôle & Maintenance à Distance -->
+      <section class="section">
+        <div class="section-header">
+          <h3>Contrôle &amp; Maintenance à Distance</h3>
+          <span class="section-meta" id="control-meta">—</span>
+        </div>
+        <div class="card control-card">
+          <div class="control-top">
+            <div class="git-summary" id="git-summary">Chargement de l'état Git...</div>
+            <div class="control-actions">
+              <button class="btn-ctrl btn-pull" id="btn-git-pull">⬇ Git Pull (main)</button>
+              <button class="btn-ctrl btn-rollback" id="btn-git-rollback">↩ Rollback Commit...</button>
+              <button class="btn-ctrl btn-reboot" id="btn-reboot">⟳ Redémarrer</button>
+            </div>
+          </div>
+          <div class="active-cmd-banner hidden" id="active-cmd-banner"></div>
+          <div class="commands-history" id="commands-list"></div>
+        </div>
       </section>
 
       <!-- Historique Runs + Logs & Événements Veille -->
@@ -111,6 +132,18 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <div class="modal-backdrop hidden" id="cmd-modal">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h3 id="modal-title">Confirmer l'action</h3>
+      <p class="modal-desc" id="modal-desc"></p>
+      <div id="modal-extra" class="modal-extra"></div>
+      <div class="modal-actions">
+        <button class="btn-refresh" id="modal-cancel">Annuler</button>
+        <button class="btn-ctrl" id="modal-confirm">Confirmer</button>
+      </div>
+    </div>
   </div>
 
   <div class="tooltip hidden" id="tooltip"></div>

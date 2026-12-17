@@ -31,6 +31,19 @@
     runsList: document.getElementById("runs-list"),
     logsPanel: document.getElementById("logs-panel"),
     sleepsPanel: document.getElementById("sleeps-panel"),
+    controlMeta: document.getElementById("control-meta"),
+    gitSummary: document.getElementById("git-summary"),
+    btnGitPull: document.getElementById("btn-git-pull"),
+    btnGitRollback: document.getElementById("btn-git-rollback"),
+    btnReboot: document.getElementById("btn-reboot"),
+    activeCmdBanner: document.getElementById("active-cmd-banner"),
+    commandsList: document.getElementById("commands-list"),
+    cmdModal: document.getElementById("cmd-modal"),
+    modalTitle: document.getElementById("modal-title"),
+    modalDesc: document.getElementById("modal-desc"),
+    modalExtra: document.getElementById("modal-extra"),
+    modalCancel: document.getElementById("modal-cancel"),
+    modalConfirm: document.getElementById("modal-confirm"),
     tooltip: document.getElementById("tooltip"),
   };
 
@@ -251,6 +264,14 @@
     return "ok";
   }
 
+  function formatPowerProfile(hw) {
+    const lbl = String(hw.power_profile_label || "");
+    if (lbl.includes("DÉROGATION") || hw.override_active) return "Boost Dérogation";
+    if (lbl.includes("UTILISATEUR ACTIF")) return `Actif ${hw.power_limit_w ?? "?"}W`;
+    if (lbl.includes("PLANNING")) return `Planning ${hw.power_limit_w ?? "?"}W`;
+    return hw.power_profile_mode || "auto";
+  }
+
   function renderHardware(data) {
     const hw = data.latest?.hardware;
     if (!hw) {
@@ -284,7 +305,7 @@
         <div class="hw-big">${hw.power_limit_w != null ? `${hw.power_limit_w} W` : "—"} <span class="muted" style="font-size:0.95rem">/ ${hw.hw_max_power_w ?? "—"} W</span></div>
         <div class="bar-track"><div class="bar-fill" style="width:${powerRatio}%"></div></div>
         <div class="hw-sub"><span>Temp CPU / NVMe</span><span>${hw.cpu_temp_c != null ? `${hw.cpu_temp_c} °C` : "—"} / ${hw.nvme_temp_c != null ? `${hw.nvme_temp_c} °C` : "—"}</span></div>
-        <div class="hw-sub"><span>Conso RAPL / Mode</span><span>${hw.actual_power_w != null ? `${hw.actual_power_w} W` : "N/A"} · ${esc(hw.power_profile_mode || "auto")}</span></div>
+        <div class="hw-sub"><span>Conso RAPL / Mode</span><span>${hw.actual_power_w != null ? `${hw.actual_power_w} W` : "N/A"} · ${esc(formatPowerProfile(hw))}</span></div>
       </div>
 
       <div class="hw-card">
@@ -338,6 +359,7 @@
       ONLINE: "st-online",
       MISSED_WAKE: "st-anomaly",
       OFFLINE_UNEXPECTED: "st-anomaly",
+      UNMONITORED: "st-unmonitored",
     };
 
     const segLabel = {
@@ -347,6 +369,7 @@
       ONLINE: "Éveillé (Idle/Bureau)",
       MISSED_WAKE: "Réveil RTC raté",
       OFFLINE_UNEXPECTED: "Hors ligne inattendu",
+      UNMONITORED: "Avant mise en service",
     };
 
     if (segs.length === 0) {
@@ -389,10 +412,11 @@
 
     const vals = series.map(extractor).filter((v) => v != null && !Number.isNaN(v));
     const latestVal = vals.length > 0 ? vals[vals.length - 1] : null;
-    const maxV = maxValOverride != null ? maxValOverride : Math.max(minVal + 1, ...(vals.length ? vals : [100]));
+    const effMin = typeof minVal === "function" ? minVal(vals) : minVal;
+    const maxV = maxValOverride != null ? maxValOverride : Math.max(effMin + 1, ...(vals.length ? vals : [100]));
 
     const xOf = (ts) => padL + ((ts - startTs) / span) * plotW;
-    const yOf = (v) => padT + plotH - (Math.max(minVal, Math.min(maxV, v)) - minVal) / (maxV - minVal) * plotH;
+    const yOf = (v) => padT + plotH - (Math.max(effMin, Math.min(maxV, v)) - effMin) / (maxV - effMin) * plotH;
 
     // Zones ombrées pendant la veille
     const sleepRects = (segments || [])
@@ -405,27 +429,32 @@
       })
       .join("");
 
-    // Découpe la courbe en sous-segments continus (coupe si point SLEEPING ou trou > 25 min)
+    // Découpe la courbe en sous-segments continus et conserve les points isolés
     const paths = [];
+    const isolatedPts = [];
     let curPts = [];
     let prevTs = null;
+    const flushSegment = () => {
+      if (curPts.length >= 2) paths.push(curPts);
+      else if (curPts.length === 1) isolatedPts.push(curPts[0]);
+      curPts = [];
+    };
+
     for (const p of series) {
       const v = extractor(p);
       const isSleepPt = p.status === "SLEEPING" || p.event_type === "pre_sleep";
       if (v == null || Number.isNaN(v) || (prevTs != null && p.ts - prevTs > 1500)) {
-        if (curPts.length >= 2) paths.push(curPts);
-        curPts = [];
+        flushSegment();
       }
       if (v != null && !Number.isNaN(v)) {
         curPts.push([xOf(p.ts), yOf(v)]);
       }
       if (isSleepPt) {
-        if (curPts.length >= 2) paths.push(curPts);
-        curPts = [];
+        flushSegment();
       }
       prevTs = p.ts;
     }
-    if (curPts.length >= 2) paths.push(curPts);
+    flushSegment();
 
     const pathTags = paths
       .map((pts) => {
@@ -434,16 +463,9 @@
       })
       .join("");
 
-    const dots =
-      paths.length === 0 && series.length > 0
-        ? series
-            .map((p) => {
-              const v = extractor(p);
-              if (v == null) return "";
-              return `<circle cx="${xOf(p.ts).toFixed(1)}" cy="${yOf(v).toFixed(1)}" r="2.5" fill="${color}" />`;
-            })
-            .join("")
-        : "";
+    const dots = isolatedPts
+      .map((pt) => `<circle cx="${pt[0].toFixed(1)}" cy="${pt[1].toFixed(1)}" r="2.5" fill="${color}" />`)
+      .join("");
 
     return `
       <div class="chart-card">
@@ -451,12 +473,12 @@
           <span class="chart-title">${esc(title)}</span>
           <span class="chart-val">${latestVal != null ? `${latestVal} ${esc(unit)}` : "—"}</span>
         </div>
-        <svg viewBox="0 0 ${W} ${H}" class="chart-svg" preserveAspectRatio="none">
+        <svg viewBox="0 0 ${W} ${H}" class="chart-svg">
           ${sleepRects}
           <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="#243047" stroke-dasharray="3 3" />
           <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#243047" />
           <text x="4" y="${padT + 9}" fill="#8b9bb4" font-size="10" font-family="monospace">${Math.round(maxV)}</text>
-          <text x="4" y="${padT + plotH}" fill="#8b9bb4" font-size="10" font-family="monospace">${Math.round(minVal)}</text>
+          <text x="4" y="${padT + plotH}" fill="#8b9bb4" font-size="10" font-family="monospace">${Math.round(effMin)}</text>
           ${pathTags}
           ${dots}
         </svg>
@@ -493,7 +515,7 @@
         startTs,
         endTs,
         extractor: (p) => p.cpu_temp_c,
-        minVal: 20,
+        minVal: (vals) => (vals.length ? Math.min(15, Math.floor(Math.min(...vals) - 2)) : 10),
         maxValOverride: 100,
       }),
       buildSvgChart({
@@ -610,13 +632,149 @@
     }
   }
 
+  let pendingModalConfirm = null;
+
+  function closeModal() {
+    els.cmdModal.classList.add("hidden");
+    pendingModalConfirm = null;
+  }
+
+  function openModal({ title, desc, extraHtml = "", confirmLabel = "Confirmer", onConfirm }) {
+    els.modalTitle.textContent = title;
+    els.modalDesc.textContent = desc;
+    els.modalExtra.innerHTML = extraHtml;
+    els.modalConfirm.textContent = confirmLabel;
+    pendingModalConfirm = onConfirm;
+    els.cmdModal.classList.remove("hidden");
+  }
+
+  async function sendCommand(payload) {
+    const resp = await fetch("/api/commands", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ server_id: state.data?.server_id || "themeteo-home", ...payload }),
+    });
+    const out = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(out.error || `HTTP ${resp.status}`);
+    }
+    await fetchDashboard();
+  }
+
+  async function cancelCommand(cmdId) {
+    const resp = await fetch("/api/commands/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ cmd_id: cmdId }),
+    });
+    if (!resp.ok) {
+      const out = await resp.json().catch(() => ({}));
+      alert(out.error || `Erreur HTTP ${resp.status}`);
+    }
+    await fetchDashboard();
+  }
+
+  function renderCommands(data) {
+    const git = data.latest?.git || {};
+    const caps = data.latest?.capabilities || {};
+    const cmds = data.commands || [];
+
+    if (!git.available) {
+      els.gitSummary.innerHTML = `<span class="git-pill">État Git non encore remonté</span>`;
+    } else {
+      const branchLabel = git.detached ? "DETACHED HEAD" : (git.branch || "main");
+      const dirtyLabel = git.dirty ? `Modifié (${git.dirty_files_count})` : "Propre";
+      els.gitSummary.innerHTML = `
+        <span class="git-pill">${esc(branchLabel)}</span>
+        <span class="git-pill">${esc(git.head_short || "—")}</span>
+        <span class="git-pill ${git.dirty ? "warn" : "ok"}">${esc(dirtyLabel)}</span>
+        <span class="muted">${esc(git.head_subject || "")}</span>
+      `;
+    }
+
+    const rebootReady = caps.reboot_nopasswd ? "Prêt (sudoers OK)" : "Non vérifié (lancer ./update.sh)";
+    els.controlMeta.textContent = `Reboot Sudo : ${rebootReady}`;
+
+    const activeCmd = cmds.find((c) => ["PENDING", "DEFERRED", "EXECUTING"].includes(c.status));
+    const hasActive = Boolean(activeCmd);
+    els.btnGitPull.disabled = hasActive;
+    els.btnGitRollback.disabled = hasActive;
+    els.btnReboot.disabled = hasActive;
+
+    if (activeCmd) {
+      let hint = "En attente du prochain contact du serveur (au réveil RTC ou au prochain heartbeat).";
+      if (activeCmd.status === "DEFERRED") hint = activeCmd.result_message || "Différée : calcul météo en cours.";
+      if (activeCmd.status === "EXECUTING") hint = activeCmd.result_message || "Exécution en cours sur le serveur...";
+      els.activeCmdBanner.classList.remove("hidden");
+      els.activeCmdBanner.innerHTML = `
+        <div>
+          <span class="cmd-badge ${esc(activeCmd.status)}">${esc(activeCmd.status)}</span>
+          <strong style="margin-left:6px">${esc(activeCmd.action)}</strong>
+          ${activeCmd.target_ref ? `<span class="mono muted">(${esc(activeCmd.target_ref.slice(0, 7))})</span>` : ""}
+          <div class="muted" style="font-size:0.78rem;margin-top:3px">${esc(hint)}</div>
+        </div>
+        ${
+          activeCmd.status !== "EXECUTING"
+            ? `<button class="btn-refresh" id="btn-cancel-active-cmd">Annuler</button>`
+            : ""
+        }
+      `;
+      const cancelBtn = document.getElementById("btn-cancel-active-cmd");
+      if (cancelBtn) {
+        cancelBtn.addEventListener("click", () => cancelCommand(activeCmd.cmd_id));
+      }
+    } else {
+      els.activeCmdBanner.classList.add("hidden");
+      els.activeCmdBanner.innerHTML = "";
+    }
+
+    if (cmds.length === 0) {
+      els.commandsList.innerHTML = `<div class="empty-state">Aucune commande distante envoyée.</div>`;
+      return;
+    }
+
+    els.commandsList.innerHTML = cmds
+      .map((c, idx) => {
+        const commitsDiff =
+          c.old_commit && c.new_commit ? `${c.old_commit.slice(0, 7)} → ${c.new_commit.slice(0, 7)}` : (c.target_ref ? c.target_ref.slice(0, 7) : "");
+        return `
+          <div class="run-item">
+            <div class="run-summary" data-cmd-idx="${idx}">
+              <div>
+                <span class="cmd-badge ${esc(c.status)}">${esc(c.status)}</span>
+                <strong style="margin-left:6px;font-size:0.84rem">${esc(c.action)}</strong>
+                ${commitsDiff ? `<span class="mono muted" style="font-size:0.76rem;margin-left:6px">${esc(commitsDiff)}</span>` : ""}
+              </div>
+              <div class="mono muted" style="font-size:0.76rem">${fmtDateTime(c.created_ts)} ${c.output_log ? "▾" : ""}</div>
+            </div>
+            ${c.result_message ? `<div class="muted" style="font-size:0.78rem;margin-top:4px">${esc(c.result_message)}</div>` : ""}
+            ${c.output_log ? `<pre class="run-steps hidden mono" id="cmd-log-${idx}" style="white-space:pre-wrap;margin-bottom:0">${esc(c.output_log)}</pre>` : ""}
+          </div>
+        `;
+      })
+      .join("");
+
+    els.commandsList.querySelectorAll(".run-summary").forEach((node) => {
+      node.addEventListener("click", () => {
+        const idx = node.getAttribute("data-cmd-idx");
+        const box = document.getElementById(`cmd-log-${idx}`);
+        if (box) box.classList.toggle("hidden");
+      });
+    });
+  }
+
   function scheduleNextPoll(data) {
     if (state.pollTimer) clearTimeout(state.pollTimer);
     let intervalMs = 300_000; // 5 min par défaut
-    const plannedTs = data?.latest?.sleep?.planned_wake_ts;
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (plannedTs && Math.abs(plannedTs - nowSec) < 600) {
-      intervalMs = 60_000; // 1 min autour de l'heure prévue de réveil
+    const hasActiveCmd = (data?.commands || []).some((c) => ["PENDING", "DEFERRED", "EXECUTING"].includes(c.status));
+    if (hasActiveCmd) {
+      intervalMs = 10_000; // 10s tant qu'une commande est active
+    } else {
+      const plannedTs = data?.latest?.sleep?.planned_wake_ts;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (plannedTs && Math.abs(plannedTs - nowSec) < 600) {
+        intervalMs = 60_000; // 1 min autour de l'heure prévue de réveil
+      }
     }
     state.pollTimer = setTimeout(fetchDashboard, intervalMs);
   }
@@ -636,6 +794,7 @@
       renderHardware(data);
       renderTimeline(data);
       renderCharts(data);
+      renderCommands(data);
       renderRuns(data);
       renderLogsAndSleeps(data);
       scheduleNextPoll(data);
@@ -668,6 +827,83 @@
   });
 
   els.btnRefresh.addEventListener("click", fetchDashboard);
+  els.modalCancel.addEventListener("click", closeModal);
+  els.cmdModal.addEventListener("click", (e) => {
+    if (e.target === els.cmdModal) closeModal();
+  });
+  els.modalConfirm.addEventListener("click", async () => {
+    if (!pendingModalConfirm) return;
+    els.modalConfirm.disabled = true;
+    try {
+      await pendingModalConfirm();
+      closeModal();
+    } catch (err) {
+      alert(`Erreur : ${err.message || err}`);
+    } finally {
+      els.modalConfirm.disabled = false;
+    }
+  });
+
+  els.btnGitPull.addEventListener("click", () => {
+    openModal({
+      title: "Mettre à jour le serveur (Git Pull)",
+      desc: "Le serveur va récupérer origin/main, compiler c_core, valider la syntaxe Python et redémarrer les services. En cas d'erreur, un auto-rollback restaurera le commit précédent.",
+      confirmLabel: "Lancer Git Pull",
+      onConfirm: () => sendCommand({ action: "GIT_PULL" }),
+    });
+  });
+
+  els.btnGitRollback.addEventListener("click", () => {
+    const commits = state.data?.latest?.git?.recent_commits || [];
+    const optionsHtml = commits
+      .map((c) => `<option value="${esc(c.sha)}">${esc(c.short)} — ${esc(c.subject)}</option>`)
+      .join("");
+    openModal({
+      title: "Rollback vers un commit précis",
+      desc: "Sélectionnez un commit récent ou saisissez un SHA (7 à 40 caractères hexadécimaux). La brique télémétrie reste préservée.",
+      extraHtml: `
+        ${commits.length ? `<label>Commits récents :<select class="modal-select" id="rb-select"><option value="">— Choisir —</option>${optionsHtml}</select></label>` : ""}
+        <label>SHA cible :<input class="modal-input" id="rb-input" placeholder="ex: 1a0f09e" /></label>
+      `,
+      confirmLabel: "Exécuter le Rollback",
+      onConfirm: () => {
+        const sel = document.getElementById("rb-select");
+        const inp = document.getElementById("rb-input");
+        const sha = (inp?.value || sel?.value || "").trim();
+        if (!/^[0-9a-fA-F]{7,40}$/.test(sha)) {
+          throw new Error("SHA invalide (7 à 40 caractères hexadécimaux requis).");
+        }
+        return sendCommand({ action: "GIT_ROLLBACK", target_ref: sha });
+      },
+    });
+    setTimeout(() => {
+      const sel = document.getElementById("rb-select");
+      const inp = document.getElementById("rb-input");
+      if (sel && inp) {
+        sel.addEventListener("change", () => {
+          if (sel.value) inp.value = sel.value;
+        });
+      }
+    }, 0);
+  });
+
+  els.btnReboot.addEventListener("click", () => {
+    openModal({
+      title: "Redémarrer le serveur",
+      desc: "Le serveur exécutera un redémarrage système complet dès qu'il est joignable (triple protection anti-boucle active).",
+      extraHtml: `
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="reboot-force" />
+          <span>Forcer immédiatement même si un calcul météo est en cours</span>
+        </label>
+      `,
+      confirmLabel: "Confirmer le Reboot",
+      onConfirm: () => {
+        const force = Boolean(document.getElementById("reboot-force")?.checked);
+        return sendCommand({ action: "REBOOT", force });
+      },
+    });
+  });
 
   state.tickTimer = setInterval(updateLiveCounters, 1000);
   fetchDashboard();
