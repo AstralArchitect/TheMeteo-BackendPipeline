@@ -520,91 +520,21 @@ int tm_ifs_mid_parse_step(
     compute_ms += (omp_get_wtime() - tc0) * 1000.0;
 
     /* ======================================================================
-     * PASSE 4 : Precipitations (tp, sf) + PoP + WMO + Stats
+     * PASSE 4 : Precipitations (tp dans buf_a, sf dans buf_b) + PoP + WMO + Stats
      * ====================================================================== */
-    int32_t n_sf = 0;
-    if (idx.var_count[TM_MID_VAR_SF] > 0) {
-        rc = tm_ifs_mid_decode_var(ctx, &idx, TM_MID_VAR_SF, buf_a, &n_sf, &decode_ms);
-        if (rc != TM_OK) { tm_ifs_mid_free_index(&idx); return rc; }
-    }
-    tc0 = omp_get_wtime();
-    const int has_prev_sf = ctx->has_prev_sf_ens;
-#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
-    const float decum_scale = (dt_hours > 0.0f) ? (3000.0f / dt_hours) : 0.0f;
-    const __m256 v_decum_scale = _mm256_set1_ps(decum_scale);
-    const __m256 v_zero = _mm256_setzero_ps();
-
-    #pragma omp parallel for schedule(static)
-    for (int32_t p = 0; p < vec_count; p += 8) {
-        __m256 sf_med = v_zero;
-        if (n_sf > 0) {
-            __m256 sf_vals[TM_MID_MAX_MEMBERS];
-            int is_contig = (!active_idx) || (active_idx[p + 7] - active_idx[p] == 7);
-            int32_t base_g = active_idx ? active_idx[p] : p;
-            for (int32_t m = 0; m < n_sf; ++m) {
-                size_t moff = (size_t)m * (size_t)n_pts;
-                __m256 curr_m = mid_load_8_f32(buf_a + moff, active_idx, p);
-                __m256 prev_m = v_zero;
-                uint16_t* prev_ptr = ctx->prev_sf_ens + moff;
-                if (has_prev_sf) {
-                    __m128i hp;
-                    if (is_contig) {
-                        hp = _mm_loadu_si128((const __m128i*)(prev_ptr + base_g));
-                    } else {
-                        uint16_t tmp_h[8];
-                        for (int j = 0; j < 8; ++j) tmp_h[j] = prev_ptr[active_idx[p + j]];
-                        hp = _mm_loadu_si128((const __m128i*)tmp_h);
-                    }
-                    prev_m = _mm256_cvtph_ps(hp);
-                }
-                __m128i hc = _mm256_cvtps_ph(curr_m, 0);
-                if (is_contig) {
-                    _mm_storeu_si128((__m128i*)(prev_ptr + base_g), hc);
-                } else {
-                    uint16_t tmp_h[8];
-                    _mm_storeu_si128((__m128i*)tmp_h, hc);
-                    for (int j = 0; j < 8; ++j) prev_ptr[active_idx[p + j]] = tmp_h[j];
-                }
-                sf_vals[m] = _mm256_max_ps(v_zero, _mm256_mul_ps(_mm256_sub_ps(curr_m, prev_m), v_decum_scale));
-            }
-            tm_avx2_sort_8wide(sf_vals, n_sf);
-            sf_med = tm_avx2_round_precip_ps(sf_vals[n_sf / 2]);
-        }
-        mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, snow_precipitation), sf_med);
-    }
-    for (int32_t p = vec_count; p < out_count; ++p) {
-#else
-    #pragma omp parallel for schedule(static)
-    for (int32_t p = 0; p < out_count; ++p) {
-#endif
-        float sf_med = 0.0f;
-        if (n_sf > 0) {
-            int32_t gidx = active_idx ? active_idx[p] : p;
-            float sf_vals[TM_MID_MAX_MEMBERS];
-            for (int32_t m = 0; m < n_sf; ++m) {
-                size_t off = (size_t)m * (size_t)n_pts + (size_t)gidx;
-                float curr_m = buf_a[off];
-                float prev_m = has_prev_sf ? tm_mid_f16_to_f32(ctx->prev_sf_ens[off]) : 0.0f;
-                ctx->prev_sf_ens[off] = tm_mid_f32_to_f16(curr_m);
-                float mm_h = tm_decumulate_mm_per_h(curr_m, prev_m, has_prev_sf, dt_hours);
-                sf_vals[m] = mm_h * 3.0f;
-            }
-            sf_med = tm_mid_round_precip(tm_ens_median(sf_vals, n_sf));
-        }
-        out_points[p].snow_precipitation = tm_mid_f32_to_f16(sf_med);
-    }
-    if (n_sf > 0) {
-        ctx->has_prev_sf_ens = 1;
-    }
-    compute_ms += (omp_get_wtime() - tc0) * 1000.0;
-
-    int32_t n_tp = 0;
+    int32_t n_tp = 0, n_sf = 0;
     if (idx.var_count[TM_MID_VAR_TP] > 0) {
         rc = tm_ifs_mid_decode_var(ctx, &idx, TM_MID_VAR_TP, buf_a, &n_tp, &decode_ms);
         if (rc != TM_OK) { tm_ifs_mid_free_index(&idx); return rc; }
     }
+    if (idx.var_count[TM_MID_VAR_SF] > 0) {
+        rc = tm_ifs_mid_decode_var(ctx, &idx, TM_MID_VAR_SF, buf_b, &n_sf, &decode_ms);
+        if (rc != TM_OK) { tm_ifs_mid_free_index(&idx); return rc; }
+    }
     tc0 = omp_get_wtime();
     const int has_prev_tp = ctx->has_prev_ens;
+    const int has_prev_sf = ctx->has_prev_sf_ens;
+    const float decum_scale = (dt_hours > 0.0f) ? (3000.0f / dt_hours) : 0.0f;
     TmMidStatsAccum g_acc;
     tm_mid_stats_init(&g_acc);
 
@@ -614,6 +544,10 @@ int tm_ifs_mid_parse_step(
         tm_mid_stats_init(&l_acc);
 
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+        const __m256 v_decum_scale = _mm256_set1_ps(decum_scale);
+        const __m256 v_zero = _mm256_setzero_ps();
+        const __m256 v_one = _mm256_set1_ps(1.0f);
+        const __m256 v_eps_tp = _mm256_set1_ps(1e-4f);
         __m256 v_t_min = _mm256_set1_ps(1e9f);
         __m256 v_t_max = _mm256_set1_ps(-1e9f);
         __m256 v_pop_max = _mm256_setzero_ps();
@@ -623,40 +557,90 @@ int tm_ifs_mid_parse_step(
 
         #pragma omp for schedule(static)
         for (int32_t p = 0; p < vec_count; p += 8) {
-            __m256 pop = v_zero, tp10 = v_zero, tp50 = v_zero, tp90 = v_zero;
+            __m256 pop = v_zero, tp10 = v_zero, tp50 = v_zero, tp90 = v_zero, sf_med = v_zero;
+            int is_contig = (!active_idx) || (active_idx[p + 7] - active_idx[p] == 7);
+            int32_t base_g = active_idx ? active_idx[p] : p;
+
             if (n_tp > 0) {
                 __m256 tp_vals[TM_MID_MAX_MEMBERS];
                 __m256i wet_cnt = _mm256_setzero_si256();
-                int is_contig = (!active_idx) || (active_idx[p + 7] - active_idx[p] == 7);
-                int32_t base_g = active_idx ? active_idx[p] : p;
+                __m256 sum_tp = v_zero;
+                __m256 sum_sf = v_zero;
+
                 for (int32_t m = 0; m < n_tp; ++m) {
                     size_t moff = (size_t)m * (size_t)n_pts;
-                    __m256 curr_m = mid_load_8_f32(buf_a + moff, active_idx, p);
-                    __m256 prev_m = v_zero;
-                    uint16_t* prev_ptr = ctx->prev_tp_ens + moff;
+                    __m256 curr_tp = mid_load_8_f32(buf_a + moff, active_idx, p);
+                    __m256 prev_tp = v_zero;
+                    uint16_t* prev_tp_ptr = ctx->prev_tp_ens + moff;
                     if (has_prev_tp) {
                         __m128i hp;
                         if (is_contig) {
-                            hp = _mm_loadu_si128((const __m128i*)(prev_ptr + base_g));
+                            hp = _mm_loadu_si128((const __m128i*)(prev_tp_ptr + base_g));
                         } else {
                             uint16_t tmp_h[8];
-                            for (int j = 0; j < 8; ++j) tmp_h[j] = prev_ptr[active_idx[p + j]];
+                            for (int j = 0; j < 8; ++j) tmp_h[j] = prev_tp_ptr[active_idx[p + j]];
                             hp = _mm_loadu_si128((const __m128i*)tmp_h);
                         }
-                        prev_m = _mm256_cvtph_ps(hp);
+                        prev_tp = _mm256_cvtph_ps(hp);
                     }
-                    __m128i hc = _mm256_cvtps_ph(curr_m, 0);
+                    __m128i hc_tp = _mm256_cvtps_ph(curr_tp, 0);
                     if (is_contig) {
-                        _mm_storeu_si128((__m128i*)(prev_ptr + base_g), hc);
+                        _mm_storeu_si128((__m128i*)(prev_tp_ptr + base_g), hc_tp);
                     } else {
                         uint16_t tmp_h[8];
-                        _mm_storeu_si128((__m128i*)tmp_h, hc);
-                        for (int j = 0; j < 8; ++j) prev_ptr[active_idx[p + j]] = tmp_h[j];
+                        _mm_storeu_si128((__m128i*)tmp_h, hc_tp);
+                        for (int j = 0; j < 8; ++j) prev_tp_ptr[active_idx[p + j]] = tmp_h[j];
                     }
-                    __m256 mm_3h = _mm256_max_ps(v_zero, _mm256_mul_ps(_mm256_sub_ps(curr_m, prev_m), v_decum_scale));
-                    wet_cnt = _mm256_sub_epi32(wet_cnt, _mm256_castps_si256(_mm256_cmp_ps(mm_3h, v_wet_thr, _CMP_GT_OQ)));
-                    tp_vals[m] = mm_3h;
+                    __m256 curr_tp_q = _mm256_cvtph_ps(hc_tp);
+                    __m256 tp_3h = _mm256_max_ps(v_zero, _mm256_mul_ps(_mm256_sub_ps(curr_tp_q, prev_tp), v_decum_scale));
+                    wet_cnt = _mm256_sub_epi32(wet_cnt, _mm256_castps_si256(_mm256_cmp_ps(tp_3h, v_wet_thr, _CMP_GT_OQ)));
+                    tp_vals[m] = tp_3h;
+                    sum_tp = _mm256_add_ps(sum_tp, tp_3h);
+
+                    if (m < n_sf) {
+                        __m256 curr_sf = mid_load_8_f32(buf_b + moff, active_idx, p);
+                        __m256 prev_sf = v_zero;
+                        uint16_t* prev_sf_ptr = ctx->prev_sf_ens + moff;
+                        if (has_prev_sf) {
+                            __m128i hp;
+                            if (is_contig) {
+                                hp = _mm_loadu_si128((const __m128i*)(prev_sf_ptr + base_g));
+                            } else {
+                                uint16_t tmp_h[8];
+                                for (int j = 0; j < 8; ++j) tmp_h[j] = prev_sf_ptr[active_idx[p + j]];
+                                hp = _mm_loadu_si128((const __m128i*)tmp_h);
+                            }
+                            prev_sf = _mm256_cvtph_ps(hp);
+                        }
+                        __m128i hc_sf = _mm256_cvtps_ph(curr_sf, 0);
+                        if (is_contig) {
+                            _mm_storeu_si128((__m128i*)(prev_sf_ptr + base_g), hc_sf);
+                        } else {
+                            uint16_t tmp_h[8];
+                            _mm_storeu_si128((__m128i*)tmp_h, hc_sf);
+                            for (int j = 0; j < 8; ++j) prev_sf_ptr[active_idx[p + j]] = tmp_h[j];
+                        }
+                        __m256 curr_sf_q = _mm256_cvtph_ps(hc_sf);
+                        __m256 sf_3h = _mm256_max_ps(v_zero, _mm256_mul_ps(_mm256_sub_ps(curr_sf_q, prev_sf), v_decum_scale));
+                        sf_3h = _mm256_min_ps(sf_3h, tp_3h);
+                        sum_sf = _mm256_add_ps(sum_sf, sf_3h);
+                    }
                 }
+                /* Si n_sf > n_tp, maintenir prev_sf_ens a jour sur les membres supplementaires */
+                for (int32_t m = n_tp; m < n_sf; ++m) {
+                    size_t moff = (size_t)m * (size_t)n_pts;
+                    __m256 curr_sf = mid_load_8_f32(buf_b + moff, active_idx, p);
+                    uint16_t* prev_sf_ptr = ctx->prev_sf_ens + moff;
+                    __m128i hc_sf = _mm256_cvtps_ph(curr_sf, 0);
+                    if (is_contig) {
+                        _mm_storeu_si128((__m128i*)(prev_sf_ptr + base_g), hc_sf);
+                    } else {
+                        uint16_t tmp_h[8];
+                        _mm_storeu_si128((__m128i*)tmp_h, hc_sf);
+                        for (int j = 0; j < 8; ++j) prev_sf_ptr[active_idx[p + j]] = tmp_h[j];
+                    }
+                }
+
                 pop = _mm256_mul_ps(_mm256_cvtepi32_ps(wet_cnt), v_pop_scale);
                 tm_avx2_sort_8wide(tp_vals, n_tp);
                 int32_t i10, i50, i90;
@@ -664,6 +648,45 @@ int tm_ifs_mid_parse_step(
                 tp10 = tm_avx2_round_precip_ps(tp_vals[i10]);
                 tp50 = tm_avx2_round_precip_ps(tp_vals[i50]);
                 tp90 = tm_avx2_round_precip_ps(tp_vals[i90]);
+
+                if (n_sf > 0) {
+                    __m256 has_sum_tp = _mm256_cmp_ps(sum_tp, v_eps_tp, _CMP_GT_OQ);
+                    __m256 safe_sum_tp = _mm256_blendv_ps(v_one, sum_tp, has_sum_tp);
+                    __m256 ratio_sf = tm_avx2_clamp_ps(_mm256_div_ps(sum_sf, safe_sum_tp), v_zero, v_one);
+                    ratio_sf = _mm256_blendv_ps(v_zero, ratio_sf, has_sum_tp);
+                    sf_med = tm_avx2_round_precip_ps(_mm256_mul_ps(tp50, ratio_sf));
+                }
+            } else if (n_sf > 0) {
+                __m256 sf_vals[TM_MID_MAX_MEMBERS];
+                for (int32_t m = 0; m < n_sf; ++m) {
+                    size_t moff = (size_t)m * (size_t)n_pts;
+                    __m256 curr_sf = mid_load_8_f32(buf_b + moff, active_idx, p);
+                    __m256 prev_sf = v_zero;
+                    uint16_t* prev_sf_ptr = ctx->prev_sf_ens + moff;
+                    if (has_prev_sf) {
+                        __m128i hp;
+                        if (is_contig) {
+                            hp = _mm_loadu_si128((const __m128i*)(prev_sf_ptr + base_g));
+                        } else {
+                            uint16_t tmp_h[8];
+                            for (int j = 0; j < 8; ++j) tmp_h[j] = prev_sf_ptr[active_idx[p + j]];
+                            hp = _mm_loadu_si128((const __m128i*)tmp_h);
+                        }
+                        prev_sf = _mm256_cvtph_ps(hp);
+                    }
+                    __m128i hc_sf = _mm256_cvtps_ph(curr_sf, 0);
+                    if (is_contig) {
+                        _mm_storeu_si128((__m128i*)(prev_sf_ptr + base_g), hc_sf);
+                    } else {
+                        uint16_t tmp_h[8];
+                        _mm_storeu_si128((__m128i*)tmp_h, hc_sf);
+                        for (int j = 0; j < 8; ++j) prev_sf_ptr[active_idx[p + j]] = tmp_h[j];
+                    }
+                    __m256 curr_sf_q = _mm256_cvtph_ps(hc_sf);
+                    sf_vals[m] = _mm256_max_ps(v_zero, _mm256_mul_ps(_mm256_sub_ps(curr_sf_q, prev_sf), v_decum_scale));
+                }
+                tm_avx2_sort_8wide(sf_vals, n_sf);
+                sf_med = tm_avx2_round_precip_ps(sf_vals[n_sf / 2]);
             }
 
             mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, probability_of_precip), pop);
@@ -672,21 +695,14 @@ int tm_ifs_mid_parse_step(
             mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_precipitation_p90), tp90);
 
             __m256 t_med = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, temperature));
+            __m256 t_p90 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, temperature_p90));
             __m256 tcc_med = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_cloud_cover));
-            __m256 sf_med = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, snow_precipitation));
-            __m256 sf_gt = _mm256_cmp_ps(sf_med, tp50, _CMP_GT_OQ);
-            __m256 sf_snap = _mm256_and_ps(
-                _mm256_cmp_ps(t_med, v_zero, _CMP_LE_OQ),
-                _mm256_cmp_ps(sf_med, _mm256_mul_ps(tp50, _mm256_set1_ps(0.85f)), _CMP_GE_OQ)
-            );
-            __m256 sf_adj = _mm256_or_ps(sf_gt, sf_snap);
-            if (_mm256_movemask_ps(sf_adj) != 0) {
-                sf_med = _mm256_blendv_ps(sf_med, tp50, sf_adj);
-                mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, snow_precipitation), sf_med);
-            }
+
+            __m256 tp50_f16 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_precipitation));
+            __m256 sf_snapped = tm_avx2_mid_snap_snow(tp50_f16, sf_med, t_med, t_p90);
+            mid_store_f16_8(&out_points[p], offsetof(TmMediumTermPoint, snow_precipitation), sf_snapped);
 
             __m256 pop_f16 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, probability_of_precip));
-            __m256 tp50_f16 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_precipitation));
             __m256 tp90_f16 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, total_precipitation_p90));
             __m256 sf_f16 = mid_load_f16_8(&out_points[p], offsetof(TmMediumTermPoint, snow_precipitation));
 
@@ -721,28 +737,66 @@ int tm_ifs_mid_parse_step(
         #pragma omp single
         {
             for (int32_t p = vec_count; p < out_count; ++p) {
-                float pop = 0.0f, tp10 = 0.0f, tp50 = 0.0f, tp90 = 0.0f;
+                float pop = 0.0f, tp10 = 0.0f, tp50 = 0.0f, tp90 = 0.0f, sf_med = 0.0f;
+                int32_t gidx = active_idx ? active_idx[p] : p;
                 if (n_tp > 0) {
-                    int32_t gidx = active_idx ? active_idx[p] : p;
                     float tp_vals[TM_MID_MAX_MEMBERS];
                     int32_t wet_count = 0;
+                    float sum_tp = 0.0f;
+                    float sum_sf = 0.0f;
                     for (int32_t m = 0; m < n_tp; ++m) {
                         size_t off = (size_t)m * (size_t)n_pts + (size_t)gidx;
-                        float curr_m = buf_a[off];
-                        float prev_m = has_prev_tp ? tm_mid_f16_to_f32(ctx->prev_tp_ens[off]) : 0.0f;
-                        ctx->prev_tp_ens[off] = tm_mid_f32_to_f16(curr_m);
-                        float mm_h = tm_decumulate_mm_per_h(curr_m, prev_m, has_prev_tp, dt_hours);
-                        float mm_3h = mm_h * 3.0f;
-                        if (mm_3h > 0.1f) {
+                        float curr_tp = buf_a[off];
+                        float prev_tp = has_prev_tp ? tm_mid_f16_to_f32(ctx->prev_tp_ens[off]) : 0.0f;
+                        uint16_t hc_tp = tm_mid_f32_to_f16(curr_tp);
+                        ctx->prev_tp_ens[off] = hc_tp;
+                        float curr_tp_q = tm_mid_f16_to_f32(hc_tp);
+                        float tp_3h = (has_prev_tp && curr_tp_q > prev_tp) ? ((curr_tp_q - prev_tp) * decum_scale)
+                                    : ((!has_prev_tp && curr_tp_q > 0.0f) ? (curr_tp_q * decum_scale) : 0.0f);
+                        if (tp_3h > 0.1f) {
                             wet_count++;
                         }
-                        tp_vals[m] = mm_3h;
+                        tp_vals[m] = tp_3h;
+                        sum_tp += tp_3h;
+
+                        if (m < n_sf) {
+                            float curr_sf = buf_b[off];
+                            float prev_sf = has_prev_sf ? tm_mid_f16_to_f32(ctx->prev_sf_ens[off]) : 0.0f;
+                            uint16_t hc_sf = tm_mid_f32_to_f16(curr_sf);
+                            ctx->prev_sf_ens[off] = hc_sf;
+                            float curr_sf_q = tm_mid_f16_to_f32(hc_sf);
+                            float sf_3h = (has_prev_sf && curr_sf_q > prev_sf) ? ((curr_sf_q - prev_sf) * decum_scale)
+                                        : ((!has_prev_sf && curr_sf_q > 0.0f) ? (curr_sf_q * decum_scale) : 0.0f);
+                            if (sf_3h > tp_3h) sf_3h = tp_3h;
+                            sum_sf += sf_3h;
+                        }
+                    }
+                    for (int32_t m = n_tp; m < n_sf; ++m) {
+                        size_t off = (size_t)m * (size_t)n_pts + (size_t)gidx;
+                        ctx->prev_sf_ens[off] = tm_mid_f32_to_f16(buf_b[off]);
                     }
                     pop = ((float)wet_count / (float)n_tp) * 100.0f;
                     tm_ens_percentiles_p10_p50_p90(tp_vals, n_tp, &tp10, &tp50, &tp90);
                     tp10 = tm_mid_round_precip(tp10);
                     tp50 = tm_mid_round_precip(tp50);
                     tp90 = tm_mid_round_precip(tp90);
+                    if (n_sf > 0 && sum_tp > 1e-4f) {
+                        float ratio_sf = tm_mid_clampf(sum_sf / sum_tp, 0.0f, 1.0f);
+                        sf_med = tm_mid_round_precip(tp50 * ratio_sf);
+                    }
+                } else if (n_sf > 0) {
+                    float sf_vals[TM_MID_MAX_MEMBERS];
+                    for (int32_t m = 0; m < n_sf; ++m) {
+                        size_t off = (size_t)m * (size_t)n_pts + (size_t)gidx;
+                        float curr_sf = buf_b[off];
+                        float prev_sf = has_prev_sf ? tm_mid_f16_to_f32(ctx->prev_sf_ens[off]) : 0.0f;
+                        uint16_t hc_sf = tm_mid_f32_to_f16(curr_sf);
+                        ctx->prev_sf_ens[off] = hc_sf;
+                        float curr_sf_q = tm_mid_f16_to_f32(hc_sf);
+                        sf_vals[m] = (has_prev_sf && curr_sf_q > prev_sf) ? ((curr_sf_q - prev_sf) * decum_scale)
+                                   : ((!has_prev_sf && curr_sf_q > 0.0f) ? (curr_sf_q * decum_scale) : 0.0f);
+                    }
+                    sf_med = tm_mid_round_precip(tm_ens_median(sf_vals, n_sf));
                 }
                 out_points[p].probability_of_precip = tm_mid_f32_to_f16(pop);
                 out_points[p].total_precipitation_p10 = tm_mid_f32_to_f16(tp10);
@@ -750,14 +804,13 @@ int tm_ifs_mid_parse_step(
                 out_points[p].total_precipitation_p90 = tm_mid_f32_to_f16(tp90);
 
                 float t_med = tm_mid_f16_to_f32(out_points[p].temperature);
+                float t_p90 = tm_mid_f16_to_f32(out_points[p].temperature_p90);
                 float tcc_med = tm_mid_f16_to_f32(out_points[p].total_cloud_cover);
-                float sf_med = tm_mid_f16_to_f32(out_points[p].snow_precipitation);
-                if (sf_med > tp50 || (t_med <= 0.0f && sf_med >= 0.85f * tp50)) {
-                    sf_med = tp50;
-                    out_points[p].snow_precipitation = tm_mid_f32_to_f16(sf_med);
-                }
-                float pop_f = tm_mid_f16_to_f32(out_points[p].probability_of_precip);
                 float tp50_f = tm_mid_f16_to_f32(out_points[p].total_precipitation);
+                float sf_snapped = tm_mid_snap_snow(tp50_f, sf_med, t_med, t_p90);
+                out_points[p].snow_precipitation = tm_mid_f32_to_f16(sf_snapped);
+
+                float pop_f = tm_mid_f16_to_f32(out_points[p].probability_of_precip);
                 float tp90_f = tm_mid_f16_to_f32(out_points[p].total_precipitation_p90);
                 float sf_f = tm_mid_f16_to_f32(out_points[p].snow_precipitation);
                 int16_t wmo = tm_wmo_mid_ifs(pop_f, tp50_f, sf_f, t_med, tcc_med, 0, 0.0f, 0.0f, 0.0f);
@@ -769,28 +822,66 @@ int tm_ifs_mid_parse_step(
 #else
         #pragma omp for schedule(static)
         for (int32_t p = 0; p < out_count; ++p) {
-            float pop = 0.0f, tp10 = 0.0f, tp50 = 0.0f, tp90 = 0.0f;
+            float pop = 0.0f, tp10 = 0.0f, tp50 = 0.0f, tp90 = 0.0f, sf_med = 0.0f;
+            int32_t gidx = active_idx ? active_idx[p] : p;
             if (n_tp > 0) {
-                int32_t gidx = active_idx ? active_idx[p] : p;
                 float tp_vals[TM_MID_MAX_MEMBERS];
                 int32_t wet_count = 0;
+                float sum_tp = 0.0f;
+                float sum_sf = 0.0f;
                 for (int32_t m = 0; m < n_tp; ++m) {
                     size_t off = (size_t)m * (size_t)n_pts + (size_t)gidx;
-                    float curr_m = buf_a[off];
-                    float prev_m = has_prev_tp ? tm_mid_f16_to_f32(ctx->prev_tp_ens[off]) : 0.0f;
-                    ctx->prev_tp_ens[off] = tm_mid_f32_to_f16(curr_m);
-                    float mm_h = tm_decumulate_mm_per_h(curr_m, prev_m, has_prev_tp, dt_hours);
-                    float mm_3h = mm_h * 3.0f;
-                    if (mm_3h > 0.1f) {
+                    float curr_tp = buf_a[off];
+                    float prev_tp = has_prev_tp ? tm_mid_f16_to_f32(ctx->prev_tp_ens[off]) : 0.0f;
+                    uint16_t hc_tp = tm_mid_f32_to_f16(curr_tp);
+                    ctx->prev_tp_ens[off] = hc_tp;
+                    float curr_tp_q = tm_mid_f16_to_f32(hc_tp);
+                    float tp_3h = (has_prev_tp && curr_tp_q > prev_tp) ? ((curr_tp_q - prev_tp) * decum_scale)
+                                : ((!has_prev_tp && curr_tp_q > 0.0f) ? (curr_tp_q * decum_scale) : 0.0f);
+                    if (tp_3h > 0.1f) {
                         wet_count++;
                     }
-                    tp_vals[m] = mm_3h;
+                    tp_vals[m] = tp_3h;
+                    sum_tp += tp_3h;
+
+                    if (m < n_sf) {
+                        float curr_sf = buf_b[off];
+                        float prev_sf = has_prev_sf ? tm_mid_f16_to_f32(ctx->prev_sf_ens[off]) : 0.0f;
+                        uint16_t hc_sf = tm_mid_f32_to_f16(curr_sf);
+                        ctx->prev_sf_ens[off] = hc_sf;
+                        float curr_sf_q = tm_mid_f16_to_f32(hc_sf);
+                        float sf_3h = (has_prev_sf && curr_sf_q > prev_sf) ? ((curr_sf_q - prev_sf) * decum_scale)
+                                    : ((!has_prev_sf && curr_sf_q > 0.0f) ? (curr_sf_q * decum_scale) : 0.0f);
+                        if (sf_3h > tp_3h) sf_3h = tp_3h;
+                        sum_sf += sf_3h;
+                    }
+                }
+                for (int32_t m = n_tp; m < n_sf; ++m) {
+                    size_t off = (size_t)m * (size_t)n_pts + (size_t)gidx;
+                    ctx->prev_sf_ens[off] = tm_mid_f32_to_f16(buf_b[off]);
                 }
                 pop = ((float)wet_count / (float)n_tp) * 100.0f;
                 tm_ens_percentiles_p10_p50_p90(tp_vals, n_tp, &tp10, &tp50, &tp90);
                 tp10 = tm_mid_round_precip(tp10);
                 tp50 = tm_mid_round_precip(tp50);
                 tp90 = tm_mid_round_precip(tp90);
+                if (n_sf > 0 && sum_tp > 1e-4f) {
+                    float ratio_sf = tm_mid_clampf(sum_sf / sum_tp, 0.0f, 1.0f);
+                    sf_med = tm_mid_round_precip(tp50 * ratio_sf);
+                }
+            } else if (n_sf > 0) {
+                float sf_vals[TM_MID_MAX_MEMBERS];
+                for (int32_t m = 0; m < n_sf; ++m) {
+                    size_t off = (size_t)m * (size_t)n_pts + (size_t)gidx;
+                    float curr_sf = buf_b[off];
+                    float prev_sf = has_prev_sf ? tm_mid_f16_to_f32(ctx->prev_sf_ens[off]) : 0.0f;
+                    uint16_t hc_sf = tm_mid_f32_to_f16(curr_sf);
+                    ctx->prev_sf_ens[off] = hc_sf;
+                    float curr_sf_q = tm_mid_f16_to_f32(hc_sf);
+                    sf_vals[m] = (has_prev_sf && curr_sf_q > prev_sf) ? ((curr_sf_q - prev_sf) * decum_scale)
+                               : ((!has_prev_sf && curr_sf_q > 0.0f) ? (curr_sf_q * decum_scale) : 0.0f);
+                }
+                sf_med = tm_mid_round_precip(tm_ens_median(sf_vals, n_sf));
             }
             out_points[p].probability_of_precip = tm_mid_f32_to_f16(pop);
             out_points[p].total_precipitation_p10 = tm_mid_f32_to_f16(tp10);
@@ -798,16 +889,19 @@ int tm_ifs_mid_parse_step(
             out_points[p].total_precipitation_p90 = tm_mid_f32_to_f16(tp90);
 
             float t_med = tm_mid_f16_to_f32(out_points[p].temperature);
+            float t_p90 = tm_mid_f16_to_f32(out_points[p].temperature_p90);
             float tcc_med = tm_mid_f16_to_f32(out_points[p].total_cloud_cover);
-            float sf_med = tm_mid_f16_to_f32(out_points[p].snow_precipitation);
-            if (sf_med > tp50 || (t_med <= 0.0f && sf_med >= 0.85f * tp50)) {
-                sf_med = tp50;
-                out_points[p].snow_precipitation = tm_mid_f32_to_f16(sf_med);
-            }
-            int16_t wmo = tm_wmo_mid_ifs(pop, tp50, sf_med, t_med, tcc_med, 0, 0.0f, 0.0f, 0.0f);
+            float tp50_f = tm_mid_f16_to_f32(out_points[p].total_precipitation);
+            float sf_snapped = tm_mid_snap_snow(tp50_f, sf_med, t_med, t_p90);
+            out_points[p].snow_precipitation = tm_mid_f32_to_f16(sf_snapped);
+
+            float pop_f = tm_mid_f16_to_f32(out_points[p].probability_of_precip);
+            float tp90_f = tm_mid_f16_to_f32(out_points[p].total_precipitation_p90);
+            float sf_f = tm_mid_f16_to_f32(out_points[p].snow_precipitation);
+            int16_t wmo = tm_wmo_mid_ifs(pop_f, tp50_f, sf_f, t_med, tcc_med, 0, 0.0f, 0.0f, 0.0f);
             out_points[p].wmo_int = wmo;
 
-            tm_mid_stats_update(&l_acc, t_med, pop, tp90, wmo);
+            tm_mid_stats_update(&l_acc, t_med, pop, tp90_f, wmo);
         }
 #endif
 
@@ -815,6 +909,9 @@ int tm_ifs_mid_parse_step(
         {
             tm_mid_stats_merge(&g_acc, &l_acc);
         }
+    }
+    if (n_sf > 0) {
+        ctx->has_prev_sf_ens = 1;
     }
     if (n_tp > 0) {
         ctx->has_prev_ens = 1;

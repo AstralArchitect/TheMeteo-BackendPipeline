@@ -30,6 +30,30 @@ static inline float tm_mid_round_precip(float v) {
     return (v > 2.0f) ? roundf(v) : v;
 }
 
+static inline float tm_mid_snap_snow(float tp, float sf, float t_med, float t_p90) {
+    if (tp <= 0.0f) {
+        return 0.0f;
+    }
+    if (sf < 0.0f) {
+        sf = 0.0f;
+    } else if (sf > tp) {
+        sf = tp;
+    }
+    if (t_p90 <= -1.0f || t_med <= -2.0f) {
+        return tp;
+    }
+    if (t_med <= 0.5f && sf >= 0.80f * tp) {
+        return tp;
+    }
+    if ((tp - sf) < 0.05f && sf > 0.50f * tp) {
+        return tp;
+    }
+    if (sf < 0.05f && t_med > 2.5f) {
+        return 0.0f;
+    }
+    return sf;
+}
+
 static inline uint16_t tm_mid_f32_to_f16(float f) {
 #if defined(__F16C__)
     return (uint16_t)_cvtss_sh(f, 0);

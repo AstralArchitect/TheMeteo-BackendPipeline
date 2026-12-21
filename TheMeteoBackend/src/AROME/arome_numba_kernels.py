@@ -128,11 +128,18 @@ if HAS_NUMBA:
                 if np.isnan(storm_p):
                     storm_p = 0.0
 
+                has_pop = pop_2d is not None
+                pop_val = pop_2d[y, x] if has_pop else 0.0
+                if np.isnan(pop_val):
+                    pop_val = 0.0
+
                 # ------------------------------------------------------------------
-                # RÈGLE 1 : ORAGES & FOUDRE (Priorité absolue)
+                # RÈGLE 1 : ORAGES & FOUDRE (Conditionnés à précip active & PoP crédible)
                 # ------------------------------------------------------------------
-                if (storm_p >= 50.0) or (graupel_p >= 0.2):
-                    if graupel_p >= 0.1:
+                has_storm_precip = (total_p >= 0.10) and ((not has_pop) or (pop_val >= 35.0))
+                is_warm_hail = (graupel_p >= 0.25) and (t > 3.0) and (total_p >= 0.20)
+                if has_storm_precip and ((storm_p >= 50.0) or is_warm_hail):
+                    if (graupel_p >= 0.15) and (t > 2.0):
                         if (graupel_p >= 0.4) or (total_p >= 10.0) or (g >= 25.0):
                             out_wmo[y, x] = 99
                         else:
@@ -277,6 +284,17 @@ if HAS_NUMBA:
                 out_wmo[y, x] = wmo_code
 
 
+    @nb.njit(inline='always')
+    def _precip_hit_weight_numba(p, is_drizzle_env):
+        if p >= 0.10:
+            return 1.0
+        if is_drizzle_env and p >= 0.04:
+            return 0.25 + 0.50 * ((p - 0.04) / 0.06)
+        if p >= 0.05:
+            return 0.45 * ((p - 0.05) / 0.05)
+        return 0.0
+
+
     @nb.njit(parallel=True, fastmath=True)
     def compute_single_member_spatial_score_numba(precip, drizzle_mask, out_score):
         """
@@ -291,11 +309,13 @@ if HAS_NUMBA:
                     p = precip[y, x]
                     if np.isnan(p) or p < 0.0:
                         p = 0.0
-                    is_drizzle = (p > 0.02) and drizzle_mask[y, x] if has_drizzle else False
-                    hit = 1.0 if (p >= 0.1 or is_drizzle) else 0.0
+                    env_d = drizzle_mask[y, x] if has_drizzle else False
+                    hit = _precip_hit_weight_numba(p, env_d)
 
                     sum_3 = 0.0
                     sum_5 = 0.0
+                    max_v1 = 0.0
+                    max_v2 = 0.0
 
                     for dy in range(-2, 3):
                         yy = y + dy
@@ -314,19 +334,26 @@ if HAS_NUMBA:
                             p_val = precip[yy, xx]
                             if np.isnan(p_val) or p_val < 0.0:
                                 p_val = 0.0
-                            d_val = (p_val > 0.02) and drizzle_mask[yy, xx] if has_drizzle else False
-                            v = 1.0 if (p_val >= 0.1 or d_val) else 0.0
+                            d_env = drizzle_mask[yy, xx] if has_drizzle else False
+                            v = _precip_hit_weight_numba(p_val, d_env)
 
                             sum_5 += v
                             if -1 <= dy <= 1 and -1 <= dx <= 1:
                                 sum_3 += v
+                                if (dy != 0 or dx != 0) and v > max_v1:
+                                    max_v1 = v
+                            else:
+                                if v > max_v2:
+                                    max_v2 = v
 
                     count_1 = max(0.0, sum_3 - hit)
                     count_2 = max(0.0, sum_5 - sum_3)
 
                     score_p = hit * 0.80
-                    score_1 = 0.15 if count_1 >= 2.0 else (0.05 if count_1 >= 1.0 else 0.0)
-                    score_2 = 0.05 if count_2 >= 1.0 else 0.0
+                    raw_1 = 0.15 if count_1 >= 2.0 else (0.05 * count_1 if count_1 >= 0.25 else 0.0)
+                    score_1 = min(raw_1, 0.15 * max_v1)
+                    raw_2 = 0.05 * min(count_2, 1.0) if count_2 >= 0.25 else 0.0
+                    score_2 = min(raw_2, 0.05 * max_v2)
                     out_score[y, x] = min(score_p + score_1 + score_2, 1.0)
 
         elif precip.ndim == 3:
@@ -338,11 +365,13 @@ if HAS_NUMBA:
                         p = precip[t, y, x]
                         if np.isnan(p) or p < 0.0:
                             p = 0.0
-                        is_drizzle = (p > 0.02) and drizzle_mask[t, y, x] if has_drizzle else False
-                        hit = 1.0 if (p >= 0.1 or is_drizzle) else 0.0
+                        env_d = drizzle_mask[t, y, x] if has_drizzle else False
+                        hit = _precip_hit_weight_numba(p, env_d)
 
                         sum_3 = 0.0
                         sum_5 = 0.0
+                        max_v1 = 0.0
+                        max_v2 = 0.0
 
                         for dy in range(-2, 3):
                             yy = y + dy
@@ -361,19 +390,26 @@ if HAS_NUMBA:
                                 p_val = precip[t, yy, xx]
                                 if np.isnan(p_val) or p_val < 0.0:
                                     p_val = 0.0
-                                d_val = (p_val > 0.02) and drizzle_mask[t, yy, xx] if has_drizzle else False
-                                v = 1.0 if (p_val >= 0.1 or d_val) else 0.0
+                                d_env = drizzle_mask[t, yy, xx] if has_drizzle else False
+                                v = _precip_hit_weight_numba(p_val, d_env)
 
                                 sum_5 += v
                                 if -1 <= dy <= 1 and -1 <= dx <= 1:
                                     sum_3 += v
+                                    if (dy != 0 or dx != 0) and v > max_v1:
+                                        max_v1 = v
+                                else:
+                                    if v > max_v2:
+                                        max_v2 = v
 
                         count_1 = max(0.0, sum_3 - hit)
                         count_2 = max(0.0, sum_5 - sum_3)
 
                         score_p = hit * 0.80
-                        score_1 = 0.15 if count_1 >= 2.0 else (0.05 if count_1 >= 1.0 else 0.0)
-                        score_2 = 0.05 if count_2 >= 1.0 else 0.0
+                        raw_1 = 0.15 if count_1 >= 2.0 else (0.05 * count_1 if count_1 >= 0.25 else 0.0)
+                        score_1 = min(raw_1, 0.15 * max_v1)
+                        raw_2 = 0.05 * min(count_2, 1.0) if count_2 >= 0.25 else 0.0
+                        score_2 = min(raw_2, 0.05 * max_v2)
                         out_score[t, y, x] = min(score_p + score_1 + score_2, 1.0)
 
 
@@ -692,6 +728,12 @@ if HAS_NUMBA:
                             ep_len = h_end - h_start + 1
 
                             # Cumul Q_m et durée N_m par membre sur l'épisode [h_start .. h_end]
+                            max_ep_pop = 0.0
+                            for h in range(h_start, h_end + 1):
+                                ph = pop_3d[h, y, x]
+                                if not np.isnan(ph) and ph > max_ep_pop:
+                                    max_ep_pop = ph
+
                             for m in range(total_members):
                                 q_m = 0.0
                                 n_m = 0.0
@@ -700,7 +742,7 @@ if HAS_NUMBA:
                                     if np.isnan(val) or val < 0.0:
                                         val = 0.0
                                     q_m += val
-                                    if val >= rain_threshold:
+                                    if val >= 0.05:
                                         n_m += 1.0
                                 q_members[m] = q_m
                                 n_members[m] = n_m
@@ -730,8 +772,16 @@ if HAS_NUMBA:
                                 n_med = 0.5 * (n_members[mid_m - 1] + n_members[mid_m])
 
                             n_pluie = int(round_half_up_numba(n_med))
+                            can_allocate = (
+                                (q_cible >= 0.05 and ((max_ep_pop >= 45.0) or (q_cible >= 0.15)))
+                                or (q_cible >= rain_threshold and max_ep_pop >= 65.0)
+                            )
 
-                            if q_cible >= rain_threshold and n_pluie >= 1:
+                            if can_allocate:
+                                if n_pluie < 1:
+                                    n_pluie = 1
+                                max_active_hours = max(1, int(np.floor(q_cible / 0.08)))
+
                                 for i in range(ep_len):
                                     ep_hours[i] = h_start + i
                                     ep_active[i] = 0
@@ -754,10 +804,14 @@ if HAS_NUMBA:
                                     ep_hours[j + 1] = h_key
 
                                 sum_weights = 0.0
+                                active_count = 0
                                 for i in range(ep_len):
+                                    if active_count >= max_active_hours:
+                                        break
                                     h_i = ep_hours[i]
-                                    if (i < n_pluie) or (pop_3d[h_i, y, x] >= 50.0):
+                                    if (i < n_pluie) or (pop_3d[h_i, y, x] >= 50.0 and out_cond[h_i, y, x] >= 0.05):
                                         ep_active[i] = 1
+                                        active_count += 1
                                         w_h = out_cond[h_i, y, x]
                                         if w_h < rain_threshold:
                                             w_h = rain_threshold
@@ -782,15 +836,20 @@ if HAS_NUMBA:
         total_precip_3d,
         wind_speed_3d,
         gust_speed_3d,
-        out_storm_prob
+        out_storm_prob,
+        temp_3d=None,
+        lightning_3d=None
     ):
         """
         Calcule la probabilité d'orage spatio-temporelle en un pipeline fusionné 3D :
-        Score convectif unitaire -> Convolution 5x5 -> Max 5x5 -> Lissage temporel +/- 1h -> Core boost.
+        Score convectif unitaire (filtré thermiquement et par intensité) -> Convolution 5x5 -> Max 5x5
+        -> Lissage temporel +/- 1h anti-bavage sur heures sèches -> Core boost.
         """
         n_steps, ny, nx = total_precip_3d.shape
         local_score = np.empty((n_steps, ny, nx), dtype=np.float32)
         has_graupel = graupel_3d is not None
+        has_temp = temp_3d is not None
+        has_lightning = lightning_3d is not None
 
         # 1. Score convectif local unitaire
         for t in range(n_steps):
@@ -809,13 +868,41 @@ if HAS_NUMBA:
                     if np.isnan(gust) or gust < 0.0:
                         gust = 0.0
 
-                    c_graupel = min(g / 0.3, 1.0)
+                    # Filtre thermodynamique hivernal (bloque la neige roulée / grésil orographique <= 2°C)
+                    if has_temp:
+                        tc = temp_3d[t, y, x]
+                        if np.isnan(tc) or tc <= 2.0:
+                            f_therm = 0.0
+                        elif tc < 10.0:
+                            f_therm = (tc - 2.0) / 8.0
+                        else:
+                            f_therm = 1.0
+                    else:
+                        f_therm = 1.0
+
+                    # Garde-fou d'intensité minimale sur le score local
+                    if tp < 0.10:
+                        f_precip = 0.0
+                    elif tp < 0.30:
+                        f_precip = (tp - 0.10) / 0.20
+                    else:
+                        f_precip = 1.0
+
+                    c_graupel = min(max(0.0, g - 0.05) / 0.55, 1.0)
                     c_rain = min(max(0.0, tp - 0.5) / 4.5, 1.0)
                     c_gust = min(max(0.0, (gust - ws) - 5.0) / 8.0, 1.0)
                     c_g_has = 1.0 if c_graupel > 0.0 else 0.0
 
-                    score = 1.0 * c_graupel + 0.6 * (c_rain * c_gust) + 0.3 * c_rain * c_g_has
-                    local_score[t, y, x] = min(max(score, 0.0), 1.0)
+                    conv_score = (0.75 * c_graupel + 0.60 * (c_rain * c_gust) + 0.35 * c_rain * c_g_has) * f_therm * f_precip
+
+                    if has_lightning:
+                        lgt = lightning_3d[t, y, x]
+                        if not np.isnan(lgt) and lgt > 0.0:
+                            lgt_score = min(lgt / 0.05, 1.0)
+                            if lgt_score > conv_score:
+                                conv_score = lgt_score
+
+                    local_score[t, y, x] = min(max(conv_score, 0.0), 1.0)
 
         # 2. Convolution spatiale 5x5 + maximum local
         w_sum = 1.64
@@ -849,14 +936,27 @@ if HAS_NUMBA:
                     sp = 0.60 * (conv * 3.0) + 0.40 * max_val
                     spatial_prob[t, y, x] = min(max(sp, 0.0), 1.0)
 
-        # 3. Intégration temporelle et core boost
+        # 3. Intégration temporelle (anti-bavage sur heures sèches) et core boost
         for t in range(n_steps):
             t_prev = max(0, t - 1)
             t_next = min(n_steps - 1, t + 1)
             for y in nb.prange(ny):
                 for x in range(nx):
-                    temp_p = 0.20 * spatial_prob[t_prev, y, x] + 0.60 * spatial_prob[t, y, x] + 0.20 * spatial_prob[t_next, y, x]
+                    sp_curr = spatial_prob[t, y, x]
+                    sp_prev = spatial_prob[t_prev, y, x]
+                    sp_next = spatial_prob[t_next, y, x]
+                    temp_p = 0.20 * sp_prev + 0.60 * sp_curr + 0.20 * sp_next
+
+                    tp = total_precip_3d[t, y, x]
+                    if np.isnan(tp) or tp < 0.0:
+                        tp = 0.0
                     loc = local_score[t, y, x]
+                    if tp < 0.10 and loc < 0.25:
+                        neigh_max = max(sp_prev, sp_next)
+                        cap = max(sp_curr, 0.35 * neigh_max)
+                        if temp_p > cap:
+                            temp_p = cap
+
                     if loc >= 0.5:
                         final_p = max(temp_p, 0.70)
                     else:
@@ -999,11 +1099,13 @@ if HAS_NUMBA:
                     pop_val = 0.0
 
                 # ------------------------------------------------------------------
-                # WMO RÈGLE 1 : ORAGES & FOUDRE
+                # WMO RÈGLE 1 : ORAGES & FOUDRE (Conditionnés à précip active & PoP crédible)
                 # ------------------------------------------------------------------
                 wmo_code = -1
-                if (storm_p >= 50.0) or (graupel_p >= 0.2):
-                    if graupel_p >= 0.1:
+                has_storm_precip = (total_p >= 0.10) and ((not has_pop) or (pop_val >= 35.0))
+                is_warm_hail = (graupel_p >= 0.25) and (t > 3.0) and (total_p >= 0.20)
+                if has_storm_precip and ((storm_p >= 50.0) or is_warm_hail):
+                    if (graupel_p >= 0.15) and (t > 2.0):
                         if (graupel_p >= 0.4) or (total_p >= 10.0) or (g >= 25.0):
                             wmo_code = 99
                         else:

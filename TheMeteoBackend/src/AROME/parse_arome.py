@@ -73,39 +73,58 @@ def compute_spatio_temporal_thunderstorm_prob(member_0: np.ndarray) -> np.ndarra
     """
     Calcule la probabilité d'orage spatio-temporelle (0.0% à 100.0%) sur l'ensemble du domaine [steps, y, x].
     S'appuie sur la physique convective explicite d'AROME :
-      - Grésil / Graupel (graupel_precipitation) : vecteur de charge électrostatique (Takahashi)
+      - Grésil / Graupel (graupel_precipitation) filtré thermiquement (évite la neige roulée hivernale)
+      - Densité de foudre (lightning_density) si disponible (court-circuite le filtre thermique)
       - Intensité de pluie convective (total_precipitation)
       - Front de rafales / Downdraft (wind_gust_speed - wind_speed)
       - Décroissance spatiale (voisinage 5x5 mailles ~ 12.5 km)
-      - Lissage temporel (fenêtre glissante +/- 1h)
+      - Lissage temporel (fenêtre glissante +/- 1h avec anti-bavage sur heures sèches)
     """
     n_steps, ny, nx = member_0.shape
+    graupel = member_0['graupel_precipitation'] if 'graupel_precipitation' in member_0.dtype.names else None
+    temp = member_0['temperature'] if 'temperature' in member_0.dtype.names else None
+    lightning = member_0['lightning_density'] if 'lightning_density' in member_0.dtype.names else None
 
     if HAS_NUMBA:
         out_storm = np.empty((n_steps, ny, nx), dtype=np.float32)
-        graupel = member_0['graupel_precipitation'] if 'graupel_precipitation' in member_0.dtype.names else None
         compute_thunderstorm_prob_numba(
             graupel,
             member_0['total_precipitation'],
             member_0['wind_speed'],
             member_0['wind_gust_speed'],
-            out_storm
+            out_storm,
+            temp_3d=temp,
+            lightning_3d=lightning
         )
         return out_storm
-    
+
     # 1. Extraction des grandeurs physiques
-    graupel = np.maximum(0.0, np.nan_to_num(member_0['graupel_precipitation'], nan=0.0)) if 'graupel_precipitation' in member_0.dtype.names else np.zeros((n_steps, ny, nx), dtype=np.float32)
+    graupel_arr = np.maximum(0.0, np.nan_to_num(graupel, nan=0.0)) if graupel is not None else np.zeros((n_steps, ny, nx), dtype=np.float32)
     total_precip = np.maximum(0.0, np.nan_to_num(member_0['total_precipitation'], nan=0.0))
     wind_speed = np.maximum(0.0, np.nan_to_num(member_0['wind_speed'], nan=0.0))
     gust_speed = np.maximum(0.0, np.nan_to_num(member_0['wind_gust_speed'], nan=0.0))
 
+    if temp is not None:
+        tc = np.nan_to_num(temp, nan=-99.0)
+        f_therm = np.clip((tc - 2.0) / 8.0, 0.0, 1.0).astype(np.float32)
+    else:
+        f_therm = np.ones((n_steps, ny, nx), dtype=np.float32)
+
+    f_precip = np.clip((total_precip - 0.10) / 0.20, 0.0, 1.0).astype(np.float32)
+
     # 2. Score convectif local unitaire (par point)
-    c_graupel = np.clip(graupel / 0.3, 0.0, 1.0)
+    c_graupel = np.clip(np.maximum(0.0, graupel_arr - 0.05) / 0.55, 0.0, 1.0)
     c_rain = np.clip(np.maximum(0.0, total_precip - 0.5) / 4.5, 0.0, 1.0)
     c_gust = np.clip(np.maximum(0.0, (gust_speed - wind_speed) - 5.0) / 8.0, 0.0, 1.0)
 
     # Formule convective physique vectorisée
-    local_storm_score = np.clip(1.0 * c_graupel + 0.6 * (c_rain * c_gust) + 0.3 * c_rain * (c_graupel > 0.0), 0.0, 1.0)
+    conv_score = (0.75 * c_graupel + 0.60 * (c_rain * c_gust) + 0.35 * c_rain * (c_graupel > 0.0)) * f_therm * f_precip
+    if lightning is not None:
+        lgt_arr = np.maximum(0.0, np.nan_to_num(lightning, nan=0.0))
+        lgt_score = np.clip(lgt_arr / 0.05, 0.0, 1.0)
+        conv_score = np.where(lgt_arr > 0.0, np.maximum(conv_score, lgt_score), conv_score)
+
+    local_storm_score = np.clip(conv_score, 0.0, 1.0).astype(np.float32)
 
     # 3. Convolution Spatiale 2D (Fenêtre 5x5 mailles ~ 12.5 km de rayon)
     weights_5x5 = np.array([
@@ -134,12 +153,19 @@ def compute_spatio_temporal_thunderstorm_prob(member_0: np.ndarray) -> np.ndarra
     # Combinaison spatiale (densité environnante + pic convectif)
     spatial_prob = np.clip(0.60 * (spatial_conv * 3.0) + 0.40 * spatial_max, 0.0, 1.0)
 
-    # 4. Intégration Temporelle (Fenêtre glissante +/- 1h : [0.20, 0.60, 0.20])
+    # 4. Intégration Temporelle (Fenêtre glissante +/- 1h : [0.20, 0.60, 0.20] + anti-bavage sur heures sèches)
     temporal_prob = np.zeros_like(spatial_prob)
     for t in range(n_steps):
         t_prev = max(0, t - 1)
         t_next = min(n_steps - 1, t + 1)
-        temporal_prob[t] = 0.20 * spatial_prob[t_prev] + 0.60 * spatial_prob[t] + 0.20 * spatial_prob[t_next]
+        sp_curr = spatial_prob[t]
+        sp_prev = spatial_prob[t_prev]
+        sp_next = spatial_prob[t_next]
+        temp_p = 0.20 * sp_prev + 0.60 * sp_curr + 0.20 * sp_next
+        neigh_max = np.maximum(sp_prev, sp_next)
+        cap = np.maximum(sp_curr, 0.35 * neigh_max)
+        dry_low = (total_precip[t] < 0.10) & (local_storm_score[t] < 0.25)
+        temporal_prob[t] = np.where(dry_low, np.minimum(temp_p, cap), temp_p)
 
     # Rehaussement direct au cœur de la cellule convective active
     core_boost = np.where((local_storm_score >= 0.5), np.maximum(temporal_prob, 0.70), temporal_prob)
@@ -249,29 +275,58 @@ def _compute_single_member_spatial_score(
         compute_single_member_spatial_score_numba(precip, drizzle_mask, out_score)
         return out_score
 
-    precip_clean = np.maximum(0.0, np.nan_to_num(precip, nan=0.0))
-    is_rain = (precip_clean >= 0.1)
+    precip_clean = np.maximum(0.0, np.nan_to_num(precip, nan=0.0)).astype(np.float32)
 
-    # Condition de bruine AROME : précip > 0.02 mm/h avec membre 0 à RH > 80% et nébulosité basse > 70%
+    # Pondération graduée alignée sur compute_single_member_spatial_score_numba
+    hit = np.zeros_like(precip_clean, dtype=np.float32)
+    hit = np.where(precip_clean >= 0.05, 0.45 * ((precip_clean - 0.05) / 0.05), hit)
     if drizzle_mask is not None:
         try:
-            is_drizzle = (precip_clean > 0.02) & drizzle_mask
+            d_w = 0.25 + 0.50 * ((precip_clean - 0.04) / 0.06)
+            hit = np.where(drizzle_mask & (precip_clean >= 0.04) & (precip_clean < 0.10), d_w, hit)
         except Exception:
-            is_drizzle = False
-        hit = (is_rain | is_drizzle).astype(np.float32)
-    else:
-        hit = is_rain.astype(np.float32)
+            pass
+    hit = np.where(precip_clean >= 0.10, 1.0, hit).astype(np.float32)
 
     sum_3 = _apply_spatial_box_sum(hit, size=3)
     sum_5 = _apply_spatial_box_sum(hit, size=5)
 
-    # Nombre de mailles pluvieuses dans chaque anneau (arrondi pour précision flottante)
-    count_1 = np.maximum(0.0, round_half_up(sum_3 - hit))
-    count_2 = np.maximum(0.0, round_half_up(sum_5 - sum_3))
+    # Maximum par anneau (d=1 et d=2) pour éviter la saturation par de faibles traces voisines
+    if hit.ndim == 2:
+        ny, nx = hit.shape
+        pad = np.pad(hit, ((2, 2), (2, 2)), mode='reflect')
+        max_v1 = np.zeros((ny, nx), dtype=np.float32)
+        max_v2 = np.zeros((ny, nx), dtype=np.float32)
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                sl = pad[dy + 2:dy + 2 + ny, dx + 2:dx + 2 + nx]
+                if -1 <= dy <= 1 and -1 <= dx <= 1:
+                    if dy != 0 or dx != 0:
+                        np.maximum(max_v1, sl, out=max_v1)
+                else:
+                    np.maximum(max_v2, sl, out=max_v2)
+    else:
+        n_steps, ny, nx = hit.shape
+        pad = np.pad(hit, ((0, 0), (2, 2), (2, 2)), mode='reflect')
+        max_v1 = np.zeros((n_steps, ny, nx), dtype=np.float32)
+        max_v2 = np.zeros((n_steps, ny, nx), dtype=np.float32)
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                sl = pad[:, dy + 2:dy + 2 + ny, dx + 2:dx + 2 + nx]
+                if -1 <= dy <= 1 and -1 <= dx <= 1:
+                    if dy != 0 or dx != 0:
+                        np.maximum(max_v1, sl, out=max_v1)
+                else:
+                    np.maximum(max_v2, sl, out=max_v2)
+
+    count_1 = np.maximum(0.0, sum_3 - hit)
+    count_2 = np.maximum(0.0, sum_5 - sum_3)
 
     score_p = hit * 0.80
-    score_1 = np.where(count_1 >= 2.0, 0.15, np.where(count_1 >= 1.0, 0.05, 0.0))
-    score_2 = np.where(count_2 >= 1.0, 0.05, 0.0)
+    raw_1 = np.where(count_1 >= 2.0, 0.15, np.where(count_1 >= 0.25, 0.05 * count_1, 0.0))
+    score_1 = np.minimum(raw_1, 0.15 * max_v1)
+    raw_2 = np.where(count_2 >= 0.25, 0.05 * np.minimum(count_2, 1.0), 0.0)
+    score_2 = np.minimum(raw_2, 0.05 * max_v2)
 
     return np.clip(score_p + score_1 + score_2, 0.0, 1.0).astype(np.float32)
 
@@ -650,8 +705,8 @@ def compute_spatio_temporal_pop(
     else:
         low_cloud = cloud_cover
 
-    # Détection de bruine spécifique AROME : RH > 80% et couverture nuageuse basse > 70% prédite par le membre 0
-    drizzle_mask_member_0 = (humidity > 80.0) & (low_cloud > 70.0)
+    # Détection de bruine spécifique AROME : RH >= 90% et couverture nuageuse basse >= 85% prédite par le membre 0
+    drizzle_mask_member_0 = (humidity >= 90.0) & (low_cloud >= 85.0)
 
     # Détection automatique de l'ensemble PE-AROME
     pearo_path = find_pearo_ensemble_dir(runtime_str=runtime_str, user_dir=pearo_dir, raw_dir=raw_dir)
@@ -943,11 +998,13 @@ def set_wmo(step_data, thunderstorm_prob_2d=None, pop_2d=None, nominal_precip_2d
     wmo_grid[strat_rain & (total_precip >= 6.0)] = 65                         # Pluie forte continue
 
     # ------------------------------------------------------------------
-    # RÈGLE 1 : ORAGES & FOUDRE (Priorité absolue avec filtrage de bruit)
+    # RÈGLE 1 : ORAGES & FOUDRE (Conditionnés à précip active & PoP crédible)
     # ------------------------------------------------------------------
-    storm_mask = valid_mask & ((thunderstorm_prob_grid >= 50.0) | (graupel_precip >= 0.2))
+    has_storm_precip = (total_precip >= 0.10) & ((pop_2d is None) | (np.nan_to_num(pop_2d, nan=0.0) >= 35.0) if pop_2d is not None else True)
+    is_warm_hail = (graupel_precip >= 0.25) & (temp > 3.0) & (total_precip >= 0.20)
+    storm_mask = valid_mask & has_storm_precip & ((thunderstorm_prob_grid >= 50.0) | is_warm_hail)
     wmo_grid[storm_mask] = 95
-    hail_mask = storm_mask & (graupel_precip >= 0.1)
+    hail_mask = storm_mask & (graupel_precip >= 0.15) & (temp > 2.0)
     wmo_grid[hail_mask] = 96
     severe_hail_mask = hail_mask & ((graupel_precip >= 0.4) | (total_precip >= 10.0) | (gust_speed >= 25.0))
     wmo_grid[severe_hail_mask] = 99

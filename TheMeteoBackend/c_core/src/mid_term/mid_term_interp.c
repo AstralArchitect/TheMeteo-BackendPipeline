@@ -26,6 +26,16 @@ static inline __m256 fin_load_f16_8(const TmMediumTermPoint* pts, size_t field_o
     }
     return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)tmp));
 }
+
+static inline void fin_store_f16_8(TmMediumTermPoint* pts, size_t field_off, __m256 v) {
+    __m128i h = _mm256_cvtps_ph(v, 0);
+    uint16_t tmp[8];
+    _mm_storeu_si128((__m128i*)tmp, h);
+    uint8_t* base = (uint8_t*)pts + field_off;
+    for (int j = 0; j < 8; ++j) {
+        memcpy(base + (size_t)j * sizeof(TmMediumTermPoint), &tmp[j], 2);
+    }
+}
 #endif
 
 int tm_mid_finalize_3h_grid(
@@ -172,7 +182,10 @@ int tm_mid_finalize_3h_grid(
             __m256 tp = fin_load_f16_8(&cur_arr[p], offsetof(TmMediumTermPoint, total_precipitation));
             __m256 sf = fin_load_f16_8(&cur_arr[p], offsetof(TmMediumTermPoint, snow_precipitation));
             __m256 temp = fin_load_f16_8(&cur_arr[p], offsetof(TmMediumTermPoint, temperature));
+            __m256 temp_p90 = fin_load_f16_8(&cur_arr[p], offsetof(TmMediumTermPoint, temperature_p90));
             __m256 tcc = fin_load_f16_8(&cur_arr[p], offsetof(TmMediumTermPoint, total_cloud_cover));
+            sf = tm_avx2_mid_snap_snow(tp, sf, temp, temp_p90);
+            fin_store_f16_8(&cur_arr[p], offsetof(TmMediumTermPoint, snow_precipitation), sf);
             __m256i wmo = tm_avx2_wmo_mid_ifs(pop, tp, sf, temp, tcc);
             __attribute__((aligned(32))) int32_t a_wmo[8];
             _mm256_store_si256((__m256i*)a_wmo, wmo);
@@ -182,11 +195,16 @@ int tm_mid_finalize_3h_grid(
         }
         for (int32_t p = vec_points; p < n_points; ++p) {
             TmMediumTermPoint* cur = &cur_arr[p];
+            float tp = tm_mid_f16_to_f32(cur->total_precipitation);
+            float temp = tm_mid_f16_to_f32(cur->temperature);
+            float temp_p90 = tm_mid_f16_to_f32(cur->temperature_p90);
+            float sf = tm_mid_snap_snow(tp, tm_mid_f16_to_f32(cur->snow_precipitation), temp, temp_p90);
+            cur->snow_precipitation = tm_mid_f32_to_f16(sf);
             cur->wmo_int = tm_wmo_mid_ifs(
                 tm_mid_f16_to_f32(cur->probability_of_precip),
-                tm_mid_f16_to_f32(cur->total_precipitation),
-                tm_mid_f16_to_f32(cur->snow_precipitation),
-                tm_mid_f16_to_f32(cur->temperature),
+                tp,
+                sf,
+                temp,
                 tm_mid_f16_to_f32(cur->total_cloud_cover),
                 0, 0.0f, 0.0f, 0.0f
             );
@@ -277,11 +295,16 @@ int tm_mid_finalize_3h_grid(
         /* 3. Reevaluation WMO avec les precipitations decalees */
         for (int32_t t = 0; t < n_target_steps; ++t) {
             TmMediumTermPoint* cur = &dst[(size_t)t * (size_t)n_points + (size_t)p];
+            float tp = tm_mid_f16_to_f32(cur->total_precipitation);
+            float temp = tm_mid_f16_to_f32(cur->temperature);
+            float temp_p90 = tm_mid_f16_to_f32(cur->temperature_p90);
+            float sf = tm_mid_snap_snow(tp, tm_mid_f16_to_f32(cur->snow_precipitation), temp, temp_p90);
+            cur->snow_precipitation = tm_mid_f32_to_f16(sf);
             cur->wmo_int = tm_wmo_mid_ifs(
                 tm_mid_f16_to_f32(cur->probability_of_precip),
-                tm_mid_f16_to_f32(cur->total_precipitation),
-                tm_mid_f16_to_f32(cur->snow_precipitation),
-                tm_mid_f16_to_f32(cur->temperature),
+                tp,
+                sf,
+                temp,
                 tm_mid_f16_to_f32(cur->total_cloud_cover),
                 0,
                 0.0f,

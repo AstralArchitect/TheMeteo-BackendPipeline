@@ -260,6 +260,20 @@ def parse_ifs_medium_term_full(
             final_data[f][:n_med_steps - 1] = final_data[f][1:n_med_steps]
             final_data[f][-1] = 0.0
 
+    # Cohérence physique neige / précipitations totales après le décalage 3h
+    if 'total_precipitation' in final_data.dtype.names and 'snow_precipitation' in final_data.dtype.names:
+        tp_all = np.asarray(final_data['total_precipitation'], dtype=np.float32)
+        sf_all = np.clip(np.asarray(final_data['snow_precipitation'], dtype=np.float32), 0.0, np.maximum(0.0, tp_all))
+        t_med = np.asarray(final_data['temperature'], dtype=np.float32) if 'temperature' in final_data.dtype.names else np.zeros_like(tp_all)
+        t_p90 = np.asarray(final_data['temperature_p90'], dtype=np.float32) if 'temperature_p90' in final_data.dtype.names else t_med
+        cold_all = (t_p90 <= -1.0) | (t_med <= -2.0)
+        near_zero_snap = (t_med <= 0.5) & (sf_all >= 0.80 * tp_all)
+        tiny_resid = ((tp_all - sf_all) < 0.05) & (sf_all > 0.50 * tp_all)
+        sf_all = np.where(cold_all | near_zero_snap | tiny_resid, tp_all, sf_all)
+        sf_all = np.where((sf_all < 0.05) & (t_med > 2.5), 0.0, sf_all)
+        sf_all = np.where(tp_all <= 0.0, 0.0, sf_all)
+        final_data['snow_precipitation'] = sf_all.astype(final_data['snow_precipitation'].dtype)
+
     # Réévaluation vectorisée du code WMO moyen terme avec les précipitations décalées
     for s_idx in range(n_med_steps):
         step_dict = {f: final_data[f][s_idx] for f in final_data.dtype.names}

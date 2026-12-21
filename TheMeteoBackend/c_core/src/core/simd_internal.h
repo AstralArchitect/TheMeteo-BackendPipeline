@@ -340,6 +340,35 @@ static inline __m256i tm_avx2_wmo_mid_ifs(
     #undef BLEND_I
 }
 
+static inline __m256 tm_avx2_mid_snap_snow(__m256 tp, __m256 sf, __m256 t_med, __m256 t_p90) {
+    const __m256 v_zero = _mm256_setzero_ps();
+    sf = tm_avx2_clamp_ps(sf, v_zero, _mm256_max_ps(v_zero, tp));
+
+    __m256 cold_all = _mm256_or_ps(
+        _mm256_cmp_ps(t_p90, _mm256_set1_ps(-1.0f), _CMP_LE_OQ),
+        _mm256_cmp_ps(t_med, _mm256_set1_ps(-2.0f), _CMP_LE_OQ)
+    );
+    __m256 near_zero_snap = _mm256_and_ps(
+        _mm256_cmp_ps(t_med, _mm256_set1_ps(0.5f), _CMP_LE_OQ),
+        _mm256_cmp_ps(sf, _mm256_mul_ps(tp, _mm256_set1_ps(0.80f)), _CMP_GE_OQ)
+    );
+    __m256 tiny_resid = _mm256_and_ps(
+        _mm256_cmp_ps(_mm256_sub_ps(tp, sf), _mm256_set1_ps(0.05f), _CMP_LT_OQ),
+        _mm256_cmp_ps(sf, _mm256_mul_ps(tp, _mm256_set1_ps(0.50f)), _CMP_GT_OQ)
+    );
+    __m256 snap_to_tp = _mm256_or_ps(_mm256_or_ps(cold_all, near_zero_snap), tiny_resid);
+    sf = _mm256_blendv_ps(sf, tp, snap_to_tp);
+
+    __m256 warm_trace = _mm256_and_ps(
+        _mm256_cmp_ps(sf, _mm256_set1_ps(0.05f), _CMP_LT_OQ),
+        _mm256_cmp_ps(t_med, _mm256_set1_ps(2.5f), _CMP_GT_OQ)
+    );
+    sf = _mm256_blendv_ps(sf, v_zero, warm_trace);
+
+    __m256 tp_le_zero = _mm256_cmp_ps(tp, v_zero, _CMP_LE_OQ);
+    return _mm256_blendv_ps(sf, v_zero, tp_le_zero);
+}
+
 static inline __m256i tm_avx2_wmo_short_ifs(
     __m256 temp_c,
     __m256 rh_pct,
