@@ -24,10 +24,17 @@ __all__ = [
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Orchestrateur unifié TheMeteo (IFS 0.1° + AROME -> IFS Medium 0.1° -> AIFS -> Splice Étendu)"
+        description="Orchestrateur unifié TheMeteo (IFS 0.1° + ARPEGE 0.1° + AROME -> IFS Medium 0.1° -> AIFS -> Splice Étendu)"
     )
     parser.add_argument("--output-dir", type=str, default="data", help="Répertoire de données (défaut: data)")
     parser.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18], help="Heure du run UTC (0, 6, 12, 18)")
+    parser.add_argument(
+        "--arpege-time",
+        dest="arpege_time",
+        type=str,
+        default=None,
+        help="Run cible ARPEGE Europe 0.1° (ISO 8601 ou heure UTC 0, 6, 12, 18)",
+    )
     parser.add_argument(
         "--ifs-short-time",
         "--ifs-0p1-time",
@@ -61,6 +68,7 @@ def main():
     )
     parser.add_argument("--threads", type=int, default=10, help="Threads de téléchargement par modèle (défaut: 10)")
     parser.add_argument("--no-arome", action="store_true", help="Désactiver AROME (France 0.025°)")
+    parser.add_argument("--no-arpege", action="store_true", help="Désactiver ARPEGE (Europe 0.1°)")
     parser.add_argument(
         "--no-ifs",
         action="store_true",
@@ -107,6 +115,7 @@ def main():
         source=args.source,
         threads=args.threads,
         no_arome=args.no_arome,
+        no_arpege=args.no_arpege,
         no_ifs=args.no_ifs,
         no_ifs_0p1=args.no_ifs_0p1,
         no_ifs_medium_0p1=args.no_ifs_medium_0p1,
@@ -118,6 +127,7 @@ def main():
         dedicated_server=args.dedicated_server,
         keep_bin=args.keep_bin,
         force=args.force,
+        arpege_run_time=args.arpege_time,
         ifs_run_time=args.aifs_time,
         ifs_0p1_run_time=args.ifs_0p1_time,
         ifs_medium_0p1_run_time=args.ifs_medium_0p1_time,

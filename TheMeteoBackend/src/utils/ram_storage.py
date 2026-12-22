@@ -272,7 +272,7 @@ def cleanup_and_compress_ifs_medium(
                             pass
                 elif f.is_dir():
                     # Dossiers temporaires de modèles sur disque (zéro résidu SSD)
-                    if f.name in ["ifs_short", "ifs_medium", "aifs", "arome"]:
+                    if f.name in ["ifs_short", "ifs_medium", "aifs", "arome", "arpege"]:
                         shutil.rmtree(f, ignore_errors=True)
 
     # b) Purge des dossiers streaming temporaires dans RAM_STORAGE_DIR

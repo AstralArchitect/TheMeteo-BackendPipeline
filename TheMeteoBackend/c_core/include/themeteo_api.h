@@ -119,6 +119,49 @@ int tm_mid_finalize_3h_grid(
 );
 
 /**
+ * Diagnostics et metriques de performance d'un run ARPEGE Europe 0.1° traite en C.
+ */
+typedef struct {
+    double decode_ms;
+    double physics_ms;
+    double pop_storm_ms;
+    double assemble_serialize_ms;
+    double total_ms;
+    int32_t n_files_decoded;
+    int32_t n_messages_decoded;
+    int32_t n_steps_future;
+    int32_t past_hours_filled;
+    int32_t point_byte_size;
+    int64_t total_bin_bytes;
+    float t_min;
+    float t_max;
+    float pop_max;
+    float tp_max;
+    float storm_max;
+} TmArpegeRunStats;
+
+/**
+ * Traite un run deterministe ARPEGE Europe 0.1° (EURAT01, 521x741) 100% en C :
+ * decodage GRIB2 CCSDS/libaec mmap, desaccumulation anticipative, physique,
+ * PoP spatiale 3x3 style AROME, probabilite d'orage 3x3x(+-1h), WMO physique,
+ * assemblage 72h avec historique compact, et serialisation Protobuf 3 directe.
+ */
+int tm_arpege_short_process_run(
+    TmContext* ctx,
+    const char* const* grib_paths,
+    int32_t n_files,
+    int32_t run_hour,
+    int64_t reference_00z_ts,
+    int32_t unlink_grib_after_read,
+    const TmCompactHistoryPoint* past_hist_steps,
+    const int32_t* past_slot_to_hist_idx,
+    const char* out_bin_path,
+    TmCompactHistoryPoint* out_hist_compact,
+    int32_t n_hist_keep,
+    TmArpegeRunStats* out_stats
+);
+
+/**
  * Retourne un libelle lisible pour un code d'erreur TmErrorCode.
  */
 const char* tm_strerror(int err_code);

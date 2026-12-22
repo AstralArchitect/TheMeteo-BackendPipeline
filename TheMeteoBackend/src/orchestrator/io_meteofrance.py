@@ -114,3 +114,80 @@ def download_arome(
 
     print(f"✓ [AROME] Téléchargement terminé en {time.time() - t0:.1f}s ({target_run})", flush=True)
     return AromeDownloadResult(skipped=False, target_run=target_run, raw_dir=raw_dir)
+
+
+@dataclass
+class ArpegeDownloadResult:
+    skipped: bool = False
+    skip_reason: str = ""
+    target_run: Optional[str] = None
+    raw_dir: Optional[Path] = None
+
+
+def download_arpege(
+    cfg: PipelineConfig,
+    state: StateStore,
+    stop_event: threading.Event,
+    logger: Optional[logging.Logger] = None,
+) -> ArpegeDownloadResult:
+    """
+    Sonde le dernier run ARPEGE 0.1° S3 complet, vérifie s'il est plus récent que l'état local,
+    puis télécharge SP1 + SP2 en RAM tmpfs.
+    """
+    from src.download_scripts.download_arpege import (
+        detect_latest_arpege_s3_run,
+        download_arpege_deterministic,
+    )
+    from src.watcher.upstream_checker import is_strictly_newer_run
+
+    if stop_event.is_set():
+        return ArpegeDownloadResult(skipped=True, skip_reason="Arrêt demandé.")
+
+    det_run, det_runs_list = detect_latest_arpege_s3_run(logger=logger)
+    target_run = det_run
+    requested = cfg.arpege_run_time if cfg.arpege_run_time is not None else cfg.run_time
+    if requested is not None:
+        t_str = str(requested).lower().strip().rstrip("z")
+        if "t" in t_str:
+            target_run = str(requested).replace(".", ":")
+        elif t_str.isdigit():
+            run_h = int(t_str)
+            matching = [r for r in det_runs_list if f"T{run_h:02d}:" in r]
+            target_run = (
+                matching[-1]
+                if matching
+                else f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}T{run_h:02d}:00:00Z"
+            )
+        else:
+            matching = [r for r in det_runs_list if t_str in r.lower()]
+            target_run = matching[-1] if matching else str(requested)
+
+    latest_arpege_local = state.get().get("arpege_latest_run")
+    if not cfg.force and latest_arpege_local and not is_strictly_newer_run(target_run, latest_arpege_local):
+        return ArpegeDownloadResult(
+            skipped=True,
+            skip_reason=f"Le run détecté ({target_run}) a DÉJÀ été traité et validé localement ({latest_arpege_local}). Skip.",
+        )
+
+    run_dt = datetime.strptime(target_run.replace(".", ":"), "%Y-%m-%dT%H:%M:%SZ")
+    eff_max_hours = max(1, 60 - run_dt.hour)
+    raw_dir = cfg.ram_arpege_dir / "raw"
+
+    t0 = time.time()
+    print("\n" + "=" * 70, flush=True)
+    print("⚡ [Météo-France] Téléchargement ARPEGE 0.1° (SP1 + SP2) vers RAM...", flush=True)
+    print("=" * 70, flush=True)
+
+    download_arpege_deterministic(
+        output_dir=str(raw_dir),
+        target_run=target_run,
+        max_hours=eff_max_hours,
+        concurrency=cfg.threads,
+        stop_event=stop_event,
+        logger=logger,
+    )
+    if stop_event.is_set():
+        return ArpegeDownloadResult(skipped=True, skip_reason="Arrêt demandé.")
+
+    print(f"✓ [ARPEGE 0.1°] Téléchargement terminé en {time.time() - t0:.1f}s ({target_run})", flush=True)
+    return ArpegeDownloadResult(skipped=False, target_run=target_run, raw_dir=raw_dir)

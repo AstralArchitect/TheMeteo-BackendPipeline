@@ -423,6 +423,7 @@ class NonContiguousNpyStream(io.BufferedIOBase):
         self.total_size = self.header_len + self.total_data_bytes
         self.pos = 0
 
+        self.current_t = 0
         self.current_lat = 0
         self.current_chunk_bytes = b""
         self.chunk_pos = 0
@@ -447,30 +448,34 @@ class NonContiguousNpyStream(io.BufferedIOBase):
             rem_b = rem_b[take:]
             req_len -= take
 
-        # 2. Données NumPy découpées en mini-blocs de lignes
+        # 2. Données NumPy découpées en mini-blocs en respectant strictement l'ordre C du header .npy
         while req_len > 0 and self.pos < self.total_size:
             if self.chunk_pos >= len(self.current_chunk_bytes):
-                if self.current_lat >= self.n_lat:
-                    break
-                end_lat = min(self.n_lat, self.current_lat + self.batch_lats)
                 if self.time_axis == 2:
+                    if self.current_lat >= self.n_lat:
+                        break
+                    end_lat = min(self.n_lat, self.current_lat + self.batch_lats)
                     raw_sub = (
                         self.mat[self.current_lat:end_lat, :, :]
                         if self._all_indices
                         else self.mat[self.current_lat:end_lat, :, self.time_indices]
                     )
+                    self.current_lat = end_lat
                 else:
-                    raw_sub = (
-                        self.mat[:, self.current_lat:end_lat, :]
-                        if self._all_indices
-                        else self.mat[self.time_indices, self.current_lat:end_lat, :]
-                    )
+                    if self.current_t >= self.n_time:
+                        break
+                    t_src = int(self.time_indices[self.current_t])
+                    end_lat = min(self.n_lat, self.current_lat + self.batch_lats)
+                    raw_sub = self.mat[t_src, self.current_lat:end_lat, :]
+                    self.current_lat = end_lat
+                    if self.current_lat >= self.n_lat:
+                        self.current_lat = 0
+                        self.current_t += 1
                 if self.use_compact and raw_sub.dtype != COMPACT_HISTORY_DTYPE:
                     sub = pack_compact_history_slice(raw_sub)
                 else:
                     sub = np.ascontiguousarray(raw_sub)
                 self.current_chunk_bytes = sub.tobytes()
-                self.current_lat = end_lat
                 self.chunk_pos = 0
 
             avail = len(self.current_chunk_bytes) - self.chunk_pos
@@ -547,7 +552,10 @@ def save_short_term_history(
         final_archive_path = data_dir / f"{model_name}_history.tar.zst"
         tmp_archive_path = data_dir / f"{model_name}_history.tmp_{os.getpid()}.tar.zst"
 
-        n_lon_eff = spatial_shape[1] if len(spatial_shape) > 1 else 1
+        if time_axis == 0:
+            n_lon_eff = spatial_shape[2] if len(spatial_shape) > 2 else 1
+        else:
+            n_lon_eff = spatial_shape[1] if len(spatial_shape) > 1 else 1
         batch_lats = max(32, (4 * 1024 * 1024) // max(1, n_lon_eff * COMPACT_HISTORY_DTYPE.itemsize))
         stream = NonContiguousNpyStream(mat_72, valid_indices, time_axis=time_axis, batch_lats=batch_lats, compact=True)
         meta_bytes = json.dumps(meta_dict, indent=2, ensure_ascii=False).encode("utf-8")

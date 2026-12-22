@@ -77,6 +77,30 @@ def compute_arome(cfg: PipelineConfig, state: StateStore) -> Optional[str]:
     return runtime
 
 
+def compute_arpege(cfg: PipelineConfig, state: StateStore, target_run: Optional[str] = None) -> Optional[str]:
+    """Traite ARPEGE 0.1° 100% en C, génère arpege_short_term.bin et libère immédiatement la RAM."""
+    from src.ARPEGE.create_final_arpege import build_final_arpege_bin
+
+    raw_dir = cfg.ram_arpege_dir / "raw"
+    try:
+        res = build_final_arpege_bin(
+            raw_dir=raw_dir,
+            output_bin=cfg.ram_bin_arpege,
+            output_meta=cfg.ram_meta_arpege,
+            data_dir=cfg.output_dir,
+            target_run=target_run,
+            unlink_raw=True,
+        )
+        runtime = res.get("runtime")
+        state.record_parsed_run("arpege", runtime)
+    finally:
+        gc.collect()
+        cleanup_ram_path(cfg.ram_arpege_dir)
+
+    print("🧹 [RAM tmpfs] GRIB bruts & zone de travail ARPEGE purgés (binaire prêt).", flush=True)
+    return runtime
+
+
 def finalize_ifs_medium_0p1(cfg: PipelineConfig, work_dir: Path, build_0p25_cache: bool) -> None:
     """Finalise les métadonnées IFS Medium 0.1° et génère le cache 0.25° pour le splice si AIFS actif."""
     from src.IFS.final_ifs_medium_0p1 import (

@@ -289,6 +289,7 @@ class TheMeteoDaemon:
         print("-" * 80)
         print("📡 ÉTAT DES MODÈLES MÉTÉO :")
         print(f"  • AROME France (0.025°)   : Dernier traité = {report['arome_local'] or 'Aucun'} | Disponible amont = {report['arome_upstream'] or 'En attente'}")
+        print(f"  • ARPEGE Europe (0.1°)    : Dernier traité = {report.get('arpege_local') or 'Aucun'} | Disponible amont = {report.get('arpege_upstream') or 'En attente'}")
         print(f"  • AIFS Long Terme (0.25°) : Dernier traité = {report.get('aifs_local') or 'Aucun'} | Disponible amont = {report.get('aifs_upstream') or 'En attente'}")
         print(f"  • IFS Court Terme (0.1°)  : Dernier traité = {report['ifs_0p1_local'] or 'Aucun'} | Disponible amont = {report['ifs_0p1_upstream'] or 'En attente'}")
         print(f"  • IFS Moyen Terme (0.1°)  : Dernier traité = {report['ifs_medium_0p1_local'] or 'Aucun'} | Disponible amont = {report['ifs_medium_0p1_upstream'] or 'En attente'}")
@@ -296,6 +297,8 @@ class TheMeteoDaemon:
         print("⏳ PROCHAINES PUBLICATIONS ESTIMÉES (Météo-France / ECMWF) :")
         if sched.get("next_arome"):
             print(f"  • Prochain AROME [{sched['next_arome']['run']}] : vers {sched['next_arome']['expected_display']} (dans ~{sched['next_arome']['eta_str']})")
+        if sched.get("next_arpege"):
+            print(f"  • Prochain ARPEGE 0.1° [{sched['next_arpege']['run']}] : vers {sched['next_arpege']['expected_display']} (dans ~{sched['next_arpege']['eta_str']})")
         if sched.get("next_ecmwf"):
             print(f"  • Prochain AIFS 0.25° [{sched['next_ecmwf']['run']}] : vers {sched['next_ecmwf']['expected_display']} (dans ~{sched['next_ecmwf']['eta_str']})")
         if sched.get("next_ecmwf_0p1"):
@@ -309,6 +312,7 @@ class TheMeteoDaemon:
     def run_pipeline_once(
         self,
         arome_run: Optional[str] = None,
+        arpege_run: Optional[str] = None,
         aifs_run: Optional[str] = None,
         ifs_0p1_run: Optional[str] = None,
         ifs_medium_0p1_run: Optional[str] = None,
@@ -318,6 +322,7 @@ class TheMeteoDaemon:
         workers, dl_threads, mode_str = get_current_profile_workers(self.night_workers, self.day_workers, self.threads)
 
         no_arome = False if force_all else (arome_run is None)
+        no_arpege = False if force_all else (arpege_run is None)
         no_ifs_0p1 = False if force_all else (ifs_0p1_run is None)
         no_ifs_medium_0p1 = False if force_all else (ifs_medium_0p1_run is None)
         # Si IFS Moyen Terme 0.1° est actif, on active AIFS pour reconstruire global_extended_forecast.bin
@@ -326,6 +331,8 @@ class TheMeteoDaemon:
         targeted_models = []
         if not no_arome:
             targeted_models.append("AROME France 2.5km")
+        if not no_arpege:
+            targeted_models.append("ARPEGE Europe 0.1°")
         if not no_ifs_0p1:
             targeted_models.append("IFS Court Terme 0.1° (+ downscale 0.25°)")
         if not no_ifs_medium_0p1:
@@ -349,6 +356,8 @@ class TheMeteoDaemon:
             "--source", self.source,
             "--threads", str(dl_threads)
         ]
+        if arpege_run and not no_arpege:
+            cmd.extend(["--arpege-time", str(arpege_run)])
         if aifs_run and not no_aifs:
             cmd.extend(["--aifs-time", str(aifs_run)])
         if ifs_0p1_run and not no_ifs_0p1:
@@ -357,6 +366,8 @@ class TheMeteoDaemon:
             cmd.extend(["--ifs-medium-time", str(ifs_medium_0p1_run)])
         if no_arome:
             cmd.append("--no-arome")
+        if no_arpege:
+            cmd.append("--no-arpege")
         if no_ifs_0p1:
             cmd.append("--no-ifs-short")
         if no_ifs_medium_0p1:
@@ -404,6 +415,8 @@ class TheMeteoDaemon:
             if self.no_upload:
                 if arome_run:
                     current_state["arome_latest_run"] = arome_run
+                if arpege_run:
+                    current_state["arpege_latest_run"] = arpege_run
                 if aifs_run:
                     current_state["aifs_latest_run"] = aifs_run
                 if ifs_0p1_run:
@@ -419,6 +432,7 @@ class TheMeteoDaemon:
             self.logger.info(
                 f"✅ [TheMeteo] Pipeline terminé avec succès ! Derniers runs validés : "
                 f"AROME={current_state.get('arome_latest_run') or 'N/A'}, "
+                f"ARPEGE={current_state.get('arpege_latest_run') or 'N/A'}, "
                 f"IFS/AIFS={current_state.get('ifs_latest_run') or 'N/A'}, "
                 f"IFS_0P1={current_state.get('ifs_0p1_latest_run') or 'N/A'}, "
                 f"IFS_MED_0P1={current_state.get('ifs_medium_0p1_latest_run') or 'N/A'}"
@@ -458,6 +472,8 @@ class TheMeteoDaemon:
                     self.logger.info("🔔 [NOUVEAU RUN DÉTECTÉ EN AMONT] Démarrage du traitement...")
                     if report["arome_is_new"]:
                         self.logger.info(f"   • AROME : Nouveau run disponible [{report['arome_upstream']}] (précédent : {report['arome_local']})")
+                    if report.get("arpege_is_new"):
+                        self.logger.info(f"   • ARPEGE 0.1° : Nouveau run disponible [{report['arpege_upstream']}] (précédent : {report['arpege_local']})")
                     if report.get("aifs_is_new"):
                         self.logger.info(f"   • AIFS Long Terme (0.25°) : Nouveau run disponible [{report['aifs_upstream']}] (précédent : {report['aifs_local']})")
                     if report.get("ifs_0p1_is_new"):
@@ -467,6 +483,7 @@ class TheMeteoDaemon:
 
                     self.run_pipeline_once(
                         arome_run=report["arome_upstream"] if report["arome_is_new"] else None,
+                        arpege_run=report["arpege_upstream"] if report.get("arpege_is_new") else None,
                         aifs_run=report["aifs_upstream"] if report.get("aifs_is_new") else None,
                         ifs_0p1_run=report["ifs_0p1_upstream"] if report.get("ifs_0p1_is_new") else None,
                         ifs_medium_0p1_run=report["ifs_medium_0p1_upstream"] if report.get("ifs_medium_0p1_is_new") else None,
@@ -476,6 +493,8 @@ class TheMeteoDaemon:
                     next_eta_info = []
                     if sched.get("next_arome"):
                         next_eta_info.append(f"AROME {sched['next_arome']['run']} vers {sched['next_arome']['expected_display']} (~{sched['next_arome']['eta_str']})")
+                    if sched.get("next_arpege"):
+                        next_eta_info.append(f"ARPEGE 0.1° {sched['next_arpege']['run']} vers {sched['next_arpege']['expected_display']} (~{sched['next_arpege']['eta_str']})")
                     if sched.get("next_ecmwf"):
                         next_eta_info.append(f"AIFS 0.25° {sched['next_ecmwf']['run']} vers {sched['next_ecmwf']['expected_display']} (~{sched['next_ecmwf']['eta_str']})")
                     if sched.get("next_ecmwf_0p1"):

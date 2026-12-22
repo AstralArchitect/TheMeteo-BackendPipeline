@@ -124,6 +124,29 @@ def upload_arome(cfg: PipelineConfig, state: StateStore, runtime: Optional[str])
     )
 
 
+def upload_arpege(cfg: PipelineConfig, state: StateStore, runtime: Optional[str]) -> None:
+    products = [
+        {
+            "name": "arpege_short_term",
+            "tag": "ARPEGE Court Terme (Europe 0.1°)",
+            "bin": cfg.ram_bin_arpege,
+            "json": cfg.ram_meta_arpege,
+            "bin_key": "arpege_short_term.bin",
+            "json_key": "arpege_short_term_metadata.json",
+        }
+    ]
+    updates: Dict[str, Any] = {"arpege_latest_run": runtime} if runtime else {}
+    _upload_and_finalize(
+        products=products,
+        state_updates=updates,
+        cleanup_paths=[cfg.ram_bin_arpege, cfg.ram_meta_arpege, cfg.ram_arpege_dir],
+        cfg=cfg,
+        state=state,
+        error_label="ARPEGE Court Terme (Europe 0.1°)",
+        only_products=["arpege_short_term"],
+    )
+
+
 def upload_ifs_medium_0p1(cfg: PipelineConfig, state: StateStore, runtime: Optional[str]) -> None:
     products = [
         {

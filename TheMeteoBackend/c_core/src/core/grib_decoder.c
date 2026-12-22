@@ -41,6 +41,28 @@ static inline int read_grib2_s16(const uint8_t* p) {
     return (u & 0x8000u) ? -(int)(u & 0x7FFFu) : (int)u;
 }
 
+static inline int32_t read_grib2_s8(uint8_t u) {
+    return (u & 0x80u) ? -(int32_t)(u & 0x7Fu) : (int32_t)u;
+}
+
+static inline int32_t read_grib2_s32(const uint8_t* p) {
+    uint32_t u = read_be32(p);
+    return (u & 0x80000000u) ? -(int32_t)(u & 0x7FFFFFFFu) : (int32_t)u;
+}
+
+static int32_t grib_time_to_hours(int32_t val, uint8_t unit) {
+    switch (unit) {
+        case 0:  return val / 60;      /* minute */
+        case 1:  return val;           /* hour */
+        case 2:  return val * 24;      /* day */
+        case 10: return val * 3;       /* 3 hours */
+        case 11: return val * 6;       /* 6 hours */
+        case 12: return val * 12;      /* 12 hours */
+        case 13: return val / 3600;    /* second */
+        default: return val;
+    }
+}
+
 int tm_grib_scan_spans(
     const uint8_t* buf,
     size_t len,
@@ -133,6 +155,9 @@ int tm_grib_parse_sections_fast(
     }
     memset(m, 0, sizeof(*m));
     m->discipline = msg[6];
+    m->surf2_type = 255;
+    m->surf2_val = 0xFFFFFFFFu;
+    m->stat_type = -1;
     m->bitmap_ind = 255;
 
     size_t pos = 16;
@@ -153,8 +178,36 @@ int tm_grib_parse_sections_fast(
             m->pdt = read_be16(sec + 7);
             m->cat = sec[9];
             m->num = sec[10];
+            m->time_unit = sec[17];
+            m->forecast_time = read_grib2_s32(sec + 18);
             m->surf_type = sec[22];
+            m->surf_scale = read_grib2_s8(sec[23]);
             m->surf_val = read_be32(sec + 24);
+            if (sec_len >= 34) {
+                m->surf2_type = sec[28];
+                m->surf2_scale = read_grib2_s8(sec[29]);
+                m->surf2_val = read_be32(sec + 30);
+            }
+            int32_t ft_h = grib_time_to_hours(m->forecast_time, m->time_unit);
+            m->valid_step_hours = ft_h;
+            if (m->pdt == 8 && sec_len >= 55) {
+                uint8_t n_ranges = sec[41];
+                m->stat_type = (int32_t)sec[46];
+                m->stat_time_unit = sec[48];
+                m->stat_len = (int32_t)read_be32(sec + 49);
+                if (n_ranges >= 1) {
+                    int32_t total_len_h = 0;
+                    for (uint8_t r = 0; r < n_ranges; ++r) {
+                        size_t roff = 46 + (size_t)r * 12;
+                        if (roff + 7 <= sec_len) {
+                            uint8_t r_unit = sec[roff + 2];
+                            int32_t r_len = (int32_t)read_be32(sec + roff + 3);
+                            total_len_h += grib_time_to_hours(r_len, r_unit);
+                        }
+                    }
+                    m->valid_step_hours = ft_h + total_len_h;
+                }
+            }
             if ((m->pdt == 1 || m->pdt == 11) && sec_len >= 36) {
                 m->pert_num = sec[35];
             }

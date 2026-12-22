@@ -38,6 +38,7 @@ class PipelineConfig:
     source: str = "ecmwf"
     threads: int = 10
     no_arome: bool = False
+    no_arpege: bool = False
     no_ifs: bool = False
     no_ifs_0p1: bool = False
     no_ifs_medium_0p1: bool = False
@@ -49,6 +50,7 @@ class PipelineConfig:
     dedicated_server: bool = False
     keep_bin: bool = False
     force: bool = False
+    arpege_run_time: Optional[Union[int, str]] = None
     ifs_run_time: Optional[Union[int, str]] = None
     ifs_0p1_run_time: Optional[Union[int, str]] = None
     ifs_medium_0p1_run_time: Optional[Union[int, str]] = None
@@ -61,6 +63,11 @@ class PipelineConfig:
     ram_arome_dir: Path = field(init=False)
     ram_bin_arome: Path = field(init=False)
     ram_meta_arome: Path = field(init=False)
+
+    # ARPEGE Europe 0.1°
+    ram_arpege_dir: Path = field(init=False)
+    ram_bin_arpege: Path = field(init=False)
+    ram_meta_arpege: Path = field(init=False)
 
     # IFS Court Terme 0.1° + downscale 0.25°
     ram_ifs_0p1_dir: Path = field(init=False)
@@ -88,6 +95,7 @@ class PipelineConfig:
         self.output_dir = Path(self.output_dir)
         self.log_file = self.output_dir / "downloader.log"
         self.no_arome = bool(self.no_arome)
+        self.no_arpege = bool(self.no_arpege)
         self.no_ifs = bool(self.no_ifs)
         self.no_ifs_0p1 = bool(self.no_ifs_0p1 or self.no_ifs)
         self.no_ifs_medium_0p1 = bool(self.no_ifs_medium_0p1 or self.no_ifs)
@@ -100,6 +108,10 @@ class PipelineConfig:
         self.ram_arome_dir = self.ram_dir / "arome"
         self.ram_bin_arome = self.ram_dir / "arome_short_term.bin"
         self.ram_meta_arome = self.ram_dir / "arome_short_term_metadata.json"
+
+        self.ram_arpege_dir = self.ram_dir / "arpege"
+        self.ram_bin_arpege = self.ram_dir / "arpege_short_term.bin"
+        self.ram_meta_arpege = self.ram_dir / "arpege_short_term_metadata.json"
 
         self.ram_ifs_0p1_dir = self.ram_dir / "ifs_short_0p1"
         self.ram_bin_ifs_0p1 = self.ram_dir / "ifs_short_term_0p1.bin"

@@ -36,6 +36,10 @@ DEFAULT_MODEL_RETENTION: Dict[str, Dict[str, Any]] = {
         "max_runs": 0,           # 0 run sur disque : 100% en RAM tmpfs, zéro rétention disque
         "max_age_hours": 0.0,
     },
+    "arpege": {
+        "max_runs": 0,           # 0 run sur disque : 100% en RAM tmpfs, zéro rétention disque
+        "max_age_hours": 0.0,
+    },
     "ifs_short": {
         "max_runs": 0,           # 0 run sur disque : 100% en RAM tmpfs, zéro rétention disque
         "max_age_hours": 0.0,
@@ -294,6 +298,8 @@ def purge_stray_temp_files(data_dir: Path = Path("data")) -> Tuple[List[Path], i
         "ifs_short_72h_assembled_temp.npy",
         "arome_short_term.bin",
         "arome_short_term_metadata.json",
+        "arpege_short_term.bin",
+        "arpege_short_term_metadata.json",
         "ifs_short_term.bin",
         "ifs_short_term_metadata.json",
         "ifs_short_term_final.npy",
@@ -316,7 +322,7 @@ def purge_stray_temp_files(data_dir: Path = Path("data")) -> Tuple[List[Path], i
                     pass
 
     # Nettoyage des dossiers obsolètes sur SSD (100% en RAM tmpfs, zéro stockage disque)
-    for legacy_dir_name in ["ifs_medium", "aifs", "arome", "ifs_short"]:
+    for legacy_dir_name in ["ifs_medium", "aifs", "arome", "arpege", "ifs_short"]:
         ld = data_dir / legacy_dir_name
         if ld.exists():
             sz = get_dir_size_bytes(ld)
@@ -401,7 +407,7 @@ def purge_all_model_runs(
     """Nettoie tous les sous-dossiers de modèles et temporaires dans data/."""
     results: Dict[str, List[Path]] = {}
     total_bytes = 0
-    models_to_check = ["arome", "ifs_short", "ifs_medium", "aifs"] if target_model == "all" else [target_model]
+    models_to_check = ["arome", "arpege", "ifs_short", "ifs_medium", "aifs"] if target_model == "all" else [target_model]
 
     for sub in models_to_check:
         model_path = data_dir / sub
@@ -434,7 +440,7 @@ def parse_args():
     )
     parser.add_argument("--data-dir", type=str, default="data", help="Répertoire racine des données (défaut: data)")
     parser.add_argument("--max-age-hours", type=float, default=None, help="Surcharger l'âge maximal en heures (défaut: politique par modèle)")
-    parser.add_argument("--model", type=str, default="all", choices=["all", "arome", "ifs_short", "ifs_medium", "aifs"], help="Modèle spécifique à nettoyer (défaut: all)")
+    parser.add_argument("--model", type=str, default="all", choices=["all", "arome", "arpege", "ifs_short", "ifs_medium", "aifs"], help="Modèle spécifique à nettoyer (défaut: all)")
     parser.add_argument("--keep-all-arome-raw", action="store_true", help="Désactiver la purge agressive des données brutes AROME")
     return parser.parse_args()
 
@@ -447,6 +453,7 @@ def main():
     print(f"📁 Dossier racine   : {data_dir.resolve()}")
     print("📋 Politiques appliquées (100% RAM tmpfs, zéro rétention disque) :")
     print("   • AROME       : 100% en RAM tmpfs (zéro stockage disque, zéro écriture SSD)")
+    print("   • ARPEGE 0.1° : 100% en RAM tmpfs (zéro stockage disque, zéro écriture SSD)")
     print("   • IFS Short   : 100% en RAM tmpfs (zéro stockage disque, 0 historique)")
     print("   • IFS Medium  : 100% en RAM tmpfs (zéro stockage disque)")
     print("   • AIFS        : 100% en RAM tmpfs (zéro stockage disque)")

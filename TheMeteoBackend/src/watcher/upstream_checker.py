@@ -33,6 +33,13 @@ AROME_SCHEDULE = [
     (21, 3.75),  # 21z -> disponible vers 00h45 UTC
 ]
 
+ARPEGE_SCHEDULE = [
+    (0, 4.25),   # 00z -> disponible vers 04h15 UTC
+    (6, 4.25),   # 06z -> disponible vers 10h15 UTC
+    (12, 4.25),  # 12z -> disponible vers 16h15 UTC
+    (18, 4.25),  # 18z -> disponible vers 22h15 UTC
+]
+
 AIFS_SCHEDULE = [
     (0, 7 + 45 / 60),   # 00z -> fin diffusion 07h40 UTC, disponible vers 07h45 UTC
     (6, 7 + 45 / 60),   # 06z -> fin diffusion 13h40 UTC, disponible vers 13h45 UTC
@@ -69,6 +76,7 @@ def get_latest_local_state(state_file: Path = Path("data/.pipeline_state.json"))
             pass
     return {
         "arome_latest_run": None,
+        "arpege_latest_run": None,
         "ifs_latest_run": None,
         "ifs_0p1_latest_run": None,
         "ifs_medium_0p1_latest_run": None,
@@ -163,6 +171,47 @@ def check_arome_upstream(timeout: float = 6.0) -> Tuple[Optional[str], bool, str
                 continue
 
     return None, False, "Aucun run AROME complet détecté sur S3"
+
+
+def check_arpege_upstream(timeout: float = 6.0) -> Tuple[Optional[str], bool, str]:
+    """
+    Sonde Météo-France S3 pour trouver le run ARPEGE 0.1° le plus récent et 100% COMPLET (SP1 + SP2).
+    Retourne : (latest_complete_run_str, is_complete, status_message)
+    """
+    session = requests.Session()
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    candidate_runs = []
+    for days_back in range(2):
+        d = now_utc - timedelta(days=days_back)
+        for hour in (18, 12, 6, 0):
+            candidate_dt = datetime(d.year, d.month, d.day, hour, 0, 0)
+            if candidate_dt <= now_utc + timedelta(hours=1):
+                candidate_runs.append(candidate_dt.strftime("%Y-%m-%dT%H:00:00Z"))
+
+    candidate_runs = sorted(list(set(candidate_runs)), reverse=True)
+
+    for run_str in candidate_runs:
+        try:
+            cand_dt = datetime.strptime(run_str.replace('.', ':'), "%Y-%m-%dT%H:%M:%SZ")
+            cand_hour = cand_dt.hour
+        except Exception:
+            cand_hour = 0
+
+        end_block = "049H060H" if cand_hour in (0, 6) else "037H048H"
+        all_ok = True
+        for pkg in ("SP1", "SP2"):
+            for blk in ("000H012H", end_block):
+                url = f"{S3_AROME_BASE_URL}/{run_str}/arpege/01/{pkg}/arpege__01__{pkg}__{blk}__{run_str}.grib2"
+                if _probe_head_with_retries(session, url, max_retries=2, timeout=timeout) != 200:
+                    all_ok = False
+                    break
+            if not all_ok:
+                break
+        if all_ok:
+            return run_str, True, f"ARPEGE 0.1° {run_str} complet (000H012H..{end_block})"
+
+    return None, False, "Aucun run ARPEGE 0.1° complet détecté sur S3"
 
 
 def check_ecmwf_upstream(timeout: float = 18.0) -> Tuple[Optional[str], Optional[str], str]:
@@ -327,6 +376,28 @@ def get_operational_schedule_status() -> Dict[str, Any]:
                         "eta_str": _format_eta(eta_mins)
                     }
 
+    # 1b. Prochain ARPEGE 0.1° attendu
+    next_arpege = None
+    min_arpege_wait = timedelta(days=99)
+    for hour, delay in ARPEGE_SCHEDULE:
+        for day_offset in [-1, 0, 1]:
+            run_dt = (now_utc + timedelta(days=day_offset)).replace(hour=hour, minute=0, second=0, microsecond=0)
+            avail_dt = run_dt + timedelta(hours=delay)
+            if avail_dt > now_utc:
+                wait_time = avail_dt - now_utc
+                if wait_time < min_arpege_wait:
+                    min_arpege_wait = wait_time
+                    avail_local = avail_dt.replace(tzinfo=timezone.utc).astimezone()
+                    eta_mins = int(wait_time.total_seconds() / 60)
+                    next_arpege = {
+                        "run": run_dt.strftime("%Y-%m-%dT%H:00:00Z"),
+                        "expected_local": avail_local.strftime("%H:%M"),
+                        "expected_utc": avail_dt.strftime("%H:%M UTC"),
+                        "expected_display": f"{avail_local.strftime('%H:%M')} locale ({avail_dt.strftime('%H:%M')} UTC)",
+                        "eta_minutes": eta_mins,
+                        "eta_str": _format_eta(eta_mins)
+                    }
+
     # 2. Prochain AIFS 0.25° attendu
     next_ecmwf = None
     min_ecmwf_wait = timedelta(days=99)
@@ -397,6 +468,7 @@ def get_operational_schedule_status() -> Dict[str, Any]:
         "current_time_local": now_local.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "current_time_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "next_arome": next_arome,
+        "next_arpege": next_arpege,
         "next_ecmwf": next_ecmwf,
         "next_ecmwf_0p1": next_ecmwf_0p1,
         "next_ecmwf_medium_0p1": next_ecmwf_medium_0p1,
@@ -448,23 +520,29 @@ def is_strictly_newer_run(upstream_run: Optional[str], local_run: Optional[str])
     return upstream_run != local_run
 
 
-def should_trigger_pipeline(state_file: Path = Path("data/.pipeline_state.json"), check_arome: bool = True) -> Tuple[bool, Dict[str, Any]]:
+def should_trigger_pipeline(
+    state_file: Path = Path("data/.pipeline_state.json"),
+    check_arome: bool = True,
+    check_arpege: bool = True,
+) -> Tuple[bool, Dict[str, Any]]:
     """
     Fonction pivot appelée par le Daemon :
-    Compare l'état amont (S3 AROME, ECMWF IFS 0.1° Short/Medium, AIFS) avec le dernier run traité localement.
+    Compare l'état amont (S3 AROME, S3 ARPEGE 0.1°, ECMWF IFS 0.1° Short/Medium, AIFS) avec le dernier run traité localement.
     Retourne : (do_trigger, report_dict)
     """
     local_state = get_latest_local_state(state_file)
     arome_latest, arome_ok, arome_msg = check_arome_upstream() if check_arome else (None, False, "AROME désactivé")
+    arpege_latest, arpege_ok, arpege_msg = check_arpege_upstream() if check_arpege else (None, False, "ARPEGE désactivé")
     ifs_0p1_short_latest, ifs_0p1_med_latest, ecmwf_0p1_msg = check_ecmwf_0p1_upstream()
     aifs_latest, aifs_msg = check_aifs_upstream()
 
     arome_is_new = (check_arome and arome_ok and is_strictly_newer_run(arome_latest, local_state.get("arome_latest_run")))
+    arpege_is_new = (check_arpege and arpege_ok and is_strictly_newer_run(arpege_latest, local_state.get("arpege_latest_run")))
     ifs_0p1_is_new = is_strictly_newer_run(ifs_0p1_short_latest, local_state.get("ifs_0p1_latest_run"))
     ifs_medium_0p1_is_new = is_strictly_newer_run(ifs_0p1_med_latest, local_state.get("ifs_medium_0p1_latest_run"))
     aifs_is_new = is_strictly_newer_run(aifs_latest, local_state.get("aifs_latest_run"))
 
-    needs_trigger = arome_is_new or ifs_0p1_is_new or ifs_medium_0p1_is_new or aifs_is_new
+    needs_trigger = arome_is_new or arpege_is_new or ifs_0p1_is_new or ifs_medium_0p1_is_new or aifs_is_new
 
     report = {
         "needs_trigger": needs_trigger,
@@ -472,6 +550,10 @@ def should_trigger_pipeline(state_file: Path = Path("data/.pipeline_state.json")
         "arome_local": local_state.get("arome_latest_run"),
         "arome_is_new": arome_is_new,
         "arome_status": arome_msg,
+        "arpege_upstream": arpege_latest,
+        "arpege_local": local_state.get("arpege_latest_run"),
+        "arpege_is_new": arpege_is_new,
+        "arpege_status": arpege_msg,
         "ifs_upstream": ifs_0p1_med_latest,
         "ifs_local": local_state.get("ifs_latest_run"),
         "ifs_is_new": ifs_medium_0p1_is_new,

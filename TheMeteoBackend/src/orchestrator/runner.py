@@ -66,6 +66,7 @@ class DynamicPipelineOrchestrator:
         source: str = "ecmwf",
         threads: int = 10,
         no_arome: bool = False,
+        no_arpege: bool = False,
         no_ifs: bool = False,
         no_ifs_0p1: bool = False,
         no_ifs_medium_0p1: bool = False,
@@ -77,6 +78,7 @@ class DynamicPipelineOrchestrator:
         dedicated_server: bool = False,
         keep_bin: bool = False,
         force: bool = False,
+        arpege_run_time: Optional[Union[int, str]] = None,
         ifs_run_time: Optional[Union[int, str]] = None,
         ifs_0p1_run_time: Optional[Union[int, str]] = None,
         ifs_medium_0p1_run_time: Optional[Union[int, str]] = None,
@@ -87,6 +89,7 @@ class DynamicPipelineOrchestrator:
             source=source,
             threads=threads,
             no_arome=no_arome,
+            no_arpege=no_arpege,
             no_ifs=no_ifs,
             no_ifs_0p1=no_ifs_0p1,
             no_ifs_medium_0p1=no_ifs_medium_0p1,
@@ -98,6 +101,7 @@ class DynamicPipelineOrchestrator:
             dedicated_server=dedicated_server,
             keep_bin=keep_bin,
             force=force,
+            arpege_run_time=arpege_run_time,
             ifs_run_time=ifs_run_time,
             ifs_0p1_run_time=ifs_0p1_run_time,
             ifs_medium_0p1_run_time=ifs_medium_0p1_run_time,
@@ -148,6 +152,7 @@ class DynamicPipelineOrchestrator:
         log_handler.setFormatter(log_formatter)
         for name in (
             "arome_downloader",
+            "arpege_downloader",
             "ifs_downloader",
             "aifs_downloader",
             "ecmwf_downloader",
@@ -164,31 +169,43 @@ class DynamicPipelineOrchestrator:
             lg.propagate = False
 
     # =========================================================================
-    # CYCLE 1 : COURT TERME (IFS SHORT 0.1° + AROME) — 1 THREAD RÉSEAU / 1 CALCUL
+    # CYCLE 1 : COURT TERME (IFS SHORT 0.1° + ARPEGE 0.1° + AROME)
     # =========================================================================
     def _run_cycle_1_short_term(self) -> None:
-        if self.cfg.no_ifs_0p1 and self.cfg.no_arome:
+        if self.cfg.no_ifs_0p1 and self.cfg.no_arpege and self.cfg.no_arome:
             return
 
         print("\n" + "=" * 88, flush=True)
-        print("⚡ CYCLE 1 — COURT TERME (IFS Short 0.1° + AROME)", flush=True)
+        print("⚡ CYCLE 1 — COURT TERME (IFS Short 0.1° + ARPEGE 0.1° + AROME)", flush=True)
         print("=" * 88, flush=True)
 
         ifs_short_dl_done = threading.Event()
         ifs_short_bin_ready = threading.Event()
+        arpege_dl_done = threading.Event()
+        arpege_bin_ready = threading.Event()
         arome_dl_done = threading.Event()
         arome_bin_ready = threading.Event()
-        self._cycle1_events = [ifs_short_dl_done, ifs_short_bin_ready, arome_dl_done, arome_bin_ready]
+        self._cycle1_events = [
+            ifs_short_dl_done,
+            ifs_short_bin_ready,
+            arpege_dl_done,
+            arpege_bin_ready,
+            arome_dl_done,
+            arome_bin_ready,
+        ]
 
         ifs_dl_box: List[Optional[io_ecmwf.IfsShortDownloadResult]] = [None]
+        arpege_dl_box: List[Optional[io_meteofrance.ArpegeDownloadResult]] = [None]
         arome_dl_box: List[Optional[io_meteofrance.AromeDownloadResult]] = [None]
         ifs_runtime_box: List[Optional[str]] = [None]
+        arpege_runtime_box: List[Optional[str]] = [None]
         arome_runtime_box: List[Optional[str]] = [None]
 
         dl_logger = logging.getLogger("orchestrator.downloader")
 
         def _network_io_worker():
             ifs_uploaded = False
+            arpege_uploaded = False
             try:
                 # 1. Téléchargement IFS Short 0.1°
                 if not self.cfg.no_ifs_0p1 and not self.stop_event.is_set():
@@ -200,17 +217,48 @@ class DynamicPipelineOrchestrator:
                         self._record("Téléchargement IFS Short 0.1°", StepStatus.SKIPPED, time.time() - t0, res.skip_reason)
                     else:
                         self._record("Téléchargement IFS Short 0.1°", StepStatus.COMPLETED, time.time() - t0)
-                    ifs_short_dl_done.set()
-                else:
-                    ifs_short_dl_done.set()
+                ifs_short_dl_done.set()
 
                 if self.stop_event.is_set():
                     return
 
-                # 2. Garde-fou RAM avant téléchargement AROME en parallèle du parsing IFS
+                # 2. Garde-fou RAM avant téléchargement ARPEGE 0.1°
                 ifs_active = (not self.cfg.no_ifs_0p1) and (ifs_dl_box[0] is not None) and (not ifs_dl_box[0].skipped)
-                if not self.cfg.no_arome:
+                if not self.cfg.no_arpege:
                     if ifs_active and not ifs_short_bin_ready.is_set():
+                        overlap_ok, free_gb = can_overlap_arome_download(self.cfg.ram_dir, required_gb=6.0)
+                        if not overlap_ok:
+                            print(
+                                f"🧠 [RAM Guard] {free_gb:.1f} Go libres (< 6.0 Go) : "
+                                f"attente fin IFS Short + upload/purge avant DL ARPEGE 0.1°.",
+                                file=sys.__stdout__,
+                                flush=True,
+                            )
+                            if not self._wait_event(ifs_short_bin_ready):
+                                return
+                            t0 = time.time()
+                            io_upload.upload_ifs_short(self.cfg, self.state, ifs_runtime_box[0])
+                            self._record("Upload R2 IFS Short (0.1° + 0.25°)", StepStatus.COMPLETED, time.time() - t0)
+                            ifs_uploaded = True
+
+                    if not self.stop_event.is_set():
+                        t0 = time.time()
+                        ap_res = io_meteofrance.download_arpege(self.cfg, self.state, self.stop_event, logger=dl_logger)
+                        arpege_dl_box[0] = ap_res
+                        if ap_res.skipped:
+                            print(f"\n💤 [ARPEGE 0.1°] {ap_res.skip_reason}", file=sys.__stdout__, flush=True)
+                            self._record("Téléchargement ARPEGE 0.1° (SP1 + SP2)", StepStatus.SKIPPED, time.time() - t0, ap_res.skip_reason)
+                        else:
+                            self._record("Téléchargement ARPEGE 0.1° (SP1 + SP2)", StepStatus.COMPLETED, time.time() - t0)
+                arpege_dl_done.set()
+
+                if self.stop_event.is_set():
+                    return
+
+                # 3. Garde-fou RAM avant téléchargement AROME
+                arpege_active = (not self.cfg.no_arpege) and (arpege_dl_box[0] is not None) and (not arpege_dl_box[0].skipped)
+                if not self.cfg.no_arome:
+                    if ifs_active and not ifs_uploaded and not ifs_short_bin_ready.is_set():
                         overlap_ok, free_gb = can_overlap_arome_download(self.cfg.ram_dir, required_gb=12.0)
                         if not overlap_ok:
                             print(
@@ -226,6 +274,22 @@ class DynamicPipelineOrchestrator:
                             self._record("Upload R2 IFS Short (0.1° + 0.25°)", StepStatus.COMPLETED, time.time() - t0)
                             ifs_uploaded = True
 
+                    if arpege_active and not arpege_uploaded and not arpege_bin_ready.is_set():
+                        overlap_ok, free_gb = can_overlap_arome_download(self.cfg.ram_dir, required_gb=12.0)
+                        if not overlap_ok:
+                            print(
+                                f"🧠 [RAM Guard] {free_gb:.1f} Go libres (< 12.0 Go) : "
+                                f"attente fin ARPEGE 0.1° + upload/purge avant DL AROME.",
+                                file=sys.__stdout__,
+                                flush=True,
+                            )
+                            if not self._wait_event(arpege_bin_ready):
+                                return
+                            t0 = time.time()
+                            io_upload.upload_arpege(self.cfg, self.state, arpege_runtime_box[0])
+                            self._record("Upload R2 ARPEGE 0.1° Court Terme", StepStatus.COMPLETED, time.time() - t0)
+                            arpege_uploaded = True
+
                     if not self.stop_event.is_set():
                         t0 = time.time()
                         a_res = io_meteofrance.download_arome(self.cfg, self.state, self.stop_event, logger=dl_logger)
@@ -235,11 +299,9 @@ class DynamicPipelineOrchestrator:
                             self._record("Téléchargement AROME (S3 + PE-AROME)", StepStatus.SKIPPED, time.time() - t0, a_res.skip_reason)
                         else:
                             self._record("Téléchargement AROME (S3 + PE-AROME)", StepStatus.COMPLETED, time.time() - t0)
-                        arome_dl_done.set()
-                else:
-                    arome_dl_done.set()
+                arome_dl_done.set()
 
-                # 3. Upload IFS Short (pendant que le Thread Calcul traite AROME)
+                # 4. Upload IFS Short (si non encore effectué)
                 if ifs_active and not ifs_uploaded and not self.stop_event.is_set():
                     if not self._wait_event(ifs_short_bin_ready):
                         return
@@ -247,7 +309,15 @@ class DynamicPipelineOrchestrator:
                     io_upload.upload_ifs_short(self.cfg, self.state, ifs_runtime_box[0])
                     self._record("Upload R2 IFS Short (0.1° + 0.25°)", StepStatus.COMPLETED, time.time() - t0)
 
-                # 4. Upload AROME
+                # 5. Upload ARPEGE 0.1° (si non encore effectué)
+                if arpege_active and not arpege_uploaded and not self.stop_event.is_set():
+                    if not self._wait_event(arpege_bin_ready):
+                        return
+                    t0 = time.time()
+                    io_upload.upload_arpege(self.cfg, self.state, arpege_runtime_box[0])
+                    self._record("Upload R2 ARPEGE 0.1° Court Terme", StepStatus.COMPLETED, time.time() - t0)
+
+                # 6. Upload AROME
                 arome_active = (not self.cfg.no_arome) and (arome_dl_box[0] is not None) and (not arome_dl_box[0].skipped)
                 if arome_active and not self.stop_event.is_set():
                     if not self._wait_event(arome_bin_ready):
@@ -278,7 +348,23 @@ class DynamicPipelineOrchestrator:
                 if self.stop_event.is_set():
                     return
 
-                # 2. Parse + Bin AROME
+                # 2. Parse + Bin ARPEGE 0.1° (100% C)
+                if not self.cfg.no_arpege:
+                    if not self._wait_event(arpege_dl_done):
+                        return
+                    ap_res = arpege_dl_box[0]
+                    if ap_res is not None and not ap_res.skipped:
+                        t0 = time.time()
+                        arpege_runtime_box[0] = compute.compute_arpege(self.cfg, self.state, target_run=ap_res.target_run)
+                        self._record("Parse & Bin ARPEGE 0.1° (100% C)", StepStatus.COMPLETED, time.time() - t0)
+                    else:
+                        self._record("Parse & Bin ARPEGE 0.1° (100% C)", StepStatus.SKIPPED)
+                arpege_bin_ready.set()
+
+                if self.stop_event.is_set():
+                    return
+
+                # 3. Parse + Bin AROME
                 if not self.cfg.no_arome:
                     if not self._wait_event(arome_dl_done):
                         return
@@ -419,6 +505,8 @@ class DynamicPipelineOrchestrator:
             for p in (
                 self.cfg.ram_bin_arome,
                 self.cfg.ram_meta_arome,
+                self.cfg.ram_bin_arpege,
+                self.cfg.ram_meta_arpege,
                 self.cfg.ram_bin_ifs_0p1,
                 self.cfg.ram_meta_ifs_0p1,
                 self.cfg.ram_bin_ifs_short,
@@ -436,6 +524,7 @@ class DynamicPipelineOrchestrator:
 
         for d in (
             self.cfg.ram_arome_dir,
+            self.cfg.ram_arpege_dir,
             self.cfg.ram_ifs_0p1_dir,
             self.cfg.ram_ifs_short_dir,
             self.cfg.ram_ifs_med_0p1_dir,
@@ -529,6 +618,7 @@ class DynamicPipelineOrchestrator:
                 "error_message": error_msg,
                 "models": {
                     "arome_latest_run": cur_st.get("arome_latest_run"),
+                    "arpege_latest_run": cur_st.get("arpege_latest_run"),
                     "ifs_0p1_latest_run": cur_st.get("ifs_0p1_latest_run"),
                     "ifs_medium_0p1_latest_run": cur_st.get("ifs_medium_0p1_latest_run"),
                     "aifs_latest_run": cur_st.get("aifs_latest_run"),

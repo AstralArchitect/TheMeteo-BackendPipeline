@@ -20,7 +20,17 @@ typedef struct {
     uint8_t cat;
     uint8_t num;
     uint8_t surf_type;
+    int32_t surf_scale;
     uint32_t surf_val;
+    uint8_t surf2_type;
+    int32_t surf2_scale;
+    uint32_t surf2_val;
+    uint8_t time_unit;
+    int32_t forecast_time;
+    int32_t stat_type;
+    uint8_t stat_time_unit;
+    int32_t stat_len;
+    int32_t valid_step_hours;
     uint8_t pert_num;
     uint32_t n_pts;
     uint16_t drt;

@@ -58,6 +58,47 @@ class TmStepStats(ctypes.Structure):
         }
 
 
+class TmArpegeRunStats(ctypes.Structure):
+    _fields_ = [
+        ("decode_ms", ctypes.c_double),
+        ("physics_ms", ctypes.c_double),
+        ("pop_storm_ms", ctypes.c_double),
+        ("assemble_serialize_ms", ctypes.c_double),
+        ("total_ms", ctypes.c_double),
+        ("n_files_decoded", ctypes.c_int32),
+        ("n_messages_decoded", ctypes.c_int32),
+        ("n_steps_future", ctypes.c_int32),
+        ("past_hours_filled", ctypes.c_int32),
+        ("point_byte_size", ctypes.c_int32),
+        ("total_bin_bytes", ctypes.c_int64),
+        ("t_min", ctypes.c_float),
+        ("t_max", ctypes.c_float),
+        ("pop_max", ctypes.c_float),
+        ("tp_max", ctypes.c_float),
+        ("storm_max", ctypes.c_float),
+    ]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "decode_ms": float(self.decode_ms),
+            "physics_ms": float(self.physics_ms),
+            "pop_storm_ms": float(self.pop_storm_ms),
+            "assemble_serialize_ms": float(self.assemble_serialize_ms),
+            "total_ms": float(self.total_ms),
+            "n_files_decoded": int(self.n_files_decoded),
+            "n_messages_decoded": int(self.n_messages_decoded),
+            "n_steps_future": int(self.n_steps_future),
+            "past_hours_filled": int(self.past_hours_filled),
+            "point_byte_size": int(self.point_byte_size),
+            "total_bin_bytes": int(self.total_bin_bytes),
+            "t_min": float(self.t_min),
+            "t_max": float(self.t_max),
+            "pop_max": float(self.pop_max),
+            "tp_max": float(self.tp_max),
+            "storm_max": float(self.storm_max),
+        }
+
+
 def get_c_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
     if so_path is None:
         so_path = Path(__file__).resolve().parents[2] / "c_core" / "libthemeteo.so"
@@ -87,6 +128,22 @@ def get_c_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
         ctypes.c_int32,
     ]
     lib.tm_ctx_set_active_mask.restype = ctypes.c_int
+
+    lib.tm_arpege_short_process_run.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.POINTER(TmArpegeRunStats),
+    ]
+    lib.tm_arpege_short_process_run.restype = ctypes.c_int
 
     lib.tm_strerror.argtypes = [ctypes.c_int]
     lib.tm_strerror.restype = ctypes.c_char_p

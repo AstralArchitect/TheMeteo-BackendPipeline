@@ -19,7 +19,7 @@ import sys
 import time
 import argparse
 from pathlib import Path
-from typing import Optional, Dict, List, Tuple
+from typing import Any, Optional, Dict, List, Tuple
 
 
 def load_env_file(env_path: Path = Path(".env")):
@@ -215,6 +215,14 @@ def run_r2_upload(
         arome_bin = ram_arome_bin if ram_arome_bin.exists() else disk_arome_bin
         arome_json = ram_arome_json if ram_arome_json.exists() else disk_arome_json
 
+        ram_arpege_bin = ram_base / "arpege_short_term.bin"
+        ram_arpege_json = ram_base / "arpege_short_term_metadata.json"
+        disk_arpege_bin = data_dir / "arpege_short_term.bin"
+        disk_arpege_json = data_dir / "arpege_short_term_metadata.json"
+
+        arpege_bin = ram_arpege_bin if ram_arpege_bin.exists() else disk_arpege_bin
+        arpege_json = ram_arpege_json if ram_arpege_json.exists() else disk_arpege_json
+
         ram_ifs01_bin = ram_base / "ifs_short_term_0p1.bin"
         ram_ifs01_json = ram_base / "ifs_short_term_0p1_metadata.json"
         disk_ifs01_bin = data_dir / "ifs_short_term_0p1.bin"
@@ -292,6 +300,15 @@ def run_r2_upload(
                 "json": arome_json,
                 "bin_key": "arome_short_term.bin",
                 "json_key": "arome_short_term_metadata.json"
+            })
+        if (only_products and "arpege_short_term" in only_products) or (only_products is None and arpege_bin.exists()):
+            products.append({
+                "name": "arpege_short_term",
+                "tag": "ARPEGE Court Terme (Europe 0.1°)",
+                "bin": arpege_bin,
+                "json": arpege_json,
+                "bin_key": "arpege_short_term.bin",
+                "json_key": "arpege_short_term_metadata.json"
             })
 
     files_to_upload: List[Tuple[Path, str, str]] = []
@@ -388,7 +405,7 @@ def run_r2_upload(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Téléverse les fichiers binaires TheMeteo vers Cloudflare R2")
-    parser.add_argument("--only", nargs="+", choices=["arome_short_term", "ifs_short_term", "ifs_short_term_0p1", "ifs_medium_term_0p1", "global_extended_forecast"], help="Téléverse uniquement certains produits")
+    parser.add_argument("--only", nargs="+", choices=["arome_short_term", "arpege_short_term", "ifs_short_term", "ifs_short_term_0p1", "ifs_medium_term_0p1", "global_extended_forecast"], help="Téléverse uniquement certains produits")
     parser.add_argument("--dry-run", action="store_true", help="Affiche les fichiers à téléverser sans exécuter le transfert")
     args = parser.parse_args()
 
