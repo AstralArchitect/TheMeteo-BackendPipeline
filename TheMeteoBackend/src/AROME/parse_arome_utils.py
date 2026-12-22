@@ -69,6 +69,7 @@ WEATHER_POINT_DTYPE = np.dtype([
     ('medium_cloud_cover', 'f4'),   # Nébulosité moyenne (0-100%)
     ('high_cloud_cover', 'f4'),     # Nébulosité haute (0-100%)
     ('total_cloud_cover', 'f4'),    # Nébulosité totale (0-100%)
+    ('fog_cloud_cover', 'f4'),      # Nébulosité à 10m AGL (Paquet HP2 CLD_FRACT / cc, 0-100%, méthode Ventusky)
 ])
 
 # Mapping standard entre noms GRIB / préfixes WCS et champs internes
@@ -223,6 +224,7 @@ class AromeParser:
             {"typeOfLevel": "heightAboveGround", "level": 2},
             {"typeOfLevel": "heightAboveGround", "level": 10, "stepType": "instant"},
             {"typeOfLevel": "heightAboveGround", "level": 10, "stepType": "max"},
+            {"shortName": "cc", "typeOfLevel": "heightAboveGround", "level": 10},
             {"typeOfLevel": "atmosphere"},
             {"typeOfLevel": "nominalTop"},
         ]
@@ -292,20 +294,7 @@ def _match_eccodes_field(gid, grib_file_name: str) -> Optional[str]:
     except Exception:
         pass
 
-    # 1. Correspondance exacte par shortName standard
-    if short_name:
-        for prefix, f_name in AROME_VARIABLE_MAPPING.items():
-            if prefix.lower() == short_name:
-                if f_name == "temperature":
-                    try:
-                        tol = str(eccodes.codes_get(gid, "typeOfLevel")).lower()
-                        if tol in ("surface", "ground", "depthbelowlandlayer") and short_name not in ("2t", "t2m"):
-                            continue
-                    except Exception:
-                        pass
-                return f_name
-
-    # 2. Détection par attributs GRIB détaillés
+    # 0. Extraction préalable des clés de niveau et d'identifiant (évite toute collision avec HP2)
     param_cat = None
     try:
         param_cat = int(eccodes.codes_get(gid, "parameterCategory"))
@@ -330,6 +319,26 @@ def _match_eccodes_field(gid, grib_file_name: str) -> Optional[str]:
     except Exception:
         pass
 
+    is_fog_cc = (
+        (short_name == "cc" or (param_cat == 6 and param_num == 32))
+        and type_of_level in ("heightaboveground", "heightabovegroundlayer")
+        and level == 10
+    )
+    if "__hp2__" in grib_file_name.lower():
+        return "fog_cloud_cover" if is_fog_cc else None
+    if is_fog_cc:
+        return "fog_cloud_cover"
+
+    # 1. Correspondance exacte par shortName standard
+    if short_name:
+        for prefix, f_name in AROME_VARIABLE_MAPPING.items():
+            if prefix.lower() == short_name:
+                if f_name == "temperature":
+                    if type_of_level in ("surface", "ground", "depthbelowlandlayer") and short_name not in ("2t", "t2m"):
+                        continue
+                return f_name
+
+    # 2. Détection par attributs GRIB détaillés
     step_type = ""
     try:
         step_type = str(eccodes.codes_get(gid, "stepType")).lower()
@@ -499,8 +508,8 @@ def _finalize_deterministic_grid(
         hcc = np.nan_to_num(grid['high_cloud_cover'], nan=0.0) / 100.0
         grid['total_cloud_cover'] = np.clip((1.0 - (1.0 - lcc) * (1.0 - mcc) * (1.0 - hcc)) * 100.0, 0.0, 100.0)
 
-    # Backfill du pas H+0 pour les nuages
-    for c_field in ['total_cloud_cover', 'low_cloud_cover', 'medium_cloud_cover', 'high_cloud_cover']:
+    # Backfill du pas H+0 pour les nuages (et brouillard 10m HP2, sans jamais substituer total_cloud_cover si HP2 absent)
+    for c_field in ['total_cloud_cover', 'low_cloud_cover', 'medium_cloud_cover', 'high_cloud_cover', 'fog_cloud_cover']:
         if c_field in grid.dtype.names and grid.shape[0] > 1:
             nan_mask_0 = np.isnan(grid[c_field][0])
             if np.any(nan_mask_0):
@@ -629,6 +638,13 @@ def _load_deterministic_sp1_eccodes(
                     if matched_field is None:
                         continue
 
+                    if matched_field == "fog_cloud_cover" and step == 0:
+                        try:
+                            if int(eccodes.codes_get(gid, "bitsPerValue")) == 0:
+                                continue
+                        except Exception:
+                            pass
+
                     try:
                         missing_val = float(eccodes.codes_get(gid, "missingValue"))
                     except Exception:
@@ -644,6 +660,13 @@ def _load_deterministic_sp1_eccodes(
                         arr_2d = arr_2d - 273.15
                     elif matched_field == "pressure" and np.nanmean(arr_2d) > 2000.0:
                         arr_2d = arr_2d / 100.0
+                    elif matched_field == "fog_cloud_cover":
+                        try:
+                            units_str = str(eccodes.codes_get(gid, "units")).strip()
+                        except Exception:
+                            units_str = ""
+                        if not np.all(np.isnan(arr_2d)) and (units_str != "%" or np.nanmax(arr_2d) <= 1.05):
+                            arr_2d = np.clip(arr_2d * 100.0, 0.0, 100.0)
                     elif "cloud_cover" in matched_field and np.nanmax(arr_2d) <= 1.0:
                         arr_2d = arr_2d * 100.0
 
@@ -744,27 +767,43 @@ def _load_deterministic_sp1_cfgrib(
 
                 for var_name, da in ds.data_vars.items():
                     var_str = str(var_name).lower()
-                    matched_field = None
+                    grib_cat = da.attrs.get('GRIB_parameterCategory')
+                    grib_param = da.attrs.get('GRIB_parameterNumber')
+                    grib_level_type = str(da.attrs.get('GRIB_typeOfLevel', '')).lower()
+                    grib_step_type = str(da.attrs.get('GRIB_stepType', '')).lower()
+                    grib_short = str(da.attrs.get('GRIB_shortName', '')).lower()
+                    grib_long = str(da.attrs.get('GRIB_name', '')).lower()
+                    grib_level = da.attrs.get('GRIB_level')
+                    coord_level = da.coords['heightAboveGround'].values if 'heightAboveGround' in da.coords else None
+                    is_level_10 = (grib_level == 10) or (
+                        coord_level is not None and np.ndim(coord_level) == 0 and float(coord_level) == 10.0
+                    )
+                    is_fog_cc = (
+                        (var_str == "cc" or grib_short == "cc" or (grib_cat == 6 and grib_param == 32))
+                        and grib_level_type in ("heightaboveground", "heightabovegroundlayer")
+                        and is_level_10
+                    )
 
-                    for prefix, f_name in AROME_VARIABLE_MAPPING.items():
-                        if prefix.lower() == var_str:
-                            matched_field = f_name
-                            break
+                    if "__hp2__" in grib_file.name.lower():
+                        matched_field = "fog_cloud_cover" if is_fog_cc else None
+                        if matched_field is None:
+                            continue
+                    else:
+                        matched_field = "fog_cloud_cover" if is_fog_cc else None
 
                     if matched_field is None:
                         for prefix, f_name in AROME_VARIABLE_MAPPING.items():
-                            if len(prefix) >= 4 and (prefix.lower() in var_str or var_str in prefix.lower()):
+                            if prefix.lower() == var_str:
                                 matched_field = f_name
                                 break
 
                     if matched_field is None:
-                        grib_cat = da.attrs.get('GRIB_parameterCategory')
-                        grib_param = da.attrs.get('GRIB_parameterNumber')
-                        grib_level_type = str(da.attrs.get('GRIB_typeOfLevel', '')).lower()
-                        grib_step_type = str(da.attrs.get('GRIB_stepType', '')).lower()
-                        grib_short = str(da.attrs.get('GRIB_shortName', '')).lower()
-                        grib_long = str(da.attrs.get('GRIB_name', '')).lower()
+                        for prefix, f_name in AROME_VARIABLE_MAPPING.items():
+                            if len(prefix) >= 4 and len(var_str) >= 4 and (prefix.lower() in var_str or var_str in prefix.lower()):
+                                matched_field = f_name
+                                break
 
+                    if matched_field is None:
                         is_msl_pressure = (
                             (grib_cat == 3 and grib_param == 1) or
                             grib_level_type in ("meansea", "meansealevel") or
@@ -818,8 +857,6 @@ def _load_deterministic_sp1_cfgrib(
                         continue
 
                     if matched_field == "temperature":
-                        grib_level_type = str(da.attrs.get('GRIB_typeOfLevel', '')).lower()
-                        grib_short = str(da.attrs.get('GRIB_shortName', '')).lower()
                         grib_name = str(da.attrs.get('GRIB_name', '')).lower()
                         if (grib_level_type in ("surface", "ground", "depthbelowlandlayer") or "surface temperature" in grib_name or "skin" in grib_name) and grib_short not in ("2t", "t2m"):
                             continue
@@ -831,13 +868,27 @@ def _load_deterministic_sp1_cfgrib(
                         raw_data = raw_data - 273.15
                     elif matched_field == "pressure" and np.nanmean(raw_data) > 2000:
                         raw_data = raw_data / 100.0
+                    elif matched_field == "fog_cloud_cover":
+                        units_str = str(da.attrs.get('units', da.attrs.get('GRIB_units', ''))).strip()
+                        if not np.all(np.isnan(raw_data)) and (units_str != "%" or np.nanmax(raw_data) <= 1.05):
+                            raw_data = np.clip(raw_data * 100.0, 0.0, 100.0)
                     elif "cloud_cover" in matched_field and np.nanmax(raw_data) <= 1.0:
                         raw_data = raw_data * 100.0
 
                     if raw_data.ndim == 3:
+                        has_step1_valid = (
+                            1 in step_indices
+                            and step_indices.index(1) < raw_data.shape[0]
+                            and not np.all(np.isnan(raw_data[step_indices.index(1)]))
+                        )
                         for idx_in_file, h_step in enumerate(step_indices):
                             if h_step < max_steps and idx_in_file < raw_data.shape[0]:
-                                grid[matched_field][h_step] = raw_data[idx_in_file]
+                                slice_2d = raw_data[idx_in_file]
+                                if matched_field == "fog_cloud_cover" and h_step == 0 and has_step1_valid:
+                                    finite_vals = slice_2d[~np.isnan(slice_2d)]
+                                    if finite_vals.size > 0 and np.all(finite_vals == 0.0):
+                                        continue
+                                grid[matched_field][h_step] = slice_2d
                     elif raw_data.ndim == 2 and len(step_indices) == 1:
                         h_step = step_indices[0]
                         if h_step < max_steps:
@@ -868,15 +919,27 @@ def load_deterministic_sp1(
     max_steps: int = 49
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
-    Charge les fichiers paquets SP1, SP2 et SP3 (Thermodynamique, Pression, Précipitations, et Nuages)
+    Charge les fichiers paquets SP1, SP2, SP3 et HP2 [cc 10m] (Thermodynamique, Pression, Précipitations, Nuages et Brouillard 10m)
     dans une matrice NumPy structurée 3D (n_steps, n_lat, n_lon).
     Utilise ecCodes en priorité (1 passe linéaire, 0 index tmp), ou repli sur cfgrib.
     """
     det_dir = Path(det_dir)
 
-    sp_files = sorted(list(set(list(det_dir.glob("*SP1*.grib2")) + list(det_dir.glob("*SP2*.grib2")) + list(det_dir.glob("*SP3*.grib2")) + list(det_dir.glob("*.grib2")))))
+    sp_files = sorted(
+        list(set(
+            list(det_dir.glob("*SP1*.grib2"))
+            + list(det_dir.glob("*SP2*.grib2"))
+            + list(det_dir.glob("*SP3*.grib2"))
+            + list(det_dir.glob("*HP2*.grib2"))
+            + list(det_dir.glob("*.grib2"))
+        )),
+        key=lambda p: (
+            0 if "__SP1__" in p.name else (1 if "__SP2__" in p.name else (2 if "__SP3__" in p.name else 3)),
+            p.name,
+        ),
+    )
     if not sp_files:
-        raise FileNotFoundError(f"Aucun fichier GRIB SP1/SP2/SP3 trouvé dans {det_dir}")
+        raise FileNotFoundError(f"Aucun fichier GRIB SP1/SP2/SP3/HP2 trouvé dans {det_dir}")
 
     run_timestamps = set()
     for f in sp_files:
@@ -887,7 +950,7 @@ def load_deterministic_sp1(
     if run_timestamps:
         latest_run_in_dir = sorted(list(run_timestamps))[-1]
         sp1_files = [f for f in sp_files if latest_run_in_dir in f.name]
-        print(f"Chargement Déterministe (SP1 + SP2 + SP3, Run : {latest_run_in_dir}, {len(sp1_files)} fichiers)...", flush=True)
+        print(f"Chargement Déterministe (SP1 + SP2 + SP3 + HP2 [cc 10m], Run : {latest_run_in_dir}, {len(sp1_files)} fichiers)...", flush=True)
     else:
         sp1_files = sp_files
         print(f"Chargement Déterministe ({len(sp1_files)} fichiers)...", flush=True)

@@ -29,7 +29,7 @@ def download_arome(
 ) -> AromeDownloadResult:
     """
     Sonde le dernier run AROME S3 complet, vérifie s'il est plus récent que l'état local,
-    puis télécharge le déterministe SP1/SP2 et l'ensemble PE-AROME en RAM tmpfs.
+    puis télécharge le déterministe SP1/SP2/HP2 [cc 10m] et l'ensemble PE-AROME en RAM tmpfs.
     """
     from src.download_scripts.download_arome import (
         PEARO_MAX_HOURS,

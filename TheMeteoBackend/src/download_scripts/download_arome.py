@@ -20,6 +20,7 @@ Météo-France Downloader Hybride Intelligent pour TheMeteo :
 
 import os
 import re
+import struct
 import sys
 import time
 import argparse
@@ -159,12 +160,24 @@ def detect_latest_deterministic_s3_run(required_hours: int = 51, logger=None) ->
 
         start_url = f"{S3_AROME_BASE_URL}/{run_str}/arome/0025/SP1/arome__0025__SP1__00H06H__{run_str}.grib2"
         end_url = f"{S3_AROME_BASE_URL}/{run_str}/arome/0025/SP1/arome__0025__SP1__{target_block}__{run_str}.grib2"
+        sp2_end_url = f"{S3_AROME_BASE_URL}/{run_str}/arome/0025/SP2/arome__0025__SP2__{target_block}__{run_str}.grib2"
+        hp2_start_url = f"{S3_AROME_BASE_URL}/{run_str}/arome/0025/HP2/arome__0025__HP2__00H06H__{run_str}.grib2"
+        hp2_end_url = f"{S3_AROME_BASE_URL}/{run_str}/arome/0025/HP2/arome__0025__HP2__{target_block}__{run_str}.grib2"
         try:
             r_start = session.head(start_url, timeout=5)
             if r_start.status_code == 200:
                 partial_runs.append(run_str)
                 r_end = session.head(end_url, timeout=5)
-                if r_end.status_code == 200:
+                if r_end.status_code != 200:
+                    continue
+                r_sp2_end = session.head(sp2_end_url, timeout=5)
+                if r_sp2_end.status_code != 200:
+                    continue
+                r_hp2_start = session.head(hp2_start_url, timeout=5)
+                if r_hp2_start.status_code != 200:
+                    continue
+                r_hp2_end = session.head(hp2_end_url, timeout=5)
+                if r_hp2_end.status_code == 200:
                     complete_runs.append(run_str)
                     if len(complete_runs) >= 3:
                         break
@@ -175,7 +188,7 @@ def detect_latest_deterministic_s3_run(required_hours: int = 51, logger=None) ->
         complete_runs.sort()
         latest = complete_runs[-1]
         if logger:
-            logger.info(f"Dernier run AROME S3 100% COMPLET sélectionné : {latest}")
+            logger.info(f"Dernier run AROME S3 100% COMPLET (SP1/SP2/HP2) sélectionné : {latest}")
         return latest, complete_runs
 
     if partial_runs:
@@ -188,8 +201,270 @@ def detect_latest_deterministic_s3_run(required_hours: int = 51, logger=None) ->
     raise RuntimeError("Impossible de déterminer le run le plus récent pour AROME Déterministe S3.")
 
 
+def _decode_grib2_signed(raw_uint: int, n_bits: int) -> int:
+    """Décode un entier signé au format signe-magnitude WMO GRIB2."""
+    sign_bit = 1 << (n_bits - 1)
+    if raw_uint & sign_bit:
+        return -(raw_uint & (sign_bit - 1))
+    return raw_uint
+
+
+def _inspect_grib2_message_header(msg: bytes) -> Optional[Tuple[int, int, int, int, int, int, float, int]]:
+    """
+    Inspecte les sections 0, 4 et 5 d'un message GRIB2 en pur Python.
+    Retourne (discipline, pdt, cat, num, ft, sfc1, height_m, nbits) ou None.
+    """
+    if len(msg) < 32 or msg[:4] != b"GRIB" or msg[7] != 2:
+        return None
+    discipline = msg[6]
+    pdt = -1
+    cat = -1
+    num = -1
+    ft = -1
+    sfc1 = -1
+    height_m = -1.0
+    nbits = -1
+
+    p = 16
+    limit = len(msg) - 4
+    while p + 5 <= limit:
+        sec_len = struct.unpack(">I", msg[p:p + 4])[0]
+        sec_num = msg[p + 4]
+        if sec_len < 5 or p + sec_len > len(msg):
+            break
+        if sec_num == 4 and sec_len >= 28:
+            pdt = struct.unpack(">H", msg[p + 7:p + 9])[0]
+            if pdt == 0:
+                cat = msg[p + 9]
+                num = msg[p + 10]
+                ft = struct.unpack(">i", msg[p + 18:p + 22])[0]
+                sfc1 = msg[p + 22]
+                scale1 = _decode_grib2_signed(msg[p + 23], 8)
+                val1 = _decode_grib2_signed(struct.unpack(">I", msg[p + 24:p + 28])[0], 32)
+                height_m = val1 * (10.0 ** (-scale1))
+        elif sec_num == 5 and sec_len >= 20:
+            nbits = msg[p + 19]
+        p += sec_len
+
+    if pdt == -1:
+        return None
+    return (discipline, pdt, cat, num, ft, sfc1, height_m, nbits)
+
+
+def _is_hp2_fog_10m_message(info: Optional[Tuple[int, int, int, int, int, int, float, int]]) -> bool:
+    """
+    Vérifie si l'en-tête GRIB2 correspond à CLD_FRACT (cc) à 10 m AGL dans HP2.
+    Exclut le message factice d'analyse ft=0 lorsque bitsPerValue=0 afin de permettre
+    le backfill H+0 <- H+1 dans _finalize_deterministic_grid.
+    """
+    if info is None:
+        return False
+    discipline, pdt, cat, num, ft, sfc1, height_m, nbits = info
+    return (
+        discipline == 0
+        and pdt == 0
+        and cat == 6
+        and num == 32
+        and sfc1 == 103
+        and abs(height_m - 10.0) < 0.01
+        and not (ft == 0 and nbits == 0)
+    )
+
+
+def _find_grib2_sync_offset(buf: bytes, start_off: int) -> Optional[int]:
+    """Trouve le premier offset de message GRIB2 valide dans un tampon issu d'un Range HTTP."""
+    if start_off == 0 and len(buf) >= 16 and buf[:4] == b"GRIB" and buf[6] == 0 and buf[7] == 2:
+        mlen = struct.unpack(">Q", buf[8:16])[0]
+        if 32 <= mlen <= len(buf) and buf[mlen - 4:mlen] == b"7777":
+            if mlen == len(buf) or buf[mlen:mlen + 4] == b"GRIB":
+                return 0
+
+    pos = 0
+    buf_len = len(buf)
+    while True:
+        i = buf.find(b"GRIB", pos)
+        if i < 0 or i + 16 > buf_len:
+            return None
+        if buf[i + 6] == 0 and buf[i + 7] == 2 and i >= 4 and buf[i - 4:i] == b"7777":
+            mlen = struct.unpack(">Q", buf[i + 8:i + 16])[0]
+            if 32 <= mlen and i + mlen <= buf_len and buf[i + mlen - 4:i + mlen] == b"7777":
+                if i + mlen == buf_len or buf[i + mlen:i + mlen + 4] == b"GRIB":
+                    return i
+        pos = i + 4
+
+
+def _download_s3_hp2_fog_subset(url: str, output_path: str, logger=None) -> Dict[str, Any]:
+    """
+    Extrait uniquement les messages GRIB2 CLD_FRACT (cc, cat=6, num=32) à 10 m AGL
+    depuis un paquet AROME HP2 S3 (~1.1 Mo écrits en tmpfs au lieu de ~600-690 Mo).
+    Utilise un Tail-Range HTTP 206 en priorité, avec repli automatique en streaming intégral.
+    """
+    if os.path.exists(output_path) and os.path.getsize(output_path) >= 40_000:
+        try:
+            size = os.path.getsize(output_path)
+            with open(output_path, "rb") as f_chk:
+                head = f_chk.read(4)
+                f_chk.seek(max(0, size - 4))
+                tail = f_chk.read(4)
+            if head == b"GRIB" and tail == b"7777":
+                return {
+                    "success": True,
+                    "url": url,
+                    "filepath": output_path,
+                    "bytes": size,
+                    "mb": size / (1024 * 1024),
+                    "duration": 0.01,
+                    "error": None,
+                    "cached": True
+                }
+        except Exception:
+            pass
+
+    block_match = re.search(r"__(\d{2})H(\d{2})H__", os.path.basename(output_path)) or re.search(r"__(\d{2})H(\d{2})H__", url)
+    if block_match:
+        h_start = int(block_match.group(1))
+        h_end = int(block_match.group(2))
+        n_block_steps = max(1, h_end - h_start + 1)
+        expected_kept = max(1, h_end - max(1, h_start) + 1)
+    else:
+        n_block_steps = 7
+        expected_kept = 6
+
+    session = get_http_session()
+    temp_path = output_path + ".tmp"
+    t0 = time.time()
+
+    try:
+        # 1. Chemin rapide : Tail-Range HTTP (cc se trouve systématiquement en fin de fichier HP2)
+        r_head = session.head(url, timeout=15)
+        total_size = int(r_head.headers.get("Content-Length") or 0) if r_head.status_code == 200 else 0
+        if total_size > 0:
+            tail_bytes = min(total_size, max(32_000_000, n_block_steps * 9_000_000))
+            start_off = total_size - tail_bytes
+            with session.get(url, headers={"Range": f"bytes={start_off}-{total_size - 1}"}, timeout=60) as resp:
+                if resp.status_code in (200, 206):
+                    if resp.status_code == 200:
+                        start_off = 0
+                    buf = resp.content
+                    sync_idx = _find_grib2_sync_offset(buf, start_off)
+                    if sync_idx is not None:
+                        p = sync_idx
+                        buf_len = len(buf)
+                        saw_other_before_cc = (start_off == 0)
+                        saw_cc = False
+                        kept_msgs: List[bytes] = []
+                        while p + 16 <= buf_len and buf[p:p + 4] == b"GRIB":
+                            mlen = struct.unpack(">Q", buf[p + 8:p + 16])[0]
+                            if mlen < 32 or p + mlen > buf_len:
+                                break
+                            msg = buf[p:p + mlen]
+                            info = _inspect_grib2_message_header(msg)
+                            if info is not None:
+                                _, _, cat, num, _, _, _, _ = info
+                                if cat == 6 and num == 32:
+                                    saw_cc = True
+                                    if _is_hp2_fog_10m_message(info):
+                                        kept_msgs.append(msg)
+                                elif not saw_cc:
+                                    saw_other_before_cc = True
+                            p += mlen
+
+                        if saw_other_before_cc and len(kept_msgs) >= expected_kept:
+                            payload = b"".join(kept_msgs)
+                            with open(temp_path, "wb") as f_out:
+                                f_out.write(payload)
+                            os.replace(temp_path, output_path)
+                            duration = time.time() - t0
+                            return {
+                                "success": True,
+                                "url": url,
+                                "filepath": output_path,
+                                "bytes": len(payload),
+                                "mb": len(payload) / (1024 * 1024),
+                                "duration": duration,
+                                "error": None
+                            }
+
+        # 2. Repli automatique garanti : streaming intégral filtré à la volée (tampon < 2 Mo)
+        if logger:
+            logger.info(f"  ↪️ HP2 Tail-Range insuffisant pour {os.path.basename(output_path)}, repli streaming intégral...")
+        bytes_written = 0
+        rolling = bytearray()
+        with session.get(url, stream=True, timeout=120) as resp:
+            if resp.status_code != 200:
+                return {
+                    "success": False,
+                    "url": url,
+                    "filepath": output_path,
+                    "bytes": 0,
+                    "error": f"HTTP {resp.status_code}"
+                }
+            resp.raise_for_status()
+            with open(temp_path, "wb") as f_out:
+                for chunk in resp.iter_content(chunk_size=1024 * 512):
+                    if not chunk:
+                        continue
+                    rolling.extend(chunk)
+                    while len(rolling) >= 16:
+                        if rolling[:4] != b"GRIB":
+                            next_grib = rolling.find(b"GRIB", 1)
+                            if next_grib < 0:
+                                del rolling[:-3]
+                                break
+                            del rolling[:next_grib]
+                            if len(rolling) < 16:
+                                break
+                        mlen = struct.unpack(">Q", rolling[8:16])[0]
+                        if mlen < 32:
+                            del rolling[:4]
+                            continue
+                        if len(rolling) < mlen:
+                            break
+                        msg = bytes(rolling[:mlen])
+                        del rolling[:mlen]
+                        if _is_hp2_fog_10m_message(_inspect_grib2_message_header(msg)):
+                            f_out.write(msg)
+                            bytes_written += len(msg)
+
+        if bytes_written == 0:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            return {
+                "success": False,
+                "url": url,
+                "filepath": output_path,
+                "bytes": 0,
+                "error": "Aucun message cc 10m trouvé dans HP2"
+            }
+
+        os.replace(temp_path, output_path)
+        duration = time.time() - t0
+        return {
+            "success": True,
+            "url": url,
+            "filepath": output_path,
+            "bytes": bytes_written,
+            "mb": bytes_written / (1024 * 1024),
+            "duration": duration,
+            "error": None
+        }
+    except Exception as ex:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        return {
+            "success": False,
+            "url": url,
+            "filepath": output_path,
+            "bytes": 0,
+            "error": str(ex)
+        }
+
+
 def download_s3_file(url: str, output_path: str, logger=None) -> Dict[str, Any]:
     """Télécharge un fichier GRIB2 depuis S3 OVH Cloud en streaming avec écriture atomique."""
+    if "/HP2/" in url or "__HP2__" in os.path.basename(output_path):
+        return _download_s3_hp2_fog_subset(url, output_path, logger=logger)
+
     if os.path.exists(output_path) and os.path.getsize(output_path) > 1_000_000:
         mb = os.path.getsize(output_path) / (1024 * 1024)
         return {
@@ -256,8 +531,9 @@ def download_deterministic_sp1(
     logger=None
 ) -> Dict[str, Any]:
     """
-    Télécharge en parallèle les paquets Déterministes SP1 (Thermodynamique & Précipitations)
-    et SP2 (Nébulosités par étage LCC, MCC, HCC, TCC & Instabilité) pour le run donné.
+    Télécharge en parallèle les paquets Déterministes SP1 (Thermodynamique & Précipitations),
+    SP2 (Nébulosités par étage LCC, MCC, HCC, TCC & Instabilité) et HP2 [cc 10m AGL]
+    (Fraction nuageuse au sol pour la détection de brouillard méthode Ventusky).
     """
     det_dir = os.path.join(output_dir, "DETERMINISTIC")
     os.makedirs(det_dir, exist_ok=True)
@@ -265,7 +541,7 @@ def download_deterministic_sp1(
     # Filtrer les blocs nécessaires selon max_hours
     target_blocks = [b for b in SP1_BLOCKS if b[1] <= max_hours]
     tasks = []
-    for pkg in ["SP1", "SP2"]:
+    for pkg in ["SP1", "SP2", "HP2"]:
         for block_name, h_start, h_end in target_blocks:
             filename = f"arome__0025__{pkg}__{block_name}__{target_run}.grib2"
             file_url = f"{S3_AROME_BASE_URL}/{target_run}/arome/0025/{pkg}/{filename}"
@@ -274,7 +550,7 @@ def download_deterministic_sp1(
 
     if logger:
         logger.info(
-            f"📦 Téléchargement Déterministe S3 Open Data (Paquets SP1 + SP2) : "
+            f"📦 Téléchargement Déterministe S3 Open Data (Paquets SP1 + SP2 + HP2 [cc 10m]) : "
             f"{len(tasks)} fichiers ({len(target_blocks)} tranches) pour couvrir H+00..H+{max_hours:02d} | Run: {target_run}"
         )
 

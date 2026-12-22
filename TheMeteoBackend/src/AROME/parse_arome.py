@@ -794,6 +794,7 @@ def set_wmo(step_data, thunderstorm_prob_2d=None, pop_2d=None, nominal_precip_2d
         graupel = src['graupel_precipitation'] if has_graupel else None
         snow = src['snow_precipitation'] if has_snow else None
         tot_cloud = src['total_cloud_cover'] if 'total_cloud_cover' in src.dtype.names else None
+        fog_cloud = src['fog_cloud_cover'] if 'fog_cloud_cover' in src.dtype.names else None
 
         set_wmo_step_numba(
             src['temperature'],
@@ -813,7 +814,8 @@ def set_wmo(step_data, thunderstorm_prob_2d=None, pop_2d=None, nominal_precip_2d
             out_wmo,
             out_apparent,
             out_final_tp,
-            out_final_snow
+            out_final_snow,
+            fog_cloud
         )
         storm_prob_grid = np.nan_to_num(thunderstorm_prob_2d, nan=0.0).astype(np.float32) if thunderstorm_prob_2d is not None else np.zeros((ny, nx), dtype=np.float32)
         return out_wmo, storm_prob_grid
@@ -889,8 +891,22 @@ def set_wmo(step_data, thunderstorm_prob_2d=None, pop_2d=None, nominal_precip_2d
     wmo_grid[dry_base_mask & (wmo_grid == -1)] = 3                           # Couvert / Très nuageux
 
     # ------------------------------------------------------------------
-    # 4. BROUILLARD (WMO 45 / 48) & BRUME (WMO 10) — 100% PHYSIQUE
+    # 4. BROUILLARD (WMO 45 / 48) & BRUME (WMO 10) — Méthode Ventusky (HP2 10m AGL)
     # ------------------------------------------------------------------
+    has_fog_field = 'fog_cloud_cover' in src.dtype.names
+    if has_fog_field:
+        raw_fog_cc = src['fog_cloud_cover']
+        has_fog_cc_mask = ~np.isnan(raw_fog_cc)
+        fc_clean = np.clip(np.nan_to_num(raw_fog_cc, nan=0.0), 0.0, 100.0)
+        ventusky_fog = dry_base_mask & has_fog_cc_mask & (fc_clean >= 50.0)
+        ventusky_mist = dry_base_mask & has_fog_cc_mask & (fc_clean >= 20.0) & (fc_clean < 50.0)
+        fallback_scope = dry_base_mask & (~has_fog_cc_mask)
+    else:
+        ventusky_fog = np.zeros((ny, nx), dtype=bool)
+        ventusky_mist = np.zeros((ny, nx), dtype=bool)
+        fallback_scope = dry_base_mask
+
+    # Repli thermodynamique uniquement si HP2 (fog_cloud_cover) est absent ou NaN
     # A) Quasi-saturation de surface : HR >= 96% et dépression T - Td <= 0.6°C
     fog_near_saturation = (humidity >= 96.0) & (dew_point_spread <= 0.6)
     # B) Eau liquide condensée en basse couche (nuages bas au sol) :
@@ -904,7 +920,7 @@ def set_wmo(step_data, thunderstorm_prob_2d=None, pop_2d=None, nominal_precip_2d
     # D) Brouillard d'advection côtière / stratus au sol (vent <= 4.5 m/s et rafales <= 8.0 m/s)
     fog_advection = (humidity >= 97.5) & (dew_point_spread <= 0.4) & (low_cloud >= 85.0) & (wind_speed <= 4.5) & (gust_speed <= 8.0)
 
-    fog_mask = dry_base_mask & (fog_radiation | fog_advection)
+    fallback_fog = fallback_scope & (fog_radiation | fog_advection)
 
     # E) Brume (WMO 10) : radiative (nuages bas ou ciel clair très humide) et advection (hors brouillard établi)
     mist_near_saturation = (humidity >= 90.0) & (dew_point_spread <= 1.6)
@@ -913,7 +929,10 @@ def set_wmo(step_data, thunderstorm_prob_2d=None, pop_2d=None, nominal_precip_2d
     mist_clear = (humidity >= 95.0) & (dew_point_spread <= 0.8) & (wind_speed <= 2.5) & (gust_speed <= 5.0)
     mist_advection = (humidity >= 95.0) & (dew_point_spread <= 0.8) & (low_cloud >= 80.0) & (wind_speed <= 5.0) & (gust_speed <= 8.5)
 
-    mist_mask = dry_base_mask & (~fog_mask) & (mist_radiation | mist_clear | mist_advection)
+    fallback_mist = fallback_scope & (~fallback_fog) & (mist_radiation | mist_clear | mist_advection)
+
+    fog_mask = ventusky_fog | fallback_fog
+    mist_mask = ventusky_mist | fallback_mist
     wmo_grid[mist_mask] = 10
 
     # Affectation : Brouillard givrant (WMO 48 si T <= 0°C) vs Brouillard standard (WMO 45 si T > 0°C)
@@ -1085,6 +1104,7 @@ def parse_and_save_arome(
 
     optional_vars = {
         'graupel_precipitation': "Détection explicite du grésil/grêle (Codes WMO 77, 96, 99)",
+        'fog_cloud_cover': "Détection directe du brouillard à 10m AGL (Paquet HP2 — méthode Ventusky)",
     }
     missing_optional = {k: desc for k, desc in optional_vars.items() if k not in member_0.dtype.names or np.all(np.isnan(member_0[k]))}
     if missing_optional:
@@ -1142,6 +1162,7 @@ def parse_and_save_arome(
             graupel_val = step_data['graupel_precipitation'] if 'graupel_precipitation' in step_data.dtype.names else None
             snow_val = step_data['snow_precipitation'] if 'snow_precipitation' in step_data.dtype.names else None
             total_c_val = step_data['total_cloud_cover'] if 'total_cloud_cover' in step_data.dtype.names else None
+            fog_c_val = step_data['fog_cloud_cover'] if 'fog_cloud_cover' in step_data.dtype.names else None
 
             assemble_arome_step_direct_numba(
                 step_data['latitude'], step_data['longitude'],
@@ -1160,7 +1181,8 @@ def parse_and_save_arome(
                 target['wind_gust_speed'], target['total_precipitation'],
                 target['precipitation_q90'], target['precipitation_cond'],
                 target['snow_precipitation'], target['low_cloud_cover'], target['medium_cloud_cover'],
-                target['high_cloud_cover'], target['total_cloud_cover']
+                target['high_cloud_cover'], target['total_cloud_cover'],
+                fog_c_val
             )
         else:
             wmo_grid, storm_prob_grid = set_wmo(

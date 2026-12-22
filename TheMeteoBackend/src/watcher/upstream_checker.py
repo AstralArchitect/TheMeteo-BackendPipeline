@@ -141,12 +141,23 @@ def check_arome_upstream(timeout: float = 6.0) -> Tuple[Optional[str], bool, str
         target_block = "49H51H" if cand_hour == 0 else ("43H48H" if cand_hour == 12 else "37H42H")
         start_url = f"{S3_AROME_BASE_URL}/{run_str}/arome/0025/SP1/arome__0025__SP1__00H06H__{run_str}.grib2"
         end_url = f"{S3_AROME_BASE_URL}/{run_str}/arome/0025/SP1/arome__0025__SP1__{target_block}__{run_str}.grib2"
+        sp2_end_url = f"{S3_AROME_BASE_URL}/{run_str}/arome/0025/SP2/arome__0025__SP2__{target_block}__{run_str}.grib2"
+        hp2_start_url = f"{S3_AROME_BASE_URL}/{run_str}/arome/0025/HP2/arome__0025__HP2__00H06H__{run_str}.grib2"
+        hp2_end_url = f"{S3_AROME_BASE_URL}/{run_str}/arome/0025/HP2/arome__0025__HP2__{target_block}__{run_str}.grib2"
 
         status_start = _probe_head_with_retries(session, start_url, max_retries=3, timeout=timeout)
         if status_start == 200:
             status_end = _probe_head_with_retries(session, end_url, max_retries=3, timeout=timeout)
-            if status_end == 200:
-                return run_str, True, f"AROME {run_str} complet (00H06H..{target_block})"
+            status_sp2_end = _probe_head_with_retries(session, sp2_end_url, max_retries=3, timeout=timeout) if status_end == 200 else None
+            status_hp2_start = _probe_head_with_retries(session, hp2_start_url, max_retries=3, timeout=timeout) if status_sp2_end == 200 else None
+            status_hp2_end = _probe_head_with_retries(session, hp2_end_url, max_retries=3, timeout=timeout) if status_hp2_start == 200 else None
+            if (
+                status_end == 200
+                and status_sp2_end == 200
+                and status_hp2_start == 200
+                and status_hp2_end == 200
+            ):
+                return run_str, True, f"AROME {run_str} complet (SP1/SP2/HP2 00H06H..{target_block})"
             else:
                 # Run en cours de téléversement chez Météo-France
                 continue
