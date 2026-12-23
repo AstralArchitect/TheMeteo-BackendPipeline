@@ -1,0 +1,14 @@
+[Unit]
+Description=TheMeteo RTCWake — Gestionnaire de Veille et Réveil Prédictif (Mode Bureautique & Chambre)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/matth/Documents/TheMeteo/extensions/themeteo-rtcwake
+ExecStart=/usr/bin/python3 /home/matth/Documents/TheMeteo/extensions/themeteo-rtcwake/rtcwake_daemon.py
+Restart=always
+RestartSec=10
+Environment="PYTHONUNBUFFERED=1"
+
+[Install]
+WantedBy=default.target

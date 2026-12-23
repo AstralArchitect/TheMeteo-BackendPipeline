@@ -25,3 +25,6 @@ poc_ifs_0p1_c/
 poc_ifs_mid_c/
 
 .wrangler/
+
+# Generated container bundles
+build/

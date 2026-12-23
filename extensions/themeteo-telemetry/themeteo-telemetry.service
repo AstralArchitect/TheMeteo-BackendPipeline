@@ -1,0 +1,16 @@
+[Unit]
+Description=TheMeteo Telemetry — Agent de supervision distante (Cloudflare Worker + D1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/matth/Documents/TheMeteo/extensions/themeteo-telemetry
+ExecStart=/usr/bin/python3 /home/matth/Documents/TheMeteo/extensions/themeteo-telemetry/telemetry_daemon.py
+Restart=always
+RestartSec=15
+SuccessExitStatus=0 143 SIGTERM
+Environment="PYTHONUNBUFFERED=1"
+
+[Install]
+WantedBy=default.target

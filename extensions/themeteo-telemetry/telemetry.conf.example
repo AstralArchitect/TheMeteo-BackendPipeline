@@ -1,0 +1,30 @@
+# ==============================================================================
+# TheMeteo Telemetry — Configuration de l'Agent de Supervision Cloud
+# ==============================================================================
+
+# URL du Worker Cloudflare déployé (sans slash final)
+# Exemple : https://themeteo-telemetry-api.votre-compte.workers.dev
+api_url = 
+
+# Jeton secret d'ingestion (identique au secret INGEST_API_TOKEN du Worker)
+ingest_api_token = 
+
+# Identifiant du serveur (laisser vide pour utiliser automatiquement le hostname)
+server_id = themeteo-home
+
+# Cadence d'envoi périodique quand le PC est allumé (en secondes)
+# Borné automatiquement entre 300s (5 min) et 600s (10 min)
+heartbeat_interval_sec = 300
+
+# Timeouts HTTP (en secondes)
+http_timeout_sec = 8
+pre_sleep_timeout_sec = 4
+
+# Interface réseau principale à surveiller (repli automatique si absente)
+net_interface = eno1
+
+# Chemins locaux des composants TheMeteo
+themeteo_data_dir = /home/matth/Documents/TheMeteo/core/data
+rtcwake_status_path = /home/matth/Documents/TheMeteo/extensions/themeteo-rtcwake/status.json
+frequencyconf_status_path = /home/matth/Documents/TheMeteo/extensions/frequencyconf/status.json
+busy_lock_path = /tmp/themeteo_busy.lock

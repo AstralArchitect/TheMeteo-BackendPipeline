@@ -87,7 +87,7 @@ Côté téléphone, l'application lit le petit fichier JSON de métadonnées, ap
               ▼
   ┌─────────────────────────┐
   │ Home Serveur (Linux)    │  Parsing 100 % RAM (tmpfs) + Numba JIT
-  │ TheMeteoBackend         │  Sérialisation Protobuf binaire (mmap)
+  │ core/ (conteneurs OCI)  │  Sérialisation Protobuf binaire (mmap)
   └───────────┬─────────────┘
               │ Upload multipart S3
               ▼
@@ -112,63 +112,73 @@ Pour obtenir des prévisions fiables à chaque échéance sans compromis, le bac
 
 ## Architecture du dépôt
 
-Faire tourner un backend de calcul météo sur un PC personnel ou un home serveur pose rapidement deux questions : le bruit des ventilateurs et la consommation électrique. Le dépôt est donc découpé en 4 composants qui fonctionnent ensemble :
+Le dépôt est découpé par responsabilité afin de séparer le pipeline conteneurisé, le démon hôte, la construction d'images et les extensions matérielles optionnelles :
 
-- **[`TheMeteoBackend/`](TheMeteoBackend/)** : le cœur du pipeline météo (service utilisateur `themeteo.service`).
-  - Un orchestrateur DAG découplé (`src/pipeline_orchestrator.py`) qui sépare le téléchargement, le calcul et l'upload R2 afin de ne jamais bloquer le CPU en attendant le réseau.
-  - Un démon silencieux (`src/pipeline_daemon.py`) qui sonde Météo-France et ECMWF toutes les 5 minutes par de simples requêtes HTTP `HEAD`, et qui s'exécute en priorité Linux minimale (`SCHED_IDLE`, `nice 19`, `ionice -c 3`) pour avoir zéro impact sur l'utilisation du PC.
-  - Un travail 100 % en RAM (`tmpfs`, via `src/utils/ram_storage.py`) pour éviter toute usure inutile du SSD, et une sérialisation accélérée avec **Numba JIT** directement dans des fichiers projetés en mémoire (`mmap`).
-- **[`frequencyconf/`](frequencyconf/)** : un service système (`cpu-frequency.service`) accompagné de la commande `frequencyconf` pour réguler la puissance CPU (Intel RAPL et AMD RyzenAdj / pstate). Dès que quelqu'un utilise le PC, le processeur est débridé au maximum ; en cas d'absence, il applique le planning défini dans `frequencyconf/freq.conf` (par exemple 45 W le jour et 30 W la nuit pour rester silencieux).
-- **[`themeteo-rtcwake/`](themeteo-rtcwake/)** : un service utilisateur (`themeteo-rtcwake.service`) accompagné de la commande `themeteo-rtcwake` qui gère la **veille profonde (S3 / S0ix)** et le **réveil matériel RTC**. Il se synchronise avec le backend via le verrou `/tmp/themeteo_busy.lock` et l'état des runs : dès qu'un cycle est terminé et que la machine est inactive, il la met en veille et programme son réveil automatique quelques minutes avant le prochain run (avec gestion du *snooze* si un modèle amont a du retard).
+- **[`core/`](core/)** : le moteur de calcul météo destiné à exécuter **1 parsage complet** (via [`core/run_full_parse.py`](core/run_full_parse.py) ou [`core/src/container_entrypoint.py`](core/src/container_entrypoint.py) en conteneur).
+  - Un orchestrateur DAG découplé (`core/src/pipeline_orchestrator.py`) qui sépare le téléchargement, le calcul et l'upload afin de ne jamais bloquer le CPU en attendant le réseau.
+  - Un travail 100 % en RAM (`tmpfs`, via `core/src/utils/ram_storage.py`) et un cœur C / **Numba JIT** (`core/c_core/`) avec sérialisation Protobuf projetée en mémoire (`mmap`).
+- **[`daemon/`](daemon/)** : le pilotage côté hôte (100 % bibliothèque standard Python).
+  - [`daemon/host_daemon.py`](daemon/host_daemon.py) : démon silencieux qui sonde Météo-France et ECMWF toutes les 5 minutes et enchaîne séquentiellement les conteneurs `short` → `long`.
+  - [`daemon/themeteoctl.py`](daemon/themeteoctl.py) : CLI unifiée installée en mode fixe (`info`, `status`, `logs`, `run`, `boost`/`power`, `update`, `uninstall`).
+- **[`buildconfig/`](buildconfig/)** : tout ce qui sert à générer les bundles OCI (`Containerfile`, manifestes), installer et configurer l'application (`catalog.py`, `generator.py`, `cli.py`, `installer.py`, `create_container.py`).
+- **[`extensions/`](extensions/)** : un dossier par extension optionnelle (installées uniquement en chemin fixe + exécution automatique).
+  - [`extensions/frequencyconf/`](extensions/frequencyconf/) : service système (`cpu-frequency.service`) de régulation de puissance CPU (Intel RAPL / AMD RyzenAdj / pstate), piloté via `themeteoctl`.
+  - [`extensions/themeteo-rtcwake/`](extensions/themeteo-rtcwake/) : service utilisateur (`themeteo-rtcwake.service`) de veille profonde (S3 / S0ix) et réveil matériel RTC, piloté via `themeteoctl`.
+  - [`extensions/themeteo-telemetry/`](extensions/themeteo-telemetry/) : service utilisateur (`themeteo-telemetry.service`) de télémétrie vers Cloudflare.
+- **[`install.py`](install.py)** et **[`uninstall.sh`](uninstall.sh)** : l'assistant d'installation interactif et l'ancien script global de désinstallation conservé pour nettoyer une ancienne configuration.
 - **[`globe_web/`](globe_web/)** : un visualiseur web 3D interactif (Three.js, shaders GLSL, cartes NASA 8K jour/nuit et données ECMWF IFS en temps réel). Voir le [README dédié](globe_web/README.md) pour plus de détails.
 
 ## Installation et utilisation
 
 ### Prérequis
-- Un système **Linux** avec `systemd` (et `rtcwake` si vous activez la mise en veille automatique)
-- Un environnement **Conda** nommé `weather` disposant des dépendances Python du backend (`eccodes`, `xarray`, `numpy`, `numba`, `ecmwf-opendata`, `boto3`, `requests`, `zstandard`)
+- Un système **Linux** avec **Podman** (recommandé) ou **Docker** (et `systemd` / `rtcwake` si vous activez la planification ou la mise en veille automatique)
+- Un environnement **Conda** nommé `weather` uniquement si vous lancez les scripts locaux hors conteneur
 - Au moins **24 Go de RAM** recommandés (les fichiers GRIB et les tampons de calcul résident en `tmpfs`)
 
 ### Configuration
-Copiez le modèle d'environnement dans `TheMeteoBackend/` puis renseignez vos identifiants :
+En mode conteneurisé (recommandé), l'installeur interactif génère automatiquement `.env` (permissions `0600`) dans le dossier choisi.
+Pour un usage direct hors conteneur, copiez le modèle d'environnement dans `core/` puis renseignez vos identifiants :
 
 ```bash
-cp TheMeteoBackend/.env.example TheMeteoBackend/.env
+cp core/.env.example core/.env
 ```
 
-Les variables principales à configurer dans `TheMeteoBackend/.env` sont :
-- **Cloudflare R2** : `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` et `R2_PUBLIC_DOMAIN`
+Les variables principales à configurer sont :
+- **Cloudflare R2** : `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` et `R2_PUBLIC_DOMAIN` (ou les équivalents `GCS_*` HMAC, `AWS_*`, `AZURE_*` selon le fournisseur choisi)
 - **Météo-France (PE-AROME)** : `METEOFRANCE_API_KEY` (clé JWT issue du portail API Météo-France)
 
-### Déploiement des services
-Un script global à la racine permet d'installer et de mettre à jour les 3 services (`frequencyconf`, `themeteo-rtcwake` et `TheMeteoBackend`) en une seule commande :
+### Installation et déploiement des services
+Un installeur interactif à la racine déploie les 2 conteneurs (`short` → `long`), le démon hôte, `themeteoctl` (en installation fixe) et les extensions optionnelles :
 
 ```bash
-./update.sh
+python3 install.py
 ```
 
 Pour tout arrêter et désinstaller proprement :
 
 ```bash
+themeteoctl uninstall --with-extensions --purge
+# ou (ancienne configuration) :
 ./uninstall.sh
 ```
 
 Pour lancer manuellement un cycle complet de téléchargement, parsing et upload à la demande :
 
 ```bash
-cd TheMeteoBackend
-./run_full_parse.sh
+themeteoctl run --force
 ```
 
-### Commandes utiles au quotidien
-- `systemctl --user status themeteo.service` : voir l'état du démon météo (et `journalctl --user -u themeteo.service -f` pour suivre les logs)
-- `frequencyconf status` : afficher la puissance CPU actuelle et le profil actif
-- `frequencyconf boost [1h]` : débrider le CPU au maximum et interdire la mise en veille temporairement
-- `themeteo-rtcwake` : afficher le statut de veille et l'heure du prochain réveil programmé
+### Commandes utiles au quotidien (`themeteoctl`, installation fixe)
+- `themeteoctl status` : tableau de bord complet (service, conteneurs, runs météo, extensions présentes)
+- `themeteoctl info` : paramètres, ressources et extensions installées
+- `themeteoctl logs -f` : suivre les logs (`--source all|rtcwake|frequencyconf|telemetry`)
+- `themeteoctl boost [durée]` : débrider le CPU au maximum et interdire la mise en veille temporairement (`themeteoctl power restore` pour annuler)
+- `themeteoctl update` : mettre à jour depuis GitHub et reconstruire les conteneurs
+- `themeteoctl uninstall [--with-extensions] [--purge]` : désinstaller proprement
 
 ## Contrat binaire
 
-Le contrat exact entre le backend et l'application Android est défini dans [`TheMeteoBackend/proto/themeteo.proto`](TheMeteoBackend/proto/themeteo.proto).
+Le contrat exact entre le backend et l'application Android est défini dans [`core/proto/themeteo.proto`](core/proto/themeteo.proto).
 
 ## Licence et sources de données
 
