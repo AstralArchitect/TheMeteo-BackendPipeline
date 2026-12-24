@@ -205,9 +205,10 @@ def _parse_bool(raw: str) -> bool:
 def _copy_exec_atomic(src: Path, dst: Path) -> None:
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
     try:
-        os.close(tmp_fd)
-        shutil.copy2(src, tmp_name)
-        os.chmod(tmp_name, os.stat(tmp_name).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        data = src.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        with os.fdopen(tmp_fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp_name, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
         os.replace(tmp_name, dst)
     finally:
         if os.path.exists(tmp_name):
@@ -1126,6 +1127,7 @@ def cmd_info(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
         "env_keys": env_keys,
         "host_cpus": daemon_info.get("host_cpus"),
         "host_ram_gb": daemon_info.get("host_ram_gb"),
+        "host_available_ram_gb": daemon_info.get("host_available_ram_gb"),
         "containers": daemon_info.get("containers") or cfg.get("containers", {}),
         "extensions_configured": list(cfg.get("extensions") or []),
         "extensions_detected": ext_detected,
@@ -1151,7 +1153,12 @@ def cmd_info(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
             f"{len(sched.get('utc_slots') or [])} créneaux UTC"
         )
     if payload["host_cpus"] is not None:
-        print(f"  Hôte              : {payload['host_cpus']} CPU / {payload['host_ram_gb']} Go RAM")
+        avail_txt = (
+            f" ({payload['host_available_ram_gb']} Go libre)"
+            if payload.get("host_available_ram_gb") is not None
+            else ""
+        )
+        print(f"  Hôte              : {payload['host_cpus']} CPU / {payload['host_ram_gb']} Go RAM{avail_txt}")
     print(f"  Dossier install   : {payload['paths']['install_dir']}")
     print(f"  Dossier état      : {payload['paths']['state_dir']}")
     print(f"  Cache Numba       : {payload['paths']['numba_cache_dir']}")
@@ -1166,7 +1173,12 @@ def cmd_info(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
         r = info.get("effective_resources") or {}
         if r:
             cpuset = f" | cpuset {r['cpuset_cpus']}" if r.get("cpuset_cpus") else ""
-            res_txt = f" -> {r['vcpu']} vCPU / {r['ram_gb']} Go RAM / tmpfs {r['tmpfs_gb']} Go{cpuset}"
+            ram_lbl = (
+                f"tmpfs {r['tmpfs_gb']} Go (RAM)"
+                if r.get("ram_mode", "tmpfs") == "tmpfs"
+                else "/ram sur disque"
+            )
+            res_txt = f" -> {r['vcpu']} vCPU / {r['ram_gb']} Go RAM / {ram_lbl}{cpuset}"
         else:
             res_txt = ""
         print(f"    • {role:<6} : {info.get('image_tag')} [{models}]{res_txt}")
@@ -1275,6 +1287,8 @@ def cmd_run(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) ->
     cmd = [sys.executable, str(paths["daemon"])]
     cmd.append("--watch-until-run" if args.watch else "--run-now")
     cmd.extend(["--only", args.only])
+    if args.models:
+        cmd.extend(["--models", args.models])
     if args.force:
         cmd.append("--force")
     if args.no_upload:
@@ -1289,6 +1303,8 @@ def cmd_run(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) ->
 def cmd_probe(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -> int:
     paths = _resolve_runtime_paths(cfg, install_dir)
     cmd = [sys.executable, str(paths["daemon"]), "--probe-only", "--only", args.only]
+    if args.models:
+        cmd.extend(["--models", args.models])
     if args.fail_if_no_new:
         cmd.append("--fail-if-no-new")
     return subprocess.run(cmd).returncode
@@ -1756,13 +1772,18 @@ def _do_rebuild(
             output_dir=bundle_dir,
             upload_provider=upload_provider,
         )
+        cfg.setdefault("paths", {}).setdefault("ram_disk_dir", str(install_dir / "ram_disk"))
         cfg.setdefault("containers", {})[role] = {
             "image_tag": tag,
             "models": list(catalog.PRESETS[role]),
             "has_numba": "numba" in bundle["manifest"]["python_packages"],
             "sizing": bundle["manifest"]["sizing"],
+            "local_sizing": bundle["manifest"]["local_sizing"],
+            "ram_mode": bundle["manifest"]["local_sizing"]["ram_mode"],
             "bundle_dir": str(bundle_dir),
         }
+        if bundle["manifest"]["local_sizing"]["ram_mode"] == "disk":
+            (install_dir / "ram_disk" / role).mkdir(parents=True, exist_ok=True)
         generator.build_image(
             repo_root=repo_root,
             containerfile=bundle["files_written"]["containerfile"],
@@ -1991,6 +2012,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Lance un cycle immédiatement (ou --watch).")
     p_run.add_argument("--only", choices=("all", "short", "long"), default="all")
+    p_run.add_argument("--models", type=str, default=None, help="Limiter à un ou plusieurs modèles CSV (ex: arome ou arpege,arome).")
     p_run.add_argument("--force", action="store_true")
     p_run.add_argument("--no-upload", action="store_true")
     p_run.add_argument("--dry-run-upload", action="store_true")
@@ -1999,6 +2021,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_probe = sub.add_parser("probe", help="Sonde l'amont pour les modèles actifs.")
     p_probe.add_argument("--only", choices=("all", "short", "long"), default="all")
+    p_probe.add_argument("--models", type=str, default=None, help="Limiter la sonde à un ou plusieurs modèles CSV (ex: arome).")
     p_probe.add_argument("--fail-if-no-new", action="store_true")
 
     for act, help_txt in (

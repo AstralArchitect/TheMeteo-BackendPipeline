@@ -1,15 +1,24 @@
 """Installeur interactif et scriptable TheMeteo pour machine physique persistante (100% stdlib)."""
 
 import argparse
+import base64
 import getpass
+import hashlib
+import hmac
+import importlib
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -17,6 +26,7 @@ from .catalog import (
     PRESETS,
     UPLOAD_PROVIDERS,
     UPLOAD_PROVIDER_LABELS,
+    collect_files,
     compute_sizing,
     normalize_upload_provider,
 )
@@ -82,9 +92,535 @@ PROVIDER_ENV_SPECS: Dict[str, List[Tuple[str, str, bool, str]]] = {
 CRON_BEGIN_MARKER = "# BEGIN THEMETEO MANAGED"
 CRON_END_MARKER = "# END THEMETEO MANAGED"
 
+MIN_PYTHON_VERSION: Tuple[int, int] = (3, 8)
+
+REQUIRED_STDLIB_MODULES: Tuple[str, ...] = (
+    "argparse",
+    "base64",
+    "ctypes",
+    "datetime",
+    "fcntl",
+    "getpass",
+    "glob",
+    "hashlib",
+    "importlib",
+    "json",
+    "logging",
+    "os",
+    "pathlib",
+    "re",
+    "shlex",
+    "shutil",
+    "signal",
+    "socket",
+    "ssl",
+    "stat",
+    "subprocess",
+    "sys",
+    "tempfile",
+    "time",
+    "typing",
+    "urllib.error",
+    "urllib.request",
+)
+
+REQUIRED_BASE_COMMANDS: Tuple[Tuple[str, str], ...] = (
+    ("python3", "exécution de run.sh, du démon hôte et des extensions"),
+    ("bash", "exécution des scripts run.sh / uninstall.sh / run_local.sh"),
+    ("sh", "redémarrage différé des services"),
+    ("id", "désinstallation (uninstall.sh)"),
+    ("mktemp", "désinstallation cron (uninstall.sh)"),
+    ("rm", "désinstallation et nettoyage"),
+    ("ln", "création de liens symboliques système"),
+    ("readlink", "vérification du lien themeteoctl (uninstall.sh)"),
+    ("sed", "mise à jour de crontab (uninstall.sh)"),
+)
+
+SHARED_MODE_COMMANDS: Tuple[Tuple[str, str], ...] = (
+    ("nice", "priorité CPU basse en mode machine partagée"),
+    ("ionice", "priorité I/O idle en mode machine partagée"),
+    ("chrt", "ordonnancement SCHED_IDLE en mode machine partagée"),
+)
+
+EXTENSION_COMMANDS: Dict[str, Tuple[Tuple[str, str], ...]] = {
+    "frequencyconf": (
+        ("sudo", "installation et contrôle du service système cpu-frequency.service"),
+        ("install", "copie de l'unité systemd système avec permissions 0644"),
+        ("systemctl", "activation et gestion de cpu-frequency.service"),
+    ),
+    "themeteo-rtcwake": (
+        ("sudo", "configuration sudoers et appel à rtcwake"),
+        ("visudo", "validation de /etc/sudoers.d/themeteo-rtcwake"),
+        ("install", "installation de la règle sudoers (0440)"),
+        ("systemctl", "gestion de themeteo-rtcwake.service"),
+        ("rtcwake", "programmation de la veille / réveil RTC matériel"),
+        ("pgrep", "détection des processus du pipeline actifs"),
+    ),
+    "themeteo-telemetry": (
+        ("sudo", "configuration sudoers et lien /usr/local/bin/themeteo-telemetry"),
+        ("visudo", "validation de /etc/sudoers.d/themeteo-telemetry"),
+        ("install", "installation de la règle sudoers (0440)"),
+        ("ln", "création du lien /usr/local/bin/themeteo-telemetry"),
+        ("systemctl", "gestion de themeteo-telemetry.service"),
+        ("journalctl", "collecte des journaux pour la télémétrie"),
+        ("sh", "redémarrage différé du service de télémétrie"),
+    ),
+}
+
+EXTENSION_SOURCE_FILES: Dict[str, Tuple[str, ...]] = {
+    "frequencyconf": ("extensions/frequencyconf/cpu_freq_daemon.py",),
+    "themeteo-rtcwake": ("extensions/themeteo-rtcwake/rtcwake_daemon.py",),
+    "themeteo-telemetry": (
+        "extensions/themeteo-telemetry/telemetry_daemon.py",
+        "extensions/themeteo-telemetry/command_executor.py",
+        "extensions/themeteo-telemetry/themeteo-telemetry",
+        "extensions/themeteo-telemetry/telemetry.conf.example",
+    ),
+}
+
+COMMAND_EXTRA_PATHS: Dict[str, Tuple[str, ...]] = {
+    "visudo": ("/usr/sbin/visudo", "/sbin/visudo"),
+    "rtcwake": ("/usr/sbin/rtcwake", "/usr/bin/rtcwake", "/sbin/rtcwake"),
+}
+
+_CMD_PACKAGES_APT: Dict[str, str] = {
+    "python3": "python3",
+    "bash": "bash",
+    "sh": "dash",
+    "id": "coreutils",
+    "mktemp": "coreutils",
+    "rm": "coreutils",
+    "ln": "coreutils",
+    "readlink": "coreutils",
+    "sed": "sed",
+    "nice": "coreutils",
+    "install": "coreutils",
+    "ionice": "util-linux",
+    "chrt": "util-linux",
+    "rtcwake": "util-linux",
+    "systemctl": "systemd",
+    "loginctl": "systemd",
+    "journalctl": "systemd",
+    "crontab": "cron",
+    "sudo": "sudo",
+    "visudo": "sudo",
+    "pgrep": "procps",
+    "git": "git",
+    "podman": "podman",
+    "docker": "docker.io",
+    "tail": "coreutils",
+}
+
+_CMD_PACKAGES_DNF: Dict[str, str] = {
+    "python3": "python3",
+    "bash": "bash",
+    "id": "coreutils",
+    "mktemp": "coreutils",
+    "rm": "coreutils",
+    "ln": "coreutils",
+    "readlink": "coreutils",
+    "sed": "sed",
+    "nice": "coreutils",
+    "install": "coreutils",
+    "ionice": "util-linux",
+    "chrt": "util-linux",
+    "rtcwake": "util-linux",
+    "systemctl": "systemd",
+    "loginctl": "systemd",
+    "journalctl": "systemd",
+    "crontab": "cronie",
+    "sudo": "sudo",
+    "visudo": "sudo",
+    "pgrep": "procps-ng",
+    "git": "git",
+    "podman": "podman",
+    "docker": "docker",
+    "tail": "coreutils",
+}
+
+_CMD_PACKAGES_PACMAN: Dict[str, str] = {
+    "python3": "python",
+    "bash": "bash",
+    "id": "coreutils",
+    "mktemp": "coreutils",
+    "rm": "coreutils",
+    "ln": "coreutils",
+    "readlink": "coreutils",
+    "sed": "sed",
+    "nice": "coreutils",
+    "install": "coreutils",
+    "ionice": "util-linux",
+    "chrt": "util-linux",
+    "rtcwake": "util-linux",
+    "systemctl": "systemd",
+    "loginctl": "systemd",
+    "journalctl": "systemd",
+    "crontab": "cronie",
+    "sudo": "sudo",
+    "visudo": "sudo",
+    "pgrep": "procps-ng",
+    "git": "git",
+    "podman": "podman",
+    "docker": "docker",
+    "tail": "coreutils",
+}
+
+
+def _find_executable(name: str) -> Optional[str]:
+    """Localise un exécutable dans PATH puis dans les chemins système standards (ex: /usr/sbin)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in COMMAND_EXTRA_PATHS.get(name, ()):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _probe_oci_engine_binary(binary: str, check_daemon: bool) -> Tuple[bool, Optional[str], Optional[str]]:
+    """Vérifie qu'un moteur OCI répond à --version (et info si check_daemon)."""
+    path = _find_executable(binary)
+    if not path:
+        return False, f"Binaire '{binary}' introuvable dans PATH.", None
+
+    try:
+        ver_res = subprocess.run(
+            [path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Impossible d'exécuter '{binary} --version' ({exc}).", None
+
+    if ver_res.returncode != 0:
+        detail = (ver_res.stderr or ver_res.stdout or f"code {ver_res.returncode}").strip()
+        return False, f"'{binary} --version' a échoué ({detail}).", None
+
+    warning_msg: Optional[str] = None
+    if os.name == "posix":
+        try:
+            info_res = subprocess.run(
+                [path, "info"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if info_res.returncode != 0:
+                detail = (info_res.stderr or info_res.stdout or f"code {info_res.returncode}").strip()
+                first_line = detail.splitlines()[0] if detail else f"code {info_res.returncode}"
+                msg = (
+                    f"'{binary} info' a échoué ({first_line}). "
+                    f"Vérifiez que le démon/stockage {binary} est actif et accessible."
+                )
+                if check_daemon:
+                    return False, msg, None
+                warning_msg = msg
+        except subprocess.TimeoutExpired:
+            msg = f"Délai dépassé lors de '{binary} info' (moteur {binary} non réactif)."
+            if check_daemon:
+                return False, msg, None
+            warning_msg = msg
+        except OSError as exc:
+            msg = f"Erreur lors de '{binary} info' ({exc})."
+            if check_daemon:
+                return False, msg, None
+            warning_msg = msg
+
+    return True, None, warning_msg
+
+
+def _check_oci_engine_prerequisite(
+    preferred: str,
+    check_daemon: bool,
+) -> Tuple[Optional[str], List[str], List[str], List[str]]:
+    """Vérifie la disponibilité et le fonctionnement du moteur OCI (podman/docker)."""
+    pref = (preferred or "auto").strip().lower()
+    if pref not in ("auto", "podman", "docker"):
+        return None, [f"Moteur OCI invalide : {preferred!r} (attendu: auto, podman, docker)."], [], []
+
+    candidates = ("podman", "docker") if pref == "auto" else (pref,)
+    errors: List[str] = []
+    warnings: List[str] = []
+    missing_cmds: List[str] = []
+
+    for cand in candidates:
+        ok, err, warn = _probe_oci_engine_binary(cand, check_daemon=check_daemon)
+        if ok:
+            if warn:
+                warnings.append(warn)
+            if errors:
+                warnings.append(f"Repli sur '{cand}' ({'; '.join(errors)}).")
+            return cand, [], warnings, []
+        if err:
+            errors.append(err)
+            if "introuvable" in err:
+                missing_cmds.append(cand)
+
+    if pref == "auto":
+        return (
+            None,
+            ["Aucun moteur OCI fonctionnel trouvé (podman ou docker requis) : " + " | ".join(errors)],
+            warnings,
+            ["podman"],
+        )
+    return None, [errors[0]], warnings, missing_cmds or [pref]
+
+
+def _check_repo_sources(
+    repo_root: Path,
+    mode: Optional[str],
+    extensions: Sequence[str],
+) -> List[str]:
+    """Vérifie la présence des fichiers sources du dépôt nécessaires au build et au démon."""
+    missing: List[str] = []
+    required_paths: List[str] = []
+
+    for role in ("short", "long"):
+        for rel in collect_files(PRESETS[role]):
+            if rel not in required_paths:
+                required_paths.append(rel)
+
+    for rel in (
+        "core/c_core/Makefile",
+        "core/c_core/include/",
+        "core/c_core/src/",
+        "daemon/host_daemon.py",
+    ):
+        if rel not in required_paths:
+            required_paths.append(rel)
+
+    if mode != "portable":
+        required_paths.append("daemon/themeteoctl.py")
+
+    for ext in extensions:
+        for rel in EXTENSION_SOURCE_FILES.get(ext, ()):
+            if rel not in required_paths:
+                required_paths.append(rel)
+
+    for rel in required_paths:
+        target = repo_root / rel.rstrip("/")
+        if rel.endswith("/"):
+            if not target.is_dir():
+                missing.append(f"Dossier source manquant : {rel}")
+        else:
+            if not target.is_file():
+                missing.append(f"Fichier source manquant : {rel}")
+    return missing
+
+
+def _build_install_hints(missing_cmds: Sequence[str]) -> List[str]:
+    """Génère des commandes d'installation apt/dnf/pacman dédoublonnées."""
+    def _unique_pkgs(mapping: Dict[str, str]) -> List[str]:
+        pkgs: List[str] = []
+        for cmd in missing_cmds:
+            pkg = mapping.get(cmd)
+            if pkg and pkg not in pkgs:
+                pkgs.append(pkg)
+        return pkgs
+
+    hints: List[str] = []
+    apt_pkgs = _unique_pkgs(_CMD_PACKAGES_APT)
+    dnf_pkgs = _unique_pkgs(_CMD_PACKAGES_DNF)
+    pac_pkgs = _unique_pkgs(_CMD_PACKAGES_PACMAN)
+    if apt_pkgs:
+        hints.append(f"Debian/Ubuntu : sudo apt install -y {' '.join(apt_pkgs)}")
+    if dnf_pkgs:
+        hints.append(f"Fedora/RHEL   : sudo dnf install -y {' '.join(dnf_pkgs)}")
+    if pac_pkgs:
+        hints.append(f"Arch Linux    : sudo pacman -S {' '.join(pac_pkgs)}")
+    return hints
+
+
+def check_prerequisites(
+    repo_root: Path,
+    engine: str = "auto",
+    mode: Optional[str] = None,
+    execution_mode: Optional[str] = None,
+    extensions: Optional[Sequence[str]] = None,
+    dedicated_server: Optional[bool] = None,
+    enable_linger: Optional[bool] = None,
+    do_build: bool = True,
+) -> Dict[str, Any]:
+    """Garde-fou vérifiant TOUS les programmes, modules Python et sources requis."""
+    missing: List[str] = []
+    warnings: List[str] = []
+    missing_cmds: List[str] = []
+    required_cmds_checked = set()
+
+    def _record_missing_cmd(cmd: str, reason: str, blocking: bool = True) -> None:
+        if cmd in required_cmds_checked:
+            return
+        if _find_executable(cmd):
+            required_cmds_checked.add(cmd)
+            return
+        label = f"Programme manquant : '{cmd}' ({reason})"
+        if blocking:
+            missing.append(label)
+            if cmd not in missing_cmds:
+                missing_cmds.append(cmd)
+        else:
+            warnings.append(label)
+        required_cmds_checked.add(cmd)
+
+    # 1. Système d'exploitation POSIX / Linux
+    is_posix = os.name == "posix" and hasattr(os, "getuid") and hasattr(os, "geteuid")
+    if not is_posix:
+        missing.append(
+            f"Système non supporté : {sys.platform} (Linux/POSIX requis pour fcntl, os.getuid, systemd/cron et les scripts bash)."
+        )
+    elif not sys.platform.startswith("linux"):
+        warnings.append(
+            f"Plateforme détectée : {sys.platform} (TheMeteo cible principalement Linux)."
+        )
+
+    # 2. Version Python >= 3.8
+    if sys.version_info < MIN_PYTHON_VERSION:
+        missing.append(
+            f"Python >= {MIN_PYTHON_VERSION[0]}.{MIN_PYTHON_VERSION[1]} requis "
+            f"(version actuelle : {sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]})."
+        )
+
+    # 3. Modules Python stdlib utilisés par l'installeur, le démon, themeteoctl et les extensions
+    missing_stdlib: List[str] = []
+    for mod_name in REQUIRED_STDLIB_MODULES:
+        try:
+            importlib.import_module(mod_name)
+        except Exception as exc:
+            missing_stdlib.append(f"{mod_name} ({type(exc).__name__})")
+    if missing_stdlib:
+        missing.append(
+            "Module(s) Python stdlib manquant(s) ou cassé(s) : " + ", ".join(missing_stdlib)
+        )
+
+    # 4. Programmes de base requis par l'installeur, le démon et les scripts générés
+    for cmd, reason in REQUIRED_BASE_COMMANDS:
+        _record_missing_cmd(cmd, reason, blocking=True)
+
+    # 5. Moteur OCI (podman / docker) indispensable pour builder et exécuter le pipeline
+    resolved_engine, oci_errors, oci_warnings, oci_missing_cmds = _check_oci_engine_prerequisite(
+        preferred=engine,
+        check_daemon=do_build,
+    )
+    missing.extend(oci_errors)
+    warnings.extend(oci_warnings)
+    for c in oci_missing_cmds:
+        if c not in missing_cmds:
+            missing_cmds.append(c)
+
+    # 6. Utilitaires de priorité (mode machine partagée : défaut = False)
+    if dedicated_server is False:
+        for cmd, reason in SHARED_MODE_COMMANDS:
+            _record_missing_cmd(cmd, reason, blocking=True)
+    elif dedicated_server is None:
+        for cmd, reason in SHARED_MODE_COMMANDS:
+            _record_missing_cmd(cmd, f"{reason} — requis si machine non dédiée", blocking=False)
+
+    # 7. Dépendances liées au mode d'exécution et à linger
+    if execution_mode == "systemd":
+        _record_missing_cmd("systemctl", "planification systemd --user (.service + .timer)", blocking=True)
+        if enable_linger:
+            _record_missing_cmd("loginctl", "activation de 'loginctl enable-linger'", blocking=True)
+        elif enable_linger is None:
+            _record_missing_cmd("loginctl", "activation optionnelle de linger", blocking=False)
+    elif execution_mode == "cron":
+        _record_missing_cmd("crontab", "planification cron utilisateur", blocking=True)
+    elif execution_mode is None:
+        if not _find_executable("systemctl") and not _find_executable("crontab"):
+            warnings.append(
+                "Ni 'systemctl' ni 'crontab' n'est disponible : seul le mode 'manual' pourra être utilisé."
+            )
+
+    # 8. Dépendances liées aux extensions sélectionnées (validées si connues)
+    valid_exts = [
+        e.strip().lower()
+        for e in (extensions or ())
+        if e and e.strip().lower() in EXTENSION_COMMANDS
+    ]
+    for ext in valid_exts:
+        for cmd, reason in EXTENSION_COMMANDS[ext]:
+            _record_missing_cmd(cmd, f"extension '{ext}' — {reason}", blocking=True)
+
+    # Certificats CA TLS (requis pour appels HTTPS de themeteo-telemetry)
+    if "ssl" not in [m.split()[0] for m in missing_stdlib]:
+        try:
+            import ssl as _ssl
+            verify_paths = _ssl.get_default_verify_paths()
+            has_ca = bool(
+                (verify_paths.cafile and Path(verify_paths.cafile).is_file())
+                or (verify_paths.capath and Path(verify_paths.capath).is_dir())
+            )
+            if not has_ca:
+                msg = "Aucun magasin de certificats CA TLS détecté (requis pour les appels HTTPS)."
+                if "themeteo-telemetry" in valid_exts:
+                    missing.append(msg)
+                else:
+                    warnings.append(msg)
+        except Exception:
+            pass
+
+    # 9. Outils recommandés pour themeteoctl (en mode fixe ou non encore décidé)
+    if mode != "portable":
+        _record_missing_cmd("git", "recommandé pour 'themeteoctl update' et le suivi de commit", blocking=False)
+        _record_missing_cmd("tail", "recommandé pour 'themeteoctl logs -f'", blocking=False)
+        if execution_mode in ("systemd", None):
+            _record_missing_cmd("journalctl", "recommandé pour 'themeteoctl logs'", blocking=False)
+
+    # 10. Fichiers sources du dépôt nécessaires pour générer les conteneurs short/long et le démon
+    missing.extend(_check_repo_sources(Path(repo_root).resolve(), mode=mode, extensions=valid_exts))
+
+    return {
+        "ok": len(missing) == 0,
+        "missing": missing,
+        "warnings": warnings,
+        "engine": resolved_engine,
+        "install_hints": _build_install_hints(missing_cmds),
+    }
+
+
+def format_prerequisites_report(report: Dict[str, Any], phase: str = "initial") -> str:
+    """Formate le résultat du garde-fou de prérequis."""
+    lines: List[str] = []
+    if report["ok"]:
+        engine_lbl = report.get("engine") or "inconnu"
+        label = "Vérification des prérequis OK" if phase == "initial" else "Vérification finale des prérequis OK"
+        lines.append(f"✅ {label} (moteur OCI : {engine_lbl}).")
+        if report["warnings"]:
+            lines.append("⚠️  Avertissements (non bloquants) :")
+            for w in report["warnings"]:
+                lines.append(f"  • {w}")
+        return "\n".join(lines)
+
+    lines.append("=" * 72)
+    lines.append("❌ Garde-fou prérequis : programmes / bibliothèques / fichiers manquants")
+    lines.append("=" * 72)
+    for item in report["missing"]:
+        lines.append(f"  • {item}")
+    if report["warnings"]:
+        lines.append("\n⚠️  Avertissements supplémentaires :")
+        for w in report["warnings"]:
+            lines.append(f"  • {w}")
+    if report["install_hints"]:
+        lines.append("\n💡 Installation rapide des paquets système manquants :")
+        for hint in report["install_hints"]:
+            lines.append(f"  {hint}")
+    lines.append(
+        "\nℹ️  Note : les bibliothèques métier du pipeline (gcc, eccodes, libaec, numpy, numba, ...) "
+        "sont installées automatiquement dans les conteneurs OCI lors du build."
+    )
+    lines.append("=" * 72)
+    return "\n".join(lines)
+
 
 def _chmod_exec(path: Path) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _copy_exec_lf(src: Path, dst: Path) -> None:
+    """Copie un script exécutable en normalisant les fins de ligne en LF (compatibilité Linux/WSL)."""
+    data = src.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    dst.write_bytes(data)
+    _chmod_exec(dst)
 
 
 def _chmod_secret(path: Path) -> None:
@@ -390,7 +926,7 @@ def _render_install_readme(
     engine: str,
 ) -> str:
     ext_txt = ", ".join(extensions) if extensions else "aucune"
-    ded_txt = "oui (ressources complètes de l'hôte)" if dedicated_server else "non (nice 19, ionice idle, SCHED_IDLE, CPU 0 exclu)"
+    ded_txt = "oui (priorité normale)" if dedicated_server else "non (nice 19, ionice idle, SCHED_IDLE ; toute la machine reste accessible)"
     if mode == "fixed":
         commands_block = """```bash
 # Tableau de bord étendu (service, conteneurs, runs météo, extensions présentes)
@@ -1063,7 +1599,11 @@ def _prompt_yes_no(prompt: str, default: bool = False) -> bool:
     return raw in ("o", "oui", "y", "yes", "1", "true")
 
 
-def _prompt_credentials(upload_provider: str, preloaded: Dict[str, str]) -> Dict[str, str]:
+def _prompt_credentials(
+    upload_provider: str,
+    preloaded: Dict[str, str],
+    include_meteofrance: bool = True,
+) -> Dict[str, str]:
     env_values = dict(preloaded)
     specs = PROVIDER_ENV_SPECS.get(upload_provider, [])
     if specs:
@@ -1082,14 +1622,398 @@ def _prompt_credentials(upload_provider: str, preloaded: Dict[str, str]) -> Dict
         elif not existing and default:
             env_values[key] = default
 
-    mf_existing = env_values.get("METEOFRANCE_API_KEY", "")
-    mf_hint = " (déjà défini)" if mf_existing else " (optionnel — PE-AROME WCS)"
-    mf_prompt = f"  • Clé API Météo-France (METEOFRANCE_API_KEY){mf_hint} : "
-    mf_val = (getpass.getpass(mf_prompt) if sys.stdin.isatty() else input(mf_prompt)).strip()
-    if mf_val:
-        env_values["METEOFRANCE_API_KEY"] = mf_val
+    if include_meteofrance:
+        mf_existing = env_values.get("METEOFRANCE_API_KEY", "")
+        mf_hint = " (déjà défini)" if mf_existing else " (optionnel — PE-AROME WCS)"
+        mf_prompt = f"  • Clé API Météo-France (METEOFRANCE_API_KEY){mf_hint} : "
+        mf_val = (getpass.getpass(mf_prompt) if sys.stdin.isatty() else input(mf_prompt)).strip()
+        if mf_val:
+            env_values["METEOFRANCE_API_KEY"] = mf_val
 
     return env_values
+
+
+_PLACEHOLDER_PREFIXES = (
+    "votre_",
+    "your_",
+    "change_me",
+    "changeme",
+    "replace_",
+    "todo",
+    "xxx",
+    "example",
+    "dummy",
+    "placeholder",
+)
+
+
+def _is_placeholder_value(val: str) -> bool:
+    s = (val or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if low in ("none", "null", "n/a", "na", "test", "changeme", "todo", "xxx"):
+        return True
+    if low.startswith("<") and low.endswith(">"):
+        return True
+    if any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES):
+        return True
+    if len(set(low)) == 1 and len(low) >= 4:
+        return True
+    return False
+
+
+def _is_valid_http_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc) and not any(ch.isspace() for ch in url)
+    except Exception:
+        return False
+
+
+def _is_valid_s3_bucket(name: str, allow_underscore: bool = False) -> bool:
+    s = (name or "").strip()
+    if not (3 <= len(s) <= 63):
+        return False
+    pattern = r"^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$" if allow_underscore else r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    return bool(re.match(pattern, s))
+
+
+def _sigv4_sign(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _check_s3_credentials_remote(
+    provider: str,
+    endpoint_url: Optional[str],
+    bucket: str,
+    access_key: str,
+    secret_key: str,
+    region: str,
+    timeout_s: float = 8.0,
+) -> Tuple[List[str], List[str]]:
+    """Vérifie les identifiants S3/R2/GCS via un HEAD signé AWS SigV4 (100% stdlib)."""
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    if endpoint_url:
+        base = endpoint_url.strip().rstrip("/")
+        parsed = urllib.parse.urlparse(base)
+        host = parsed.netloc
+        canonical_uri = "/" + urllib.parse.quote(bucket, safe="-_.~")
+        target_url = f"{base}{canonical_uri}"
+    else:
+        host = f"{bucket}.s3.{region}.amazonaws.com"
+        canonical_uri = "/"
+        target_url = f"https://{host}/"
+
+    now = datetime.now(timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(b"").hexdigest()
+
+    canonical_headers = (
+        f"host:{host}\n"
+        f"x-amz-content-sha256:{payload_hash}\n"
+        f"x-amz-date:{amz_date}\n"
+    )
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_request = "\n".join([
+        "HEAD",
+        canonical_uri,
+        "",
+        canonical_headers,
+        signed_headers,
+        payload_hash,
+    ])
+    credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256",
+        amz_date,
+        credential_scope,
+        hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+    ])
+    k_date = _sigv4_sign(("AWS4" + secret_key).encode("utf-8"), date_stamp)
+    k_region = _sigv4_sign(k_date, region)
+    k_service = _sigv4_sign(k_region, "s3")
+    k_signing = _sigv4_sign(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    auth_header = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    req = urllib.request.Request(
+        target_url,
+        method="HEAD",
+        headers={
+            "Host": host,
+            "x-amz-content-sha256": payload_hash,
+            "x-amz-date": amz_date,
+            "Authorization": auth_header,
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s):
+            return errors, warnings
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        if code in (200, 204):
+            return errors, warnings
+        if code in (301, 307):
+            warnings.append(
+                f"Le serveur {provider} a répondu HTTP {code} (vérifiez éventuellement la région pour le bucket '{bucket}')."
+            )
+            return errors, warnings
+        if code in (401, 403):
+            errors.append(
+                f"Authentification refusée par {UPLOAD_PROVIDER_LABELS.get(provider, provider)} "
+                f"(HTTP {code}) : clés d'accès invalides, expirées ou sans droits sur '{bucket}'."
+            )
+            return errors, warnings
+        if code == 404:
+            errors.append(
+                f"Bucket '{bucket}' introuvable sur {UPLOAD_PROVIDER_LABELS.get(provider, provider)} (HTTP 404)."
+            )
+            return errors, warnings
+        if code == 400:
+            errors.append(
+                f"Requête rejetée par {UPLOAD_PROVIDER_LABELS.get(provider, provider)} "
+                f"(HTTP 400) : vérifiez l'endpoint/Account ID, la région et le nom du bucket."
+            )
+            return errors, warnings
+        warnings.append(
+            f"Réponse inattendue HTTP {code} lors de la vérification distante ({UPLOAD_PROVIDER_LABELS.get(provider, provider)})."
+        )
+        return errors, warnings
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        warnings.append(
+            f"Impossible de joindre {target_url} pour vérifier les clés en ligne ({exc})."
+        )
+        return errors, warnings
+
+
+def validate_upload_credentials(
+    upload_provider: str,
+    env_values: Dict[str, str],
+    verify_remote: bool = True,
+) -> Dict[str, Any]:
+    """Valide la présence, le format et (si joignable) l'authenticité des clés d'upload."""
+    provider = normalize_upload_provider(upload_provider)
+    if provider == "none":
+        return {"ok": True, "provider": provider, "errors": [], "warnings": []}
+
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    def _check_key(env_key: str, min_len: int = 16) -> str:
+        val = (env_values.get(env_key) or "").strip()
+        if not val:
+            errors.append(f"Clé manquante ou vide : '{env_key}'.")
+            return ""
+        if _is_placeholder_value(val):
+            errors.append(f"Valeur factice/placeholder détectée pour '{env_key}'.")
+            return ""
+        if any(ch.isspace() for ch in val):
+            errors.append(f"Format invalide pour '{env_key}' : ne doit pas contenir d'espaces.")
+            return ""
+        if len(val) < min_len:
+            errors.append(f"Format invalide pour '{env_key}' : longueur trop courte ({len(val)} < {min_len} caractères).")
+            return ""
+        return val
+
+    if provider == "cloudflare":
+        account_id = (env_values.get("R2_ACCOUNT_ID") or "").strip()
+        endpoint_override = (env_values.get("R2_ENDPOINT_URL") or "").strip()
+        if endpoint_override:
+            if not _is_valid_http_url(endpoint_override):
+                errors.append(f"URL invalide pour 'R2_ENDPOINT_URL' : {endpoint_override!r}.")
+            endpoint_url: Optional[str] = endpoint_override
+        elif not account_id:
+            errors.append("Identifiant manquant ou vide : 'R2_ACCOUNT_ID' (ou 'R2_ENDPOINT_URL').")
+            endpoint_url = None
+        elif _is_placeholder_value(account_id) or not re.fullmatch(r"[0-9a-fA-F]{32}", account_id):
+            errors.append("Format invalide pour 'R2_ACCOUNT_ID' (attendu : 32 caractères hexadécimaux).")
+            endpoint_url = None
+        else:
+            endpoint_url = f"https://{account_id}.r2.cloudflarestorage.com"
+
+        access_key = _check_key("R2_ACCESS_KEY_ID", min_len=16)
+        secret_key = _check_key("R2_SECRET_ACCESS_KEY", min_len=16)
+        bucket = (env_values.get("R2_BUCKET_NAME") or "").strip()
+        if not bucket or _is_placeholder_value(bucket):
+            errors.append("Nom de bucket manquant ou vide : 'R2_BUCKET_NAME'.")
+        elif not _is_valid_s3_bucket(bucket):
+            errors.append(f"Nom de bucket invalide pour 'R2_BUCKET_NAME' : {bucket!r}.")
+
+        pub_domain = (env_values.get("R2_PUBLIC_DOMAIN") or "").strip()
+        if pub_domain and any(ch.isspace() for ch in pub_domain):
+            errors.append("Format invalide pour 'R2_PUBLIC_DOMAIN' (ne doit pas contenir d'espaces).")
+
+        if not errors and verify_remote and endpoint_url:
+            rem_err, rem_warn = _check_s3_credentials_remote(
+                provider="cloudflare",
+                endpoint_url=endpoint_url,
+                bucket=bucket,
+                access_key=access_key,
+                secret_key=secret_key,
+                region="auto",
+            )
+            errors.extend(rem_err)
+            warnings.extend(rem_warn)
+
+    elif provider == "gcp":
+        access_key = _check_key("GCS_HMAC_ACCESS_KEY_ID", min_len=16)
+        secret_key = _check_key("GCS_HMAC_SECRET_ACCESS_KEY", min_len=16)
+        bucket = (env_values.get("GCS_BUCKET_NAME") or "").strip()
+        if not bucket or _is_placeholder_value(bucket):
+            errors.append("Nom de bucket manquant ou vide : 'GCS_BUCKET_NAME'.")
+        elif not _is_valid_s3_bucket(bucket, allow_underscore=True):
+            errors.append(f"Nom de bucket invalide pour 'GCS_BUCKET_NAME' : {bucket!r}.")
+        endpoint_url = (env_values.get("GCS_ENDPOINT_URL") or "https://storage.googleapis.com").strip()
+        if not _is_valid_http_url(endpoint_url):
+            errors.append(f"URL invalide pour 'GCS_ENDPOINT_URL' : {endpoint_url!r}.")
+        region = (env_values.get("GCS_REGION") or "auto").strip()
+        if not errors and verify_remote:
+            rem_err, rem_warn = _check_s3_credentials_remote(
+                provider="gcp",
+                endpoint_url=endpoint_url,
+                bucket=bucket,
+                access_key=access_key,
+                secret_key=secret_key,
+                region=region,
+            )
+            errors.extend(rem_err)
+            warnings.extend(rem_warn)
+
+    elif provider == "aws":
+        access_key = _check_key("AWS_ACCESS_KEY_ID", min_len=16)
+        secret_key = _check_key("AWS_SECRET_ACCESS_KEY", min_len=16)
+        bucket = (env_values.get("AWS_S3_BUCKET_NAME") or "").strip()
+        if not bucket or _is_placeholder_value(bucket):
+            errors.append("Nom de bucket manquant ou vide : 'AWS_S3_BUCKET_NAME'.")
+        elif not _is_valid_s3_bucket(bucket):
+            errors.append(f"Nom de bucket invalide pour 'AWS_S3_BUCKET_NAME' : {bucket!r}.")
+        endpoint_override = (env_values.get("AWS_S3_ENDPOINT_URL") or "").strip()
+        if endpoint_override and not _is_valid_http_url(endpoint_override):
+            errors.append(f"URL invalide pour 'AWS_S3_ENDPOINT_URL' : {endpoint_override!r}.")
+        region = (env_values.get("AWS_DEFAULT_REGION") or "eu-west-3").strip()
+        if not errors and verify_remote:
+            rem_err, rem_warn = _check_s3_credentials_remote(
+                provider="aws",
+                endpoint_url=endpoint_override or None,
+                bucket=bucket,
+                access_key=access_key,
+                secret_key=secret_key,
+                region=region,
+            )
+            errors.extend(rem_err)
+            warnings.extend(rem_warn)
+
+    elif provider == "azure":
+        conn_str = (env_values.get("AZURE_STORAGE_CONNECTION_STRING") or "").strip()
+        if not conn_str or _is_placeholder_value(conn_str):
+            errors.append("Chaîne de connexion manquante ou vide : 'AZURE_STORAGE_CONNECTION_STRING'.")
+        else:
+            parts: Dict[str, str] = {}
+            for chunk in conn_str.split(";"):
+                chunk = chunk.strip()
+                if not chunk:
+                    continue
+                if "=" not in chunk:
+                    errors.append("Format invalide pour 'AZURE_STORAGE_CONNECTION_STRING' (attendu : Clé=Valeur;...).")
+                    break
+                k, v = chunk.split("=", 1)
+                parts[k.strip()] = v.strip()
+            acc_name = parts.get("AccountName", "")
+            acc_key = parts.get("AccountKey", "")
+            sas = parts.get("SharedAccessSignature", "")
+            if not acc_name or _is_placeholder_value(acc_name):
+                errors.append("'AccountName' manquant ou invalide dans 'AZURE_STORAGE_CONNECTION_STRING'.")
+            if not acc_key and not sas:
+                errors.append("'AccountKey' ou 'SharedAccessSignature' manquant dans 'AZURE_STORAGE_CONNECTION_STRING'.")
+            elif acc_key:
+                try:
+                    decoded = base64.b64decode(acc_key, validate=True)
+                    if len(decoded) < 16:
+                        errors.append("'AccountKey' trop courte dans 'AZURE_STORAGE_CONNECTION_STRING'.")
+                except Exception:
+                    errors.append("'AccountKey' n'est pas en base64 valide dans 'AZURE_STORAGE_CONNECTION_STRING'.")
+
+        container = (env_values.get("AZURE_STORAGE_CONTAINER_NAME") or "").strip()
+        if not container or _is_placeholder_value(container):
+            errors.append("Nom de conteneur manquant ou vide : 'AZURE_STORAGE_CONTAINER_NAME'.")
+        elif not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", container):
+            errors.append(f"Nom de conteneur invalide pour 'AZURE_STORAGE_CONTAINER_NAME' : {container!r}.")
+
+    return {
+        "ok": len(errors) == 0,
+        "provider": provider,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def format_upload_credentials_report(report: Dict[str, Any]) -> str:
+    provider = report["provider"]
+    label = UPLOAD_PROVIDER_LABELS.get(provider, provider)
+    if report["ok"]:
+        if provider == "none":
+            return "ℹ️  Mode sans upload sélectionné ('none') : aucune clé d'upload vérifiée."
+        lines = [f"✅ Identifiants d'upload valides ({label})."]
+        for w in report.get("warnings") or []:
+            lines.append(f"⚠️  {w}")
+        return "\n".join(lines)
+
+    lines = [
+        "=" * 72,
+        f"❌ Identifiants d'upload manquants, vides ou invalides ({label})",
+        "=" * 72,
+    ]
+    for err in report.get("errors") or []:
+        lines.append(f"  • {err}")
+    for w in report.get("warnings") or []:
+        lines.append(f"  ⚠️  {w}")
+    lines.append("=" * 72)
+    return "\n".join(lines)
+
+
+def _resolve_upload_credentials_interactive(
+    upload_provider: str,
+    preloaded_env: Dict[str, str],
+) -> Tuple[str, Dict[str, str], bool]:
+    """Demande et valide les clés d'upload avec choix : ressaisir, passer en no-upload ou annuler."""
+    if upload_provider == "none":
+        env_values = _prompt_credentials(upload_provider, preloaded_env, include_meteofrance=True)
+        return "none", env_values, True
+
+    env_values = _prompt_credentials(upload_provider, preloaded_env, include_meteofrance=True)
+    while True:
+        print(f"\n🔎 Vérification des identifiants {UPLOAD_PROVIDER_LABELS[upload_provider]}...")
+        report = validate_upload_credentials(upload_provider, env_values, verify_remote=True)
+        if report["ok"]:
+            print(format_upload_credentials_report(report))
+            return upload_provider, env_values, True
+
+        print(format_upload_credentials_report(report), file=sys.stderr)
+        print("\n⚠️  L'installation est interrompue tant que les identifiants d'upload ne sont pas valides.")
+        action = _prompt_choice(
+            "Que souhaitez-vous faire ?",
+            [
+                ("retry", "Ressaisir les clés d'upload"),
+                ("no_upload", "Passer en pipeline sans upload (UPLOAD_PROVIDER=none)"),
+                ("cancel", "Annuler l'installation"),
+            ],
+            default_key="cancel",
+        )
+        if action == "retry":
+            env_values = _prompt_credentials(upload_provider, env_values, include_meteofrance=False)
+            continue
+        if action == "no_upload":
+            print("ℹ️  Bascule en mode sans upload ('none'). Les fichiers resteront uniquement en local.")
+            return "none", env_values, True
+        return upload_provider, env_values, False
 
 
 def _prompt_interactive_config(
@@ -1144,13 +2068,18 @@ def _prompt_interactive_config(
                     default=True,
                 )
 
-    # Q3 : Upload & credentials
+    # Q3 : Upload & credentials (avec garde-fou et choix ressaisir / no-upload / annuler)
     upload_provider = args.upload or _prompt_choice(
         "Q3/5 — Où envoyer les fichiers météo générés ?",
         [(p, UPLOAD_PROVIDER_LABELS[p]) for p in UPLOAD_PROVIDERS],
         default_key="cloudflare",
     )
-    env_values = _prompt_credentials(upload_provider, preloaded_env)
+    upload_provider, env_values, creds_ok = _resolve_upload_credentials_interactive(
+        upload_provider,
+        preloaded_env,
+    )
+    if not creds_ok:
+        raise RuntimeError("Installation annulée : identifiants d'upload manquants ou invalides.")
 
     # Q4 : Extensions (uniquement si fixe + systemd/cron)
     allowed_exts = get_allowed_extensions(mode, execution_mode, upload_provider)
@@ -1277,8 +2206,12 @@ def perform_install(
             "models": models,
             "has_numba": "numba" in manifest["python_packages"],
             "sizing": manifest["sizing"],
+            "local_sizing": manifest["local_sizing"],
+            "ram_mode": manifest["local_sizing"]["ram_mode"],
             "bundle_dir": f"containers/{role}" if portable else str(bundle_dir),
         }
+        if manifest["local_sizing"]["ram_mode"] == "disk":
+            (install_dir / "ram_disk" / role).mkdir(parents=True, exist_ok=True)
 
     warnings: List[str] = []
 
@@ -1286,16 +2219,14 @@ def perform_install(
     daemon_dir = repo_root / "daemon"
     daemon_src = daemon_dir / "host_daemon.py"
     daemon_dst = install_dir / "themeteo_daemon.py"
-    shutil.copy2(daemon_src, daemon_dst)
-    _chmod_exec(daemon_dst)
+    _copy_exec_lf(daemon_src, daemon_dst)
 
     ctl_dst: Optional[Path] = None
     ctl_link: Optional[Path] = None
     if not portable:
         ctl_src = daemon_dir / "themeteoctl.py"
         ctl_dst = install_dir / "themeteoctl"
-        shutil.copy2(ctl_src, ctl_dst)
-        _chmod_exec(ctl_dst)
+        _copy_exec_lf(ctl_src, ctl_dst)
 
         local_bin = Path.home() / ".local" / "bin"
         candidate_link = local_bin / "themeteoctl"
@@ -1338,6 +2269,7 @@ def perform_install(
         "paths": {
             "state_dir": "state" if portable else str(install_dir / "state"),
             "numba_cache_dir": "numba_cache" if portable else str(install_dir / "numba_cache"),
+            "ram_disk_dir": "ram_disk" if portable else str(install_dir / "ram_disk"),
             "env_file": ".env" if portable else str(install_dir / ".env"),
         },
         "schedule": {
@@ -1472,8 +2404,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--extensions", type=str, default=None, help="Extensions CSV (frequencyconf,themeteo-rtcwake,themeteo-telemetry).")
 
     ded_grp = parser.add_mutually_exclusive_group()
-    ded_grp.add_argument("--dedicated", dest="dedicated", action="store_true", default=None, help="Serveur dédié (pleines ressources hôte).")
-    ded_grp.add_argument("--shared", dest="dedicated", action="store_false", default=None, help="Machine partagée (nice/ionice/cpuset/limites).")
+    ded_grp.add_argument("--dedicated", dest="dedicated", action="store_true", default=None, help="Serveur dédié (priorité normale, pleines ressources hôte).")
+    ded_grp.add_argument("--shared", dest="dedicated", action="store_false", default=None, help="Machine partagée (priorité basse nice/ionice/SCHED_IDLE, pleines ressources hôte).")
 
     parser.add_argument("--engine", choices=("auto", "podman", "docker"), default="auto", help="Moteur OCI (auto: podman puis docker).")
     parser.add_argument("--arch", choices=("native", "portable"), default="native", help="Architecture de compilation C (défaut: native).")
@@ -1490,6 +2422,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     repo_root = Path(__file__).resolve().parents[1]
 
+    non_interactive = bool(args.non_interactive or not sys.stdin.isatty())
+    do_build = not args.no_build
+    cli_exts = (
+        [e.strip() for e in args.extensions.split(",") if e.strip()]
+        if args.extensions is not None
+        else None
+    )
+
+    # Garde-fou tout au début : vérifie tous les programmes, libs stdlib et sources requis
+    init_mode = args.mode or ("fixed" if non_interactive else None)
+    init_exec = args.exec_mode
+    if non_interactive and init_exec is None:
+        init_exec = "manual" if init_mode == "portable" else "systemd"
+    init_dedicated = args.dedicated if args.dedicated is not None else (False if non_interactive else None)
+    init_linger = args.enable_linger if args.enable_linger is not None else (False if non_interactive else None)
+
+    prereq_initial = check_prerequisites(
+        repo_root=repo_root,
+        engine=args.engine,
+        mode=init_mode,
+        execution_mode=init_exec,
+        extensions=cli_exts or (),
+        dedicated_server=init_dedicated,
+        enable_linger=init_linger,
+        do_build=do_build,
+    )
+    if not prereq_initial["ok"]:
+        print(format_prerequisites_report(prereq_initial, phase="initial"), file=sys.stderr)
+        return 2
+    print(format_prerequisites_report(prereq_initial, phase="initial"))
+
     preloaded_env: Dict[str, str] = {}
     if args.env_file:
         env_src = Path(args.env_file).expanduser().resolve()
@@ -1497,9 +2460,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"❌ Fichier --env-file introuvable : {env_src}", file=sys.stderr)
             return 2
         preloaded_env = parse_env_file(env_src)
-
-    non_interactive = bool(args.non_interactive or not sys.stdin.isatty())
-    do_build = not args.no_build
 
     try:
         if non_interactive:
@@ -1512,7 +2472,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             install_dir = Path(args.install_dir).expanduser().resolve() if args.install_dir else default_dir.resolve()
             execution_mode = args.exec_mode or ("manual" if mode == "portable" else "systemd")
             upload_provider = args.upload or preloaded_env.get("UPLOAD_PROVIDER") or "cloudflare"
-            raw_exts = [e.strip() for e in (args.extensions or "").split(",") if e.strip()]
+            raw_exts = cli_exts or []
             dedicated_server = bool(args.dedicated) if args.dedicated is not None else False
             enable_linger = bool(args.enable_linger) if args.enable_linger is not None else False
             cfg = {
@@ -1525,10 +2485,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "extensions": raw_exts,
                 "dedicated_server": dedicated_server,
             }
+            # Garde-fou clés d'upload en mode non interactif
+            if upload_provider != "none":
+                cred_report = validate_upload_credentials(upload_provider, preloaded_env, verify_remote=True)
+                if not cred_report["ok"]:
+                    print(format_upload_credentials_report(cred_report), file=sys.stderr)
+                    print(
+                        "💡 Fournissez des identifiants valides via --env-file <fichier>, "
+                        "ou relancez avec --upload none pour installer un pipeline sans upload.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                print(format_upload_credentials_report(cred_report))
         else:
             cfg = _prompt_interactive_config(args, preloaded_env)
             if args.extensions is not None:
-                cfg["extensions"] = [e.strip() for e in args.extensions.split(",") if e.strip()]
+                selected_cli_exts = list(cli_exts or [])
+                if cfg["upload_provider"] != "cloudflare" and "themeteo-telemetry" in selected_cli_exts:
+                    selected_cli_exts = [e for e in selected_cli_exts if e != "themeteo-telemetry"]
+                    print(
+                        "⚠️  Extension 'themeteo-telemetry' retirée car le mode d'upload n'est plus 'cloudflare'."
+                    )
+                cfg["extensions"] = selected_cli_exts
 
         # Validation métier avant confirmation
         validated = validate_install_options(
@@ -1540,10 +2518,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         cfg.update(validated)
 
+        # En mode interactif, revérifie les prérequis conditionnels des choix effectués
+        if not non_interactive:
+            prereq_final = check_prerequisites(
+                repo_root=repo_root,
+                engine=args.engine,
+                mode=cfg["mode"],
+                execution_mode=cfg["execution_mode"],
+                extensions=cfg["extensions"],
+                dedicated_server=cfg["dedicated_server"],
+                enable_linger=cfg["enable_linger"],
+                do_build=do_build,
+            )
+            if not prereq_final["ok"]:
+                print(format_prerequisites_report(prereq_final, phase="final"), file=sys.stderr)
+                return 2
+
         try:
             engine_preview = detect_engine(args.engine)
         except Exception:
-            engine_preview = f"{args.engine} (introuvable pour l'instant)"
+            engine_preview = prereq_initial.get("engine") or f"{args.engine} (introuvable pour l'instant)"
 
         _print_summary(cfg, engine=engine_preview, do_build=do_build)
 

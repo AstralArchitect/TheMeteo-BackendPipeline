@@ -1,6 +1,10 @@
 """Registre déclaratif des modèles météo TheMeteo, presets, fichiers minimaux et dimensionnement."""
 
+import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+LONG_TERM_RAM_TMPFS_THRESHOLD_GB: float = 22.0
 
 BASE_PYTHON_PACKAGES: Tuple[str, ...] = (
     "numpy",
@@ -302,6 +306,78 @@ def format_gcp_e2_machine_type(vcpu: int, ram_gb: int) -> str:
     if ram_gb == 4 * vcpu and vcpu in (2, 4, 8, 16, 32):
         return f"e2-standard-{vcpu}"
     return f"e2-custom-{vcpu}-{ram_gb * 1024}"
+
+
+def detect_host_cpus() -> int:
+    """Retourne le nombre total de CPUs logiques de la machine locale."""
+    return max(1, os.cpu_count() or 1)
+
+
+def detect_host_ram_gb() -> float:
+    """Retourne la RAM totale de la machine locale en Go (via /proc/meminfo sous Linux)."""
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    return round(kb / (1024 * 1024), 2)
+        except Exception:
+            pass
+    return 4.0
+
+
+def detect_host_available_ram_gb() -> float:
+    """Retourne la RAM libre/disponible de la machine locale en Go (MemAvailable sous Linux)."""
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    kb = int(line.split()[1])
+                    return round(kb / (1024 * 1024), 2)
+        except Exception:
+            pass
+    return detect_host_ram_gb()
+
+
+def compute_local_sizing(
+    models: Sequence[str],
+    host_cpus: Optional[int] = None,
+    host_ram_gb: Optional[float] = None,
+    host_available_ram_gb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Dimensionnement local : toute la machine (CPU/RAM), long sur disque si RAM libre < 22 Go, short toujours en tmpfs RAM."""
+    if not models:
+        raise ValueError("La liste des modèles ne peut pas être vide.")
+
+    cpus = max(1, int(host_cpus) if host_cpus is not None else detect_host_cpus())
+    ram_total_gb = max(1.0, float(host_ram_gb) if host_ram_gb is not None else detect_host_ram_gb())
+    ram_avail_gb = max(
+        0.0,
+        float(host_available_ram_gb) if host_available_ram_gb is not None else detect_host_available_ram_gb(),
+    )
+    eff_ram_gb = max(1, int(ram_total_gb))
+    has_long = any(MODEL_CATALOG[m]["group"] == "long" for m in models)
+
+    if has_long and ram_avail_gb < LONG_TERM_RAM_TMPFS_THRESHOLD_GB:
+        ram_mode = "disk"
+        tmpfs_gb = 0
+    else:
+        ram_mode = "tmpfs"
+        safe_host_tmpfs = max(4, min(32, int(ram_total_gb * 0.70)))
+        tmpfs_gb = max(1, min(safe_host_tmpfs, max(1, eff_ram_gb - 1)))
+
+    return {
+        "vcpu": cpus,
+        "ram_gb": eff_ram_gb,
+        "tmpfs_gb": tmpfs_gb,
+        "ram_mode": ram_mode,
+        "ram_threshold_gb": LONG_TERM_RAM_TMPFS_THRESHOLD_GB,
+        "host_cpus": cpus,
+        "host_ram_gb": ram_total_gb,
+        "host_available_ram_gb": ram_avail_gb,
+    }
 
 
 def compute_sizing(

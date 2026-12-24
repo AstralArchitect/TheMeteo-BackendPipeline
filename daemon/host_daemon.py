@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 BUSY_LOCK_PATH = Path("/tmp/themeteo_busy.lock")
 CONTAINER_SEQUENCE: Tuple[str, ...] = ("short", "long")
+LONG_TERM_RAM_TMPFS_THRESHOLD_GB: float = 22.0
 
 _ACTIVE_PROC: Optional[subprocess.Popen] = None
 _STOP_REQUESTED = False
@@ -103,6 +104,7 @@ def resolve_runtime_paths(config: Dict[str, Any], base_dir: Path) -> Dict[str, P
         "base_dir": base_dir,
         "state_dir": resolve_path(base_dir, paths_cfg.get("state_dir", "state"), portable),
         "numba_cache_dir": resolve_path(base_dir, paths_cfg.get("numba_cache_dir", "numba_cache"), portable),
+        "ram_disk_dir": resolve_path(base_dir, paths_cfg.get("ram_disk_dir", "ram_disk"), portable),
         "env_file": resolve_path(base_dir, paths_cfg.get("env_file", ".env"), portable),
     }
 
@@ -122,6 +124,19 @@ def detect_host_ram_gb() -> float:
         except Exception:
             pass
     return 4.0
+
+
+def detect_host_available_ram_gb() -> float:
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    kb = int(line.split()[1])
+                    return round(kb / (1024 * 1024), 2)
+        except Exception:
+            pass
+    return detect_host_ram_gb()
 
 
 def detect_engine(preferred: str = "auto") -> str:
@@ -155,48 +170,46 @@ def compute_role_resources(
     role: str,
     host_cpus: Optional[int] = None,
     host_ram_gb: Optional[float] = None,
+    host_available_ram_gb: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Calcule CPU/RAM/tmpfs/cpuset effectifs pour un rôle ('short' ou 'long')."""
+    """En mode local, les conteneurs prennent toute la machine ; long passe sur disque si RAM libre < 22 Go, short toujours en RAM."""
     cpus = max(1, host_cpus if host_cpus is not None else detect_host_cpus())
     ram_total_gb = max(1.0, host_ram_gb if host_ram_gb is not None else detect_host_ram_gb())
+    ram_avail_gb = max(
+        0.0,
+        host_available_ram_gb if host_available_ram_gb is not None else detect_host_available_ram_gb(),
+    )
     dedicated = bool(config.get("dedicated_server", False))
 
     role_cfg = config.get("containers", {}).get(role, {})
-    sizing = role_cfg.get("sizing", {})
-    cfg_vcpu = int(sizing.get("vcpu", cpus))
-    cfg_ram_gb = int(sizing.get("ram_gb", max(1, int(ram_total_gb))))
-    cfg_tmpfs_gb = int(sizing.get("tmpfs_gb", max(1, int(ram_total_gb * 0.5))))
+    models = [str(m).strip().lower() for m in role_cfg.get("models", [])]
+    is_long = role == "long" or any(m in ("ifs-medium", "aifs") for m in models)
 
-    ram_cap_gb = max(1, int(ram_total_gb))
+    eff_cpus = cpus
+    eff_ram_gb = max(1, int(ram_total_gb))
+    cpuset_cpus: Optional[str] = None
+    low_prio = not dedicated
 
-    if dedicated:
-        eff_cpus = cpus
-        eff_ram_gb = ram_cap_gb
+    if is_long and ram_avail_gb < LONG_TERM_RAM_TMPFS_THRESHOLD_GB:
+        ram_mode = "disk"
+        eff_tmpfs_gb = 0
+    else:
+        ram_mode = "tmpfs"
         safe_host_tmpfs = max(4, min(32, int(ram_total_gb * 0.70)))
         eff_tmpfs_gb = max(1, min(safe_host_tmpfs, max(1, eff_ram_gb - 1)))
-        cpuset_cpus: Optional[str] = None
-        low_prio = False
-    else:
-        if cpus >= 2:
-            usable_cpus = cpus - 1
-            cpuset_cpus = f"1-{cpus - 1}"
-        else:
-            usable_cpus = 1
-            cpuset_cpus = None
-        eff_cpus = max(1, min(cfg_vcpu, usable_cpus, cpus))
-        eff_ram_gb = max(1, min(cfg_ram_gb, ram_cap_gb))
-        eff_tmpfs_gb = max(1, min(cfg_tmpfs_gb, max(1, eff_ram_gb - 1)))
-        low_prio = True
 
     return {
         "dedicated": dedicated,
         "vcpu": eff_cpus,
         "ram_gb": eff_ram_gb,
         "tmpfs_gb": eff_tmpfs_gb,
+        "ram_mode": ram_mode,
+        "ram_threshold_gb": LONG_TERM_RAM_TMPFS_THRESHOLD_GB,
         "cpuset_cpus": cpuset_cpus,
         "low_priority": low_prio,
         "host_cpus": cpus,
         "host_ram_gb": ram_total_gb,
+        "host_available_ram_gb": ram_avail_gb,
     }
 
 
@@ -242,9 +255,12 @@ def build_container_cmd(
         str(res["vcpu"]),
         "--memory",
         f"{res['ram_gb']}g",
-        "--mount",
-        f"type=tmpfs,destination=/ram,tmpfs-size={res['tmpfs_gb']}g",
     ])
+    if res["ram_mode"] == "tmpfs":
+        cmd.extend(["--mount", f"type=tmpfs,destination=/ram,tmpfs-size={res['tmpfs_gb']}g"])
+    else:
+        ram_disk_path = paths["ram_disk_dir"] / role
+        cmd.extend(["-v", f"{ram_disk_path}:/ram{vol_suffix}"])
     if res["cpuset_cpus"]:
         cmd.extend(["--cpuset-cpus", res["cpuset_cpus"]])
 
@@ -308,19 +324,75 @@ def _select_roles(only: str, config: Dict[str, Any]) -> List[str]:
     return [only]
 
 
+def _resolve_role_models(
+    config: Dict[str, Any],
+    roles: Sequence[str],
+    models_csv: Optional[str],
+) -> Tuple[List[str], Dict[str, List[str]]]:
+    """Filtre les rôles et associe à chacun les modèles demandés via --models."""
+    if not models_csv:
+        return list(roles), {}
+
+    requested: List[str] = []
+    for part in models_csv.split(","):
+        m = part.strip().lower()
+        if m and m not in requested:
+            requested.append(m)
+    if not requested:
+        raise ValueError("La liste --models ne peut pas être vide.")
+
+    containers = config.get("containers", {})
+    all_available: List[str] = []
+    for r in CONTAINER_SEQUENCE:
+        for m in containers.get(r, {}).get("models", []):
+            ml = str(m).strip().lower()
+            if ml and ml not in all_available:
+                all_available.append(ml)
+
+    unknown = [m for m in requested if m not in all_available]
+    if unknown:
+        raise ValueError(
+            f"Modèle(s) inconnu(s) : {', '.join(unknown)}. "
+            f"Modèles disponibles : {', '.join(all_available)}"
+        )
+
+    role_models: Dict[str, List[str]] = {}
+    selected_roles: List[str] = []
+    for r in roles:
+        baked = [str(m).strip().lower() for m in containers.get(r, {}).get("models", [])]
+        matched = [m for m in requested if m in baked]
+        if matched:
+            selected_roles.append(r)
+            role_models[r] = matched
+
+    unmatched = [m for m in requested if not any(m in ms for ms in role_models.values())]
+    if unmatched:
+        raise ValueError(
+            f"Modèle(s) non présent(s) dans les rôles sélectionnés ({', '.join(roles)}) : {', '.join(unmatched)}."
+        )
+
+    return selected_roles, role_models
+
+
 def _probe_role(
     config: Dict[str, Any],
     paths: Dict[str, Path],
     engine: str,
     role: str,
+    models: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    cmd, _ = build_container_cmd(
+    extra = ["--probe-only", "--fail-if-no-new"]
+    if models:
+        extra.extend(["--models", ",".join(models)])
+    cmd, res = build_container_cmd(
         config=config,
         paths=paths,
         engine=engine,
         role=role,
-        extra_args=["--probe-only", "--fail-if-no-new"],
+        extra_args=extra,
     )
+    if res["ram_mode"] == "disk":
+        (paths["ram_disk_dir"] / role).mkdir(parents=True, exist_ok=True)
     proc = _run_subprocess(cmd, capture_output=True)
     parsed: Dict[str, Any] = {}
     raw_out = (proc.stdout or "").strip()
@@ -362,10 +434,17 @@ def _execute_role(
         role=role,
         extra_args=extra_args,
     )
+    if res["ram_mode"] == "disk":
+        (paths["ram_disk_dir"] / role).mkdir(parents=True, exist_ok=True)
     mode_lbl = "dédié" if res["dedicated"] else "partagé"
+    ram_lbl = (
+        f"tmpfs {res['tmpfs_gb']} Go (RAM)"
+        if res["ram_mode"] == "tmpfs"
+        else f"/ram sur disque ({paths['ram_disk_dir'] / role})"
+    )
     _log(
         f"Lancement '{role}' ({mode_lbl} | {engine} | {res['vcpu']} vCPU | "
-        f"{res['ram_gb']} Go RAM | tmpfs {res['tmpfs_gb']} Go"
+        f"{res['ram_gb']} Go RAM | {ram_lbl}"
         f"{' | cpuset ' + res['cpuset_cpus'] if res['cpuset_cpus'] else ''})"
     )
     t0 = time.time()
@@ -425,6 +504,7 @@ def _print_info(config: Dict[str, Any], paths: Dict[str, Path], roles: Sequence[
         "env_file_exists": paths["env_file"].is_file(),
         "host_cpus": detect_host_cpus(),
         "host_ram_gb": detect_host_ram_gb(),
+        "host_available_ram_gb": detect_host_available_ram_gb(),
         "containers": role_info,
     }
 
@@ -439,15 +519,20 @@ def _print_info(config: Dict[str, Any], paths: Dict[str, Path], roles: Sequence[
     print(f"  Serveur dédié   : {'oui' if report['dedicated_server'] else 'non (ressources limitées)'}")
     print(f"  Upload provider : {report['upload_provider']}")
     print(f"  Moteur OCI      : {report['engine']}")
-    print(f"  Hôte            : {report['host_cpus']} CPU / {report['host_ram_gb']} Go RAM")
+    print(f"  Hôte            : {report['host_cpus']} CPU / {report['host_ram_gb']} Go RAM ({report['host_available_ram_gb']} Go libre)")
     print(f"  Dossier état    : {report['paths']['state_dir']}")
     print(f"  Fichier .env    : {report['paths']['env_file']} ({'présent' if report['env_file_exists'] else 'absent'})")
     print(f"  Extensions      : {', '.join(report['extensions']) if report['extensions'] else 'aucune'}")
     for role, info in role_info.items():
         r = info["effective_resources"]
+        ram_lbl = (
+            f"tmpfs {r['tmpfs_gb']} Go (RAM)"
+            if r.get("ram_mode", "tmpfs") == "tmpfs"
+            else f"/ram sur disque ({paths['ram_disk_dir'] / role})"
+        )
         print(
             f"  • {role:<6} : {info['image_tag']} [{', '.join(info['models'])}] "
-            f"-> {r['vcpu']} vCPU / {r['ram_gb']} Go RAM / tmpfs {r['tmpfs_gb']} Go"
+            f"-> {r['vcpu']} vCPU / {r['ram_gb']} Go RAM / {ram_lbl}"
             f"{' / cpuset ' + r['cpuset_cpus'] if r['cpuset_cpus'] else ''}"
         )
     print("=" * 72)
@@ -505,6 +590,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode_group.add_argument("--status", action="store_true", help="Affiche l'état courant du pipeline et du verrou.")
 
     parser.add_argument("--only", choices=("all", "short", "long"), default="all", help="Limiter aux conteneurs short, long ou all (défaut: all).")
+    parser.add_argument("--models", type=str, default=None, help="Limiter à un ou plusieurs modèles CSV (ex: arome ou arpege,arome).")
     parser.add_argument("--poll-interval", type=int, default=None, help="Intervalle de polling en secondes pour --watch-until-run (défaut: config ou 300).")
     parser.add_argument("--max-wait", type=int, default=None, help="Durée max d'attente en secondes pour --watch-until-run (défaut: config ou 5400).")
     parser.add_argument("--fail-if-no-new", action="store_true", help="Avec --probe-only, retourne le code 10 si aucun nouveau run.")
@@ -527,6 +613,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config, base_dir = load_config(Path(args.config) if args.config else None)
         paths = resolve_runtime_paths(config, base_dir)
         roles = _select_roles(args.only, config)
+        roles, role_models = _resolve_role_models(config, roles, args.models)
     except Exception as exc:
         _log(f"❌ Configuration invalide : {exc}")
         return 2
@@ -561,7 +648,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if _STOP_REQUESTED:
                     return 128 + _LAST_SIGNAL
                 _write_busy_lock(f"probe_{role}")
-                r = _probe_role(config, paths, engine, role)
+                r = _probe_role(config, paths, engine, role, models=role_models.get(role))
                 results[role] = r
                 if r["has_new_run"]:
                     any_new = True
@@ -577,11 +664,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         extra_args = _build_extra_run_args(args)
 
+        def _role_extra_args(role_name: str) -> List[str]:
+            models = role_models.get(role_name)
+            if models:
+                return ["--models", ",".join(models)] + extra_args
+            return list(extra_args)
+
         if args.run_now:
             for role in roles:
                 if _STOP_REQUESTED:
                     return 128 + _LAST_SIGNAL
-                rc = _execute_role(config, paths, engine, role, extra_args)
+                rc = _execute_role(config, paths, engine, role, _role_extra_args(role))
                 if _STOP_REQUESTED:
                     return 128 + _LAST_SIGNAL
                 if rc != 0:
@@ -600,7 +693,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         processed_any = False
 
         _log(
-            f"Mode --watch-until-run démarré | rôles={roles} | poll={poll_interval}s | max_wait={max_wait}s"
+            f"Mode --watch-until-run démarré | rôles={roles}"
+            f"{' | modèles=' + args.models if args.models else ''}"
+            f" | poll={poll_interval}s | max_wait={max_wait}s"
         )
         while True:
             if _STOP_REQUESTED:
@@ -611,7 +706,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if _STOP_REQUESTED:
                     return 128 + _LAST_SIGNAL
                 _write_busy_lock(f"probe_{role}")
-                probe = _probe_role(config, paths, engine, role)
+                probe = _probe_role(config, paths, engine, role, models=role_models.get(role))
                 if probe["has_new_run"]:
                     _log(f"Nouveau run détecté pour '{role}'.")
                     ready_roles.append(role)
@@ -622,7 +717,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for role in ready_roles:
                     if _STOP_REQUESTED:
                         return 128 + _LAST_SIGNAL
-                    rc = _execute_role(config, paths, engine, role, extra_args)
+                    rc = _execute_role(config, paths, engine, role, _role_extra_args(role))
                     if _STOP_REQUESTED:
                         return 128 + _LAST_SIGNAL
                     if rc != 0:

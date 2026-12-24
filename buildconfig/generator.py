@@ -12,12 +12,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .catalog import (
     ARCH_FLAGS_MAP,
+    LONG_TERM_RAM_TMPFS_THRESHOLD_GB,
     MODEL_CATALOG,
     UPLOAD_PROVIDER_SECRETS,
     collect_files,
     collect_import_checks,
     collect_python_packages,
     collect_required_secrets,
+    compute_local_sizing,
     compute_sizing,
     default_bundle_name,
     normalize_upload_provider,
@@ -159,8 +161,9 @@ def _render_containerfile(
 
 def _render_run_local_sh(
     image_tag: str,
-    sizing: Dict[str, Any],
+    local_sizing: Dict[str, Any],
     has_numba: bool,
+    is_long: bool,
 ) -> str:
     numba_setup = ""
     numba_mount = ""
@@ -171,21 +174,54 @@ def _render_run_local_sh(
         )
         numba_mount = '    -v "${NUMBA_CACHE_HOST}:/cache/numba${VOL_SUFFIX}" \\\n'
 
+    threshold_kb = int(LONG_TERM_RAM_TMPFS_THRESHOLD_GB * 1024 * 1024)
+    if is_long:
+        ram_mode_block = f"""if [[ -z "${{RAM_MODE:-}}" ]]; then
+    if [[ "${{HOST_RAM_AVAIL_KB}}" =~ ^[0-9]+$ ]] && (( HOST_RAM_AVAIL_KB >= {threshold_kb} )); then
+        RAM_MODE="tmpfs"
+    elif [[ "${{HOST_RAM_AVAIL_KB}}" == "0" ]] && (( HOST_RAM_GB >= {int(LONG_TERM_RAM_TMPFS_THRESHOLD_GB)} )); then
+        RAM_MODE="tmpfs"
+    else
+        RAM_MODE="disk"
+    fi
+fi
+"""
+    else:
+        ram_mode_block = 'RAM_MODE="${RAM_MODE:-tmpfs}"\n'
+
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
 REPO_ROOT="$(cd "${{SCRIPT_DIR}}/../../.." && pwd)"
 
+# En mode local, le conteneur prend toute la machine (détection dynamique hôte)
+HOST_CPUS="$(nproc 2>/dev/null || echo {local_sizing["vcpu"]})"
+HOST_RAM_KB="$(awk '/^MemTotal:/ {{print $2}}' /proc/meminfo 2>/dev/null || echo 0)"
+HOST_RAM_AVAIL_KB="$(awk '/^MemAvailable:/ {{print $2}}' /proc/meminfo 2>/dev/null || echo 0)"
+if [[ "${{HOST_RAM_KB}}" =~ ^[0-9]+$ ]] && (( HOST_RAM_KB > 0 )); then
+    HOST_RAM_GB="$(( HOST_RAM_KB / 1024 / 1024 ))"
+    if (( HOST_RAM_GB < 1 )); then HOST_RAM_GB=1; fi
+else
+    HOST_RAM_GB="{local_sizing["ram_gb"]}"
+fi
+
 IMAGE_TAG="${{IMAGE_TAG:-{image_tag}}}"
-VCPU="${{VCPU:-{sizing["vcpu"]}}}"
-RAM_GB="${{RAM_GB:-{sizing["ram_gb"]}}}"
-TMPFS_GB="${{TMPFS_GB:-{sizing["tmpfs_gb"]}}}"
+VCPU="${{VCPU:-${{HOST_CPUS}}}}"
+RAM_GB="${{RAM_GB:-${{HOST_RAM_GB}}}}"
+SAFE_TMPFS_GB="$(( HOST_RAM_GB * 70 / 100 ))"
+if (( SAFE_TMPFS_GB < 4 )); then SAFE_TMPFS_GB=4; fi
+if (( SAFE_TMPFS_GB > 32 )); then SAFE_TMPFS_GB=32; fi
+MAX_TMPFS_GB="$(( RAM_GB > 1 ? RAM_GB - 1 : 1 ))"
+if (( SAFE_TMPFS_GB > MAX_TMPFS_GB )); then SAFE_TMPFS_GB="${{MAX_TMPFS_GB}}"; fi
+TMPFS_GB="${{TMPFS_GB:-${{SAFE_TMPFS_GB}}}}"
 THEMETEO_DEDICATED="${{THEMETEO_DEDICATED:-1}}"
 CPUSET_CPUS="${{CPUSET_CPUS:-}}"
 STATE_DIR="${{STATE_DIR:-${{SCRIPT_DIR}}/state}}"
+RAM_DISK_DIR="${{RAM_DISK_DIR:-${{SCRIPT_DIR}}/ram_disk}}"
 ENV_FILE="${{ENV_FILE:-${{REPO_ROOT}}/core/.env}}"
 
+{ram_mode_block}
 if [[ -n "${{CONTAINER_ENGINE:-}}" ]]; then
     ENGINE="${{CONTAINER_ENGINE}}"
 elif command -v podman >/dev/null 2>&1; then
@@ -204,6 +240,14 @@ if command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce 2>/dev/null || true
     VOL_SUFFIX=":Z"
 fi
 
+RAM_MOUNT_ARGS=()
+if [[ "${{RAM_MODE}}" == "tmpfs" ]]; then
+    RAM_MOUNT_ARGS=(--mount "type=tmpfs,destination=/ram,tmpfs-size=${{TMPFS_GB}}g")
+else
+    mkdir -p "${{RAM_DISK_DIR}}"
+    RAM_MOUNT_ARGS=(-v "${{RAM_DISK_DIR}}:/ram${{VOL_SUFFIX}}")
+fi
+
 ENV_ARGS=()
 if [[ -f "${{ENV_FILE}}" ]]; then
     ENV_ARGS+=(--env-file "${{ENV_FILE}}")
@@ -218,7 +262,7 @@ exec "${{ENGINE}}" run --rm \\
     --cpus "${{VCPU}}" \\
     "${{EXTRA_CPU_ARGS[@]}}" \\
     --memory "${{RAM_GB}}g" \\
-    --mount "type=tmpfs,destination=/ram,tmpfs-size=${{TMPFS_GB}}g" \\
+    "${{RAM_MOUNT_ARGS[@]}}" \\
     -e "THEMETEO_DEDICATED=${{THEMETEO_DEDICATED}}" \\
     -e "THEMETEO_MAX_WORKERS=${{VCPU}}" \\
     -e "OMP_NUM_THREADS=${{VCPU}}" \\
@@ -579,6 +623,8 @@ def generate_bundle(
         ram_gb_override=ram_gb_override,
         tmpfs_gb_override=tmpfs_gb_override,
     )
+    local_sizing = compute_local_sizing(models)
+    is_long_bundle = any(MODEL_CATALOG[m]["group"] == "long" for m in models)
 
     _validate_copy_sources(repo_root, files)
 
@@ -598,6 +644,7 @@ def generate_bundle(
         "arch_flags": arch_flags,
         "base_image": base_image,
         "sizing": sizing,
+        "local_sizing": local_sizing,
         "required_secrets": required_secrets,
         "import_checks": import_checks,
     }
@@ -614,8 +661,9 @@ def generate_bundle(
     )
     run_local_text = _render_run_local_sh(
         image_tag=tag,
-        sizing=sizing,
+        local_sizing=local_sizing,
         has_numba=("numba" in packages),
+        is_long=is_long_bundle,
     )
     cloud_batch_spec = _build_cloud_batch_spec(
         name=bundle_name,

@@ -51,10 +51,13 @@ J'ai donc créé mon propre format de fichier. Chaque point est encodé séquent
 ```
 *Schéma de la structure d'un fichier binaire optimisé*
 
-En pratique, comme les modèles n'ont ni la même grille ni la même fréquence de mise à jour, le backend produit 3 fichiers binaires indépendants (chacun accompagné de son fichier `*_metadata.json`) :
+En pratique, comme les modèles n'ont ni la même grille ni la même fréquence de mise à jour, le backend produit des fichiers binaires indépendants (chacun accompagné de son fichier `*_metadata.json`) selon les modèles activés :
 - `arome_short_term.bin` : court terme haute résolution sur la France (grille 0,025°, soit ~2,5 km), fenêtre de 72 h (`-12 h` à `+60 h`)
-- `ifs_short_term.bin` : court terme mondial (grille 0,25°, soit ~25 km, 721 × 1440 = 1 038 240 points), fenêtre de 72 h (`-12 h` à `+60 h`)
-- `global_extended_forecast.bin` : prévision étendue mondiale (grille 0,25°), regroupant le moyen terme (J+2 à J+8) et le long terme (J+8 à J+14)
+- `arpege_short_term.bin` : court terme Europe (grille 0,1°, 100 % C, paquets Open Data SP1 + SP2)
+- `ifs_short_term_0p1.bin` : court terme à maillage variable 0,1° (avec complément `ifs_short_term.bin` sur grille mondiale 0,25°)
+- `ifs_medium_term_0p1.bin` : moyen terme à maillage variable 0,1° (50 membres, streaming C)
+- `aifs_long_term.bin` : long terme standalone AIFS-ENS (J+8 à J+14)
+- `global_extended_forecast.bin` : prévision étendue mondiale (grille 0,25°), regroupant moyen terme (J+2 à J+8) et long terme (J+8 à J+14)
 
 Grâce à ce système, il est extrêmement simple d'accéder à la prévision d'un point ; voici pourquoi :
 - D'abord, chaque point fait exactement la même taille en octets (`Taille_Octets`).
@@ -72,7 +75,7 @@ Restent donc le parsing et la mise à disposition des fichiers au client. Comme 
 > [!NOTE]
 > Celui-ci nécessite une grande puissance de calcul (24 Go de RAM recommandés pour le traitement en mémoire vive, CPU équivalent à un Ryzen 7 H255).
 
-Pour finir, il ne reste plus qu'à servir ces fichiers au téléphone. Pour cela, le home serveur envoie directement les 3 fichiers binaires et leurs métadonnées JSON vers un bucket **Cloudflare R2**.
+Pour finir, il ne reste plus qu'à servir ces fichiers au téléphone. Pour cela, le home serveur envoie directement les fichiers binaires et leurs métadonnées JSON vers un bucket **Cloudflare R2** (fournisseur par défaut ; **Google Cloud Storage HMAC**, **AWS S3**, **Azure Blob Storage** et le mode local `none` sont également supportés).
 J'ai choisi **Cloudflare R2** car il offre un quota gratuit généreux et aucun frais de bande passante sortante.
 
 <img width="2635" height="666" alt="Quota Cloudflare R2" src="https://github.com/user-attachments/assets/636d87ea-c0a9-41b4-a890-850c1200af92" />
@@ -80,100 +83,183 @@ J'ai choisi **Cloudflare R2** car il offre un quota gratuit généreux et aucun 
 Côté téléphone, l'application lit le petit fichier JSON de métadonnées, applique la formule ci-dessus pour connaître l'offset exact de sa position GPS, puis envoie une simple requête **HTTP Range** (`Range: bytes=Offset-(Offset + Taille_Octets - 1)`). Le client ne télécharge ainsi que les quelques kilo-octets dont il a besoin, en temps constant $O(1)$, sans aucune API ni aucune VM à payer et à maintenir.
 
 ```text
-  ┌─────────────────────────┐
-  │ Météo-France / ECMWF    │  (GRIB Open Data + API WCS)
-  └───────────┬─────────────┘
-              │ Téléchargement séquentiel / multi-miroirs
-              ▼
-  ┌─────────────────────────┐
-  │ Home Serveur (Linux)    │  Parsing 100 % RAM (tmpfs) + Numba JIT
-  │ core/ (conteneurs OCI)  │  Sérialisation Protobuf binaire (mmap)
-  └───────────┬─────────────┘
-              │ Upload multipart S3
-              ▼
-  ┌─────────────────────────┐
-  │ Cloudflare R2 (CDN)     │  3 fichiers .bin + 3 *_metadata.json
-  └───────────┬─────────────┘
-              │ Requête HTTP Range O(1) (quelques Ko)
-              ▼
-  ┌─────────────────────────┐
-  │ Application Android     │  Décodage Protobuf et affichage
-  └─────────────────────────┘
+  ┌──────────────────────────┐
+  │ Météo-France / ECMWF     │  (GRIB Open Data + OVH S3 + API WCS)
+  └────────────┬─────────────┘
+               │ Sondage amont (démon hôte, 16 fenêtres UTC/jour)
+               ▼
+  ┌──────────────────────────┐
+  │ Home Serveur (Linux)     │  daemon/host_daemon.py (100 % stdlib)
+  │ Podman / Docker (OCI)    │  1) themeteo-short  (arpege, arome, ifs-short)
+  │                          │  2) themeteo-long   (ifs-medium, aifs)
+  │ core/ (tmpfs + C/Numba)  │  Sérialisation Protobuf binaire (mmap)
+  └────────────┬─────────────┘
+               │ Upload multipart (R2 par défaut, GCS / AWS / Azure / local)
+               ▼
+  ┌──────────────────────────┐
+  │ Stockage objet / CDN     │  Fichiers .bin + *_metadata.json
+  └────────────┬─────────────┘
+               │ Requête HTTP Range O(1) (quelques Ko)
+               ▼
+  ┌──────────────────────────┐
+  │ Application Android      │  Décodage Protobuf et affichage
+  └──────────────────────────┘
 ```
 *Vue d'ensemble du flux de données, des modèles bruts jusqu'au téléphone*
 
 ## Les modèles météo et les calculs effectués
 
-Pour obtenir des prévisions fiables à chaque échéance sans compromis, le backend combine plusieurs modèles officiels :
+Pour obtenir des prévisions fiables à chaque échéance sans compromis, le backend combine plusieurs modèles officiels, répartis dans **2 conteneurs OCI séquencés** (`short` → `long`) :
 
-- **Court terme France — AROME 0,025° & PE-AROME (Météo-France)** : le socle physique haute résolution (température, humidité, pression, vent, rafales, nébulosité par étage, pluie, neige, grésil) provient des paquets Open Data SP1 (8 runs par jour, toutes les 3 h). Il est complété par 8 membres perturbés orthogonaux de l'ensemble **PE-AROME** via l'API WCS pour estimer la probabilité de pluie, ainsi que par un moteur spatio-temporel dédié au risque d'orage. Les heures passées (`-12 h` jusqu'à l'heure du run) sont reconstituées depuis une archive d'historique compressée en `zstd`, et la fin de la fenêtre de 72 h est complétée par IFS.
-- **Court terme Monde & Moyen terme — IFS Ensemble (ECMWF Open Data)** : téléchargé en parallèle sur les miroirs officiels (`ecmwf`, `azure`, `aws`, `google`, 4 runs par jour à 00z, 06z, 12z et 18z). Les premières échéances alimentent le court terme mondial (`ifs_short_term.bin`), tandis que les 50 membres de l'ensemble servent à calculer les centiles **P10 / P50 / P90** et les probabilités de pluie de J+2 à J+8.
-- **Long terme Monde — AIFS-ENS (ECMWF)** : le modèle ensembliste IA à 50 membres, décodé en streaming échéance par échéance pour limiter l'empreinte mémoire. Pour chaque point GPS et chaque journée de J+8 à J+14, les membres pluvieux sont isolés et les membres secs sont regroupés via un clustering hiérarchique de Ward afin de dégager jusqu'à 3 scénarios probabilisés par jour.
+### Conteneur `themeteo-short:latest` (court terme)
+- **ARPEGE Europe 0,1° (Météo-France)** : pipeline déterministe **100 % C** (paquets Open Data SP1 + SP2 sur OVH S3), à haute efficacité mémoire et CPU.
+- **AROME 0,025° & PE-AROME (Météo-France)** : le socle physique haute résolution sur la France (température, humidité, pression, vent, rafales, nébulosité par étage, pluie, neige, grésil) provient des paquets Open Data SP1 (8 runs par jour, toutes les 3 h). Il est complété par 8 membres perturbés orthogonaux de l'ensemble **PE-AROME** via l'API WCS pour estimer la probabilité de pluie, ainsi que par un moteur spatio-temporel dédié au risque d'orage. Les heures passées (`-12 h` jusqu'à l'heure du run) sont reconstituées depuis une archive d'historique compressée en `zstd`, et la fin de la fenêtre de 72 h est complétée par IFS.
+- **IFS Short 0,1° / 0,25° (ECMWF Open Data)** : maillage variable 0,1° et downscale mondial 0,25° téléchargés en parallèle sur les miroirs officiels (`ecmwf`, `azure`, `aws`, `google`, 4 runs par jour à 00z, 06z, 12z et 18z).
+
+### Conteneur `themeteo-long:latest` (moyen et long terme)
+- **IFS Medium 0,1° (ECMWF Ensemble)** : les 50 membres de l'ensemble décodés en streaming C pour calculer les centiles **P10 / P50 / P90** et les probabilités de pluie de J+2 à J+8.
+- **AIFS-ENS (ECMWF)** : le modèle ensembliste IA à 50 membres, décodé en streaming échéance par échéance pour limiter l'empreinte mémoire. Pour chaque point GPS et chaque journée de J+8 à J+14, les membres pluvieux sont isolés et les membres secs sont regroupés via un clustering hiérarchique de Ward afin de dégager jusqu'à 3 scénarios probabilisés par jour.
 
 ## Architecture du dépôt
 
-Le dépôt est découpé par responsabilité afin de séparer le pipeline conteneurisé, le démon hôte, la construction d'images et les extensions matérielles optionnelles :
+Le dépôt est découpé par responsabilité afin de séparer le moteur de calcul conteneurisé, le démon hôte, la construction/installation d'images et les extensions matérielles optionnelles :
 
-- **[`core/`](core/)** : le moteur de calcul météo destiné à exécuter **1 parsage complet** (via [`core/run_full_parse.py`](core/run_full_parse.py) ou [`core/src/container_entrypoint.py`](core/src/container_entrypoint.py) en conteneur).
-  - Un orchestrateur DAG découplé (`core/src/pipeline_orchestrator.py`) qui sépare le téléchargement, le calcul et l'upload afin de ne jamais bloquer le CPU en attendant le réseau.
-  - Un travail 100 % en RAM (`tmpfs`, via `core/src/utils/ram_storage.py`) et un cœur C / **Numba JIT** (`core/c_core/`) avec sérialisation Protobuf projetée en mémoire (`mmap`).
+```text
+TheMeteo-BackendPipeline/
+├── install.py                  # Installeur principal (délègue à buildconfig/installer.py)
+├── uninstall.sh                # Ancien script global de désinstallation (legacy)
+├── buildconfig/                # Génération OCI, catalogue modèles & installeur hôte (100 % stdlib)
+│   ├── catalog.py              # Registre des modèles, presets (short/long/all), sizing & uploads
+│   ├── generator.py            # Génération Containerfile, manifeste, run_local.sh & Cloud Batch
+│   ├── installer.py            # Garde-fou prérequis, assistant interactif/scriptable & déploiement
+│   ├── cli.py                  # CLI de génération à la volée
+│   └── create_container.py     # Point d'entrée CLI pour bundles Podman/Docker & GCP Cloud Batch
+├── daemon/                     # Pilotage côté hôte (100 % stdlib Python)
+│   ├── host_daemon.py          # Orchestrateur hôte séquentiel (short -> long), verrous & ressources
+│   └── themeteoctl.py          # CLI unifiée installée en mode fixe
+├── core/                       # Moteur de calcul météo embarqué dans les conteneurs
+│   ├── c_core/                 # Bibliothèque C partagée (libthemeteo.so, OpenMP/SIMD, eccodes/libaec)
+│   ├── proto/themeteo.proto    # Contrat binaire Protobuf 3
+│   ├── .env.example            # Modèle d'environnement pour exécution hors conteneur
+│   ├── run_full_parse.py       # Exécution directe hors conteneur
+│   └── src/
+│       ├── container_entrypoint.py  # Entrypoint OCI (--info, --probe-only, synchro d'état S3/R2)
+│       ├── pipeline_orchestrator.py # Point d'entrée orchestrateur DAG
+│       ├── orchestrator/       # Découpage download / compute / upload / memory_guard / state
+│       ├── c_bridge/           # Interface Python ↔ libthemeteo.so (court & moyen terme)
+│       ├── ARPEGE/, AROME/, IFS/, AIFS/  # Pipelines de parsing & agrégation par modèle
+│       ├── download_scripts/   # Téléchargement Météo-France / OVH S3 / ECMWF multi-miroirs
+│       ├── upload_scripts/     # Upload multipart multi-cloud (R2, GCS HMAC, AWS S3, Azure, none)
+│       ├── watcher/            # Sondes amont (upstream_checker.py)
+│       ├── proto/              # Code généré Protobuf Python
+│       └── utils/              # tmpfs RAM, arrondis, historique court terme, nettoyage, maillage
+├── extensions/                 # Extensions optionnelles (mode fixe + systemd/cron uniquement)
+│   ├── frequencyconf/          # Service système root cpu-frequency.service (RAPL / RyzenAdj / pstate)
+│   ├── themeteo-rtcwake/       # Service utilisateur veille S3/S0ix & réveil RTC prédictif
+│   └── themeteo-telemetry/     # Agent télémétrie + Cloudflare Worker/D1 + dashboard Pages
+└── globe_web/                  # Visualiseur web 3D interactif (Three.js, NASA 8K, IFS temps réel)
+```
+
+- **[`core/`](core/)** : le moteur de calcul météo destiné à exécuter **1 parsage complet** (via [`core/src/container_entrypoint.py`](core/src/container_entrypoint.py) en conteneur ou [`core/run_full_parse.py`](core/run_full_parse.py) hors conteneur).
+  - Un orchestrateur DAG découplé (`core/src/pipeline_orchestrator.py` & `core/src/orchestrator/`) qui sépare le téléchargement, le calcul et l'upload afin de ne jamais bloquer le CPU en attendant le réseau.
+  - Un travail 100 % en RAM (`tmpfs`, via `core/src/utils/ram_storage.py`), un cœur C / **Numba JIT** (`core/c_core/`) avec sérialisation Protobuf projetée en mémoire (`mmap`), et la synchronisation d'état sans verrou par modèle sur S3/R2 pour les exécutions éphémères (ex. Google Cloud Batch).
 - **[`daemon/`](daemon/)** : le pilotage côté hôte (100 % bibliothèque standard Python).
-  - [`daemon/host_daemon.py`](daemon/host_daemon.py) : démon silencieux qui sonde Météo-France et ECMWF toutes les 5 minutes et enchaîne séquentiellement les conteneurs `short` → `long`.
-  - [`daemon/themeteoctl.py`](daemon/themeteoctl.py) : CLI unifiée installée en mode fixe (`info`, `status`, `logs`, `run`, `boost`/`power`, `update`, `uninstall`).
-- **[`buildconfig/`](buildconfig/)** : tout ce qui sert à générer les bundles OCI (`Containerfile`, manifestes), installer et configurer l'application (`catalog.py`, `generator.py`, `cli.py`, `installer.py`, `create_container.py`).
-- **[`extensions/`](extensions/)** : un dossier par extension optionnelle (installées uniquement en chemin fixe + exécution automatique).
+  - [`daemon/host_daemon.py`](daemon/host_daemon.py) : démon silencieux qui gère un verrou d'instance unique (`flock`) et `/tmp/themeteo_busy.lock` (compatible avec `themeteo-rtcwake` et `themeteo-telemetry`), sonde Météo-France et ECMWF toutes les 5 minutes pendant les fenêtres UTC, alloue **toute la machine locale** (CPU/RAM) dès la création des conteneurs (avec `short` toujours en `tmpfs` RAM et `long` en `tmpfs` RAM si ≥ 22 Go de RAM libre, sinon sur disque), applique la priorité d'ordonnancement selon le mode dédié/partagé (`nice 19`, `ionice idle`, `SCHED_IDLE`), et enchaîne séquentiellement `short` → `long`.
+  - [`daemon/themeteoctl.py`](daemon/themeteoctl.py) : CLI unifiée installée uniquement en mode fixe (`<install_dir>/themeteoctl` + lien `~/.local/bin/themeteoctl`).
+- **[`buildconfig/`](buildconfig/)** : la génération des bundles OCI (`Containerfile` multi-stage avec `uv`, `container_manifest.json`, `run_local.sh`, `cloud_batch_job.json`, `deploy_cloud_batch.sh`) et l'installeur hôte (`installer.py`).
+  - L'installeur embarque un **garde-fou de prérequis** exécuté dès le démarrage (avant les prompts et toute écriture) qui vérifie en une fois l'OS, Python, la stdlib, le moteur OCI, les outils système requis selon le mode/les extensions et la présence des fichiers sources du dépôt, ainsi qu'une **validation des clés d'upload** (présence, format, et test `HEAD` signé SigV4 pour R2/GCS/S3) avec choix de ressaisir, annuler ou passer en mode `none` (sans upload).
+  - Il supporte aussi la création de conteneurs/VMs à la volée via [`buildconfig/create_container.py`](buildconfig/create_container.py) (Podman/Docker en local et **Google Cloud Batch** avec état sur GCS).
+- **[`extensions/`](extensions/)** : trois modules optionnels activables uniquement en installation fixe avec planification automatique (`systemd` ou `cron`) :
   - [`extensions/frequencyconf/`](extensions/frequencyconf/) : service système (`cpu-frequency.service`) de régulation de puissance CPU (Intel RAPL / AMD RyzenAdj / pstate), piloté via `themeteoctl`.
   - [`extensions/themeteo-rtcwake/`](extensions/themeteo-rtcwake/) : service utilisateur (`themeteo-rtcwake.service`) de veille profonde (S3 / S0ix) et réveil matériel RTC, piloté via `themeteoctl`.
-  - [`extensions/themeteo-telemetry/`](extensions/themeteo-telemetry/) : service utilisateur (`themeteo-telemetry.service`) de télémétrie vers Cloudflare.
-- **[`install.py`](install.py)** et **[`uninstall.sh`](uninstall.sh)** : l'assistant d'installation interactif et l'ancien script global de désinstallation conservé pour nettoyer une ancienne configuration.
+  - [`extensions/themeteo-telemetry/`](extensions/themeteo-telemetry/) : service utilisateur (`themeteo-telemetry.service`) de télémétrie et commandes distantes vers Cloudflare Worker + D1 + Pages (réservé au fournisseur d'upload `cloudflare`).
+- **[`install.py`](install.py)** et **[`uninstall.sh`](uninstall.sh)** : l'assistant d'installation principal et l'ancien script global de désinstallation conservé pour nettoyer une ancienne configuration.
 - **[`globe_web/`](globe_web/)** : un visualiseur web 3D interactif (Three.js, shaders GLSL, cartes NASA 8K jour/nuit et données ECMWF IFS en temps réel). Voir le [README dédié](globe_web/README.md) pour plus de détails.
 
 ## Installation et utilisation
 
 ### Prérequis
-- Un système **Linux** avec **Podman** (recommandé) ou **Docker** (et `systemd` / `rtcwake` si vous activez la planification ou la mise en veille automatique)
-- Un environnement **Conda** nommé `weather` uniquement si vous lancez les scripts locaux hors conteneur
-- Au moins **24 Go de RAM** recommandés (les fichiers GRIB et les tampons de calcul résident en `tmpfs`)
+Le garde-fou intégré à [`install.py`](install.py) vérifie automatiquement ces éléments dès le lancement :
+- **Système** : **Linux / POSIX** (au moins **24 Go de RAM** recommandés ; les fichiers GRIB et tampons résident en `tmpfs`).
+- **Python hôte** : **Python ≥ 3.8** avec sa bibliothèque standard complète (notamment `fcntl`, `ssl`, `ctypes`, `urllib`) et `python3` dans `PATH`.
+- **Moteur OCI** : **Podman** (recommandé) ou **Docker**, accessible et fonctionnel (`--version` et `info`).
+- **Utilitaires système de base** : `bash`, `sh`, `id`, `mktemp`, `rm`, `ln`, `readlink`, `sed` (ainsi que `nice`, `ionice`, `chrt` en mode machine partagée).
+- **Selon le mode et les extensions** :
+  - `systemd` : `systemctl` (+ `loginctl` si `--enable-linger` est activé)
+  - `cron` : `crontab`
+  - `frequencyconf` : `sudo`, `install`, `systemctl`
+  - `themeteo-rtcwake` : `sudo`, `visudo`, `install`, `systemctl`, `rtcwake`, `pgrep`
+  - `themeteo-telemetry` : `sudo`, `visudo`, `install`, `ln`, `systemctl`, `journalctl`, `sh` et magasin de certificats CA TLS
+- **Outils recommandés** (non bloquants) : `git` (`themeteoctl update`), `tail` et `journalctl` (`themeteoctl logs`).
+
+> [!NOTE]
+> Les bibliothèques métier (`gcc`, `make`, `pkg-config`, `libeccodes-dev`, `libaec-dev`, `numpy`, `numba`, `scipy`, `eccodes`, `cfgrib`, `xarray`, `ecmwf-opendata`, `boto3`, `zstandard`, `protobuf`, etc.) sont installées automatiquement **à l'intérieur des conteneurs OCI** lors du build. Un environnement **Conda** nommé `weather` n'est nécessaire que pour exécuter les scripts locaux hors conteneur.
 
 ### Configuration
-En mode conteneurisé (recommandé), l'installeur interactif génère automatiquement `.env` (permissions `0600`) dans le dossier choisi.
+En mode conteneurisé (recommandé), l'installeur génère automatiquement `.env` en permissions `0600` dans le dossier choisi ainsi que `config.json` (sans aucun secret).
 Pour un usage direct hors conteneur, copiez le modèle d'environnement dans `core/` puis renseignez vos identifiants :
 
 ```bash
 cp core/.env.example core/.env
 ```
 
-Les variables principales à configurer sont :
-- **Cloudflare R2** : `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` et `R2_PUBLIC_DOMAIN` (ou les équivalents `GCS_*` HMAC, `AWS_*`, `AZURE_*` selon le fournisseur choisi)
-- **Météo-France (PE-AROME)** : `METEOFRANCE_API_KEY` (clé JWT issue du portail API Météo-France)
+Les fournisseurs d'upload supportés (`UPLOAD_PROVIDER`) sont :
+- **`cloudflare`** (défaut) : `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`, `R2_PUBLIC_DOMAIN`
+- **`gcp`** (GCS HMAC S3) : `GCS_HMAC_ACCESS_KEY_ID`, `GCS_HMAC_SECRET_ACCESS_KEY`, `GCS_BUCKET_NAME`, `GCS_ENDPOINT_URL`, `GCS_REGION`, `GCS_PUBLIC_DOMAIN`
+- **`aws`** (AWS S3) : `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_S3_BUCKET_NAME`, `AWS_DEFAULT_REGION`, `AWS_PUBLIC_DOMAIN`
+- **`azure`** (Azure Blob) : `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_CONTAINER_NAME`, `AZURE_PUBLIC_DOMAIN`
+- **`none`** : local uniquement (upload désactivé)
 
-### Installation et déploiement des services
-Un installeur interactif à la racine déploie les 2 conteneurs (`short` → `long`), le démon hôte, `themeteoctl` (en installation fixe) et les extensions optionnelles :
+Pour **Météo-France (PE-AROME WCS)** : `METEOFRANCE_API_KEY` (clé JWT issue du portail API Météo-France).
+
+### Installation et déploiement
+L'installeur interactif à la racine configure les 2 conteneurs (`short` → `long`), le démon hôte, `themeteoctl` (en installation fixe), la planification (`systemd --user`, `cron` ou `manual`) et les extensions optionnelles :
 
 ```bash
+# Assistant interactif (mode fixe ou portable)
 python3 install.py
+
+# Exemple scriptable non interactif
+python3 install.py --non-interactive --mode fixed --exec systemd --enable-linger \
+    --upload cloudflare --env-file core/.env --shared \
+    --extensions frequencyconf,themeteo-rtcwake
 ```
 
-Pour tout arrêter et désinstaller proprement :
+Deux modes d'installation sont proposés :
+- **`fixed`** : chemins absolus, installation de `themeteoctl` (+ lien `~/.local/bin/themeteoctl`), planification `systemd --user` / `cron` / `manual`, extensions optionnelles.
+- **`portable`** : dossier autonome à chemins relatifs, pilotage manuel uniquement via `./run.sh`.
+
+### Génération de conteneurs sur mesure (local ou Google Cloud Batch)
+Pour générer un bundle OCI personnalisé (un modèle précis, un preset `short` / `long` / `meteofrance` / `ecmwf` / `all`, ou un job **Google Cloud Batch** avec état sur GCS) :
 
 ```bash
+# Lister les modèles, presets et dimensionnements
+python3 buildconfig/create_container.py --list
+
+# Générer et construire un bundle personnalisé
+python3 buildconfig/create_container.py -m arpege,arome --arch portable
+```
+
+### Désinstallation
+```bash
 themeteoctl uninstall --with-extensions --purge
+# ou (mode portable) :
+./uninstall.sh --purge
 # ou (ancienne configuration) :
 ./uninstall.sh
 ```
 
-Pour lancer manuellement un cycle complet de téléchargement, parsing et upload à la demande :
-
-```bash
-themeteoctl run --force
-```
-
 ### Commandes utiles au quotidien (`themeteoctl`, installation fixe)
-- `themeteoctl status` : tableau de bord complet (service, conteneurs, runs météo, extensions présentes)
-- `themeteoctl info` : paramètres, ressources et extensions installées
-- `themeteoctl logs -f` : suivre les logs (`--source all|rtcwake|frequencyconf|telemetry`)
-- `themeteoctl boost [durée]` : débrider le CPU au maximum et interdire la mise en veille temporairement (`themeteoctl power restore` pour annuler)
-- `themeteoctl update` : mettre à jour depuis GitHub et reconstruire les conteneurs
+- `themeteoctl status [--json]` : tableau de bord complet (service, conteneurs, runs météo, extensions présentes)
+- `themeteoctl info [--json]` : paramètres, ressources effectives et extensions installées
+- `themeteoctl logs -f [--source all|systemd|rtcwake|frequencyconf|telemetry]` : suivre les journaux
+- `themeteoctl run --force [--only short|long] [--models arome|arpege,arome,...] [--no-upload]` : lancer manuellement un cycle complet, partiel ou ciblé sur un modèle
+- `themeteoctl probe [--only short|long] [--models arome|...]` : sonder l'amont pour vérifier la disponibilité de nouveaux runs
+- `themeteoctl boost [durée]` / `themeteoctl power set <W> [durée]` / `themeteoctl power restore` : piloter la puissance CPU et l'interdiction de veille (`frequencyconf`)
+- `themeteoctl telemetry push` : envoyer un snapshot immédiat vers Cloudflare (`themeteo-telemetry`)
+- `themeteoctl config show|get|set|env` : consulter et modifier `config.json` et `.env` (valeurs secrètes masquées)
+- `themeteoctl rebuild` : régénérer les bundles et reconstruire les images OCI
+- `themeteoctl update [--check]` : mettre à jour depuis GitHub (fast-forward) et reconstruire
 - `themeteoctl uninstall [--with-extensions] [--purge]` : désinstaller proprement
 
 ## Contrat binaire
