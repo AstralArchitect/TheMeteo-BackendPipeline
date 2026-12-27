@@ -1501,16 +1501,24 @@ def _download_single_step_aifs(
     tmp_path: str,
     max_retries: int = DEFAULT_MAX_RETRIES,
     controller: Optional[AdaptiveBandwidthController] = None,
-    abort_event: Optional[threading.Event] = None
+    abort_event: Optional[threading.Event] = None,
+    run_date: Optional[str] = None,
 ) -> Tuple[int, int, float]:
-    """Télécharge une échéance unique AIFS-ENS avec Range direct coalescé, bascule multi-miroirs complète et fallback 00z/12z."""
+    """Télécharge une échéance unique AIFS-ENS avec Range direct coalescé et bascule multi-miroirs.
+    Si run_date (YYYY-MM-DD ou YYYYMMDD) est fourni, seul ce run exact est accepté (aucun fallback vers la veille ou 00z/12z)."""
     # 1. Vérification du cache local existant (reprise sur incident)
     if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 50_000:
         return step, os.path.getsize(tmp_path), 0.01
 
     tmp_path_pl = tmp_path + ".pl"
     tmp_target = tmp_path + ".tmp"
-    base_run = 0 if run_time == 6 else (12 if run_time == 18 else None)
+    pinned_ymd: Optional[str] = run_date.replace("-", "").strip() if run_date else None
+    if pinned_ymd and (len(pinned_ymd) != 8 or not pinned_ymd.isdigit()):
+        raise ValueError(f"Format run_date AIFS invalide : {run_date!r} (attendu YYYY-MM-DD ou YYYYMMDD)")
+    pinned_date_iso: Optional[str] = (
+        f"{pinned_ymd[:4]}-{pinned_ymd[4:6]}-{pinned_ymd[6:8]}" if pinned_ymd else None
+    )
+    base_run = None if pinned_ymd else (0 if run_time == 6 else (12 if run_time == 18 else None))
 
     n_mirrors = len(ECMWF_MIRRORS)
     effective_retries = max(int(max_retries), n_mirrors)
@@ -1524,7 +1532,10 @@ def _download_single_step_aifs(
         local_retry_after: int
     ):
         if curr_source in DIRECT_MIRROR_BASES:
-            ymd = _resolve_run_ymd("aifs-ens", eff_run, "enfo", eff_step, preferred_mirrors=[curr_source])
+            if pinned_ymd is not None:
+                ymd = pinned_ymd
+            else:
+                ymd = _resolve_run_ymd("aifs-ens", eff_run, "enfo", eff_step, preferred_mirrors=[curr_source])
             if ymd is None:
                 if base_run is not None and eff_run == run_time:
                     raise RuntimeError(f"404 Not Found: AIFS absent sur le cycle {eff_run:02d}z")
@@ -1551,14 +1562,16 @@ def _download_single_step_aifs(
             retry_after=local_retry_after,
             use_server_retry_after=False
         )
+        retrieve_kwargs: Dict[str, Any] = {"time": eff_run, "step": eff_step}
+        if pinned_date_iso is not None:
+            retrieve_kwargs["date"] = pinned_date_iso
         _client_retrieve_chunked(
             client,
             curr_source,
             tmp_target,
             sfc_params,
             "pf",
-            time=eff_run,
-            step=eff_step
+            **retrieve_kwargs
         )
 
     attempt = 0
@@ -1582,8 +1595,7 @@ def _download_single_step_aifs(
                 try:
                     _fetch_aifs_from_mirror(curr_source, run_time, step, local_retries, local_retry_after)
                 except Exception as e_primary:
-                    # Si AIFS n'est pas produit pour 06z/18z (HTTP 404), récupération automatique sur le run 00z/12z (+6h).
-                    # Si l'erreur est une indisponibilité serveur (503/timeout), on bascule d'abord sur un autre miroir.
+                    # Fallback 00z/12z uniquement si aucune date ECMWF précise n'a été figée.
                     err_primary_str = str(e_primary).lower()
                     is_not_found = ("404" in err_primary_str) or ("not found" in err_primary_str)
                     if base_run is not None and is_not_found:
@@ -1648,7 +1660,8 @@ def download_aifs_worker(
     source: str = "ecmwf",
     threads: int = 10,
     debug: bool = False,
-    coordinator: Optional[Any] = None
+    coordinator: Optional[Any] = None,
+    run_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Worker function for downloading AIFS-ENS data (long term) with step-level concurrency."""
     logger = logging.getLogger("aifs_downloader")
@@ -1688,10 +1701,11 @@ def download_aifs_worker(
         reuse_calibration=True,
         logger=logger
     )
+    date_tag = f"{run_date} " if run_date else ""
     logger.info(
         f"[AIFS-ENS] Téléchargement (auto-scale 2..{controller.max_threads} threads, "
         f"striping: {FAST_STRIPED_MIRRORS}, {n_steps} échéances [H+{min_aifs_step:03d}h..H+360h], "
-        f"run: {run_time:02d}z, cible: {dest_desc})..."
+        f"run: {date_tag}{run_time:02d}z, cible: {dest_desc})..."
     )
     
     step_files = {}
@@ -1727,7 +1741,8 @@ def download_aifs_worker(
                             os.path.join(tmp_dir, f"step_{s:03d}.grib"),
                             DEFAULT_MAX_RETRIES,
                             controller,
-                            abort_event
+                            abort_event,
+                            run_date,
                         )
                         pending_futures[fut] = (s, max(1, len(pending_futures) + 1), time.time())
                         target_threads = controller.current_threads
@@ -1806,7 +1821,8 @@ def download_aifs_worker(
                             os.path.join(tmp_dir, f"step_{s:03d}.grib"),
                             DEFAULT_MAX_RETRIES,
                             controller,
-                            abort_event
+                            abort_event,
+                            run_date,
                         )
                         pending_futures[fut] = (s, max(1, len(pending_futures) + 1), time.time())
                         target_threads = controller.current_threads
@@ -1930,17 +1946,16 @@ def detect_latest_complete_ifs_run(
     start_ts = time.time()
     now_utc = datetime.now(timezone.utc)
 
-    # 1. 4 derniers runs synoptiques en ignorant ceux initialisés il y a moins de 5h00
-    #    (ECMWF publie 06z/18z à H+6h27 et 00z/12z à H+7h34)
+    # 1. 6 derniers runs synoptiques non futurs (la seule source de vérité est la réponse ECMWF)
     candidate_runs = []
-    for d_offset in [0, 1]:
+    for d_offset in [0, 1, 2]:
         d = now_utc - timedelta(days=d_offset)
         for h in [18, 12, 6, 0]:
             candidate_dt = datetime(d.year, d.month, d.day, h, 0, 0, tzinfo=timezone.utc)
-            if (now_utc - candidate_dt).total_seconds() >= 5 * 3600:
+            if candidate_dt <= now_utc:
                 candidate_runs.append((h, d.strftime("%Y-%m-%d")))
 
-    candidate_runs = candidate_runs[:4]
+    candidate_runs = candidate_runs[:6]
 
     head_mirror_urls = {
         "aws": lambda ymd, h, fn: f"https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/{ymd}/{h:02d}z/ifs/0p25/enfo/{fn}",
@@ -2080,39 +2095,18 @@ def detect_latest_complete_ifs_run(
         session.close()
         socket.setdefaulttimeout(old_socket_timeout)
 
-    if not fallback_to_schedule:
-        if logger:
-            logger.debug(f"Aucun run ECMWF validé sur les miroirs dans la fenêtre de {max_total_sec}s.")
-        return None, None
-
-    # Fallback horloge si explicitement autorisé (ex: mode CLI interactif forcé)
-    utc_hm = (now_utc.hour, now_utc.minute)
-    if utc_hm >= (19, 38):
-        run_h = 12
-        run_d = now_utc.strftime("%Y-%m-%d")
-    elif utc_hm >= (12, 32):
-        run_h = 6
-        run_d = now_utc.strftime("%Y-%m-%d")
-    elif utc_hm >= (7, 38):
-        run_h = 0
-        run_d = now_utc.strftime("%Y-%m-%d")
-    elif utc_hm >= (0, 32):
-        run_h = 18
-        run_d = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
-    else:
-        run_h = 12
-        run_d = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
-
     if logger:
-        logger.info(f"Horloge UTC : {now_utc.strftime('%Y-%m-%d %H:%M')}Z | Run ECMWF par défaut : {run_h:02d}z ({run_d})")
-
-    return run_h, run_d
+        logger.debug(
+            f"Aucun run ECMWF validé sur les miroirs dans la fenêtre de {max_total_sec}s "
+            f"(fallback_to_schedule={fallback_to_schedule} ignoré : ECMWF fait seule foi)."
+        )
+    return None, None
 
 
 def main():
     parser = argparse.ArgumentParser(description="Download ECMWF Open Data (IFS & AIFS-ENS) concurrently for TheMeteo.")
     parser.add_argument("--output-dir", type=str, default="data", help="Directory to save GRIB files (default: data).")
-    parser.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18], help="Model run time in UTC (0, 6, 12, 18). Si omis, sélectionne automatiquement le dernier run complet (00z ou 12z).")
+    parser.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18], help="Model run time in UTC (0, 6, 12, 18). Si omis, sélectionne automatiquement le dernier run complet confirmé par ECMWF.")
     parser.add_argument("--source", type=str, default="ecmwf", choices=["azure", "aws", "google", "ecmwf"],
                         help="Source / Miroir cloud (défaut : 'ecmwf' - Data Center Bologne).")
     parser.add_argument("--threads", type=int, default=10, help="Nombre de threads parallèles par modèle (défaut : 10).")
@@ -2130,14 +2124,18 @@ def main():
         os.makedirs(args.output_dir, exist_ok=True)
 
         eff_run_time = args.time
+        run_date_str = None
         if eff_run_time is None:
             eff_run_time, run_date_str = detect_latest_complete_ifs_run(source=args.source, logger=logger)
+            if eff_run_time is None:
+                logger.error("Aucun run ECMWF complet confirmé sur les miroirs. Arrêt sans fallback horloge.")
+                sys.exit(1)
         
         tasks = []
         if not args.no_ifs:
-            tasks.append(("ifs", download_ifs_worker))
+            tasks.append(("ifs", download_ifs_worker, (args.output_dir, eff_run_time, args.source, args.threads, args.debug), {}))
         if not args.no_aifs:
-            tasks.append(("aifs", download_aifs_worker))
+            tasks.append(("aifs", download_aifs_worker, (args.output_dir, eff_run_time, args.source, args.threads, args.debug), {"run_date": run_date_str}))
 
         if not tasks:
             logger.warning("Both IFS and AIFS downloads disabled by arguments. Nothing to do.")
@@ -2151,8 +2149,8 @@ def main():
         # Parallel execution of IFS and AIFS downloads
         with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
             future_to_model = {
-                executor.submit(func, args.output_dir, eff_run_time, args.source, args.threads, args.debug): model_name
-                for model_name, func in tasks
+                executor.submit(func, *f_args, **f_kwargs): model_name
+                for model_name, func, f_args, f_kwargs in tasks
             }
 
             for future in as_completed(future_to_model):

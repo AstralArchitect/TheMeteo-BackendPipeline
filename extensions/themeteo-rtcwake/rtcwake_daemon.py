@@ -51,22 +51,23 @@ logging.basicConfig(
 logger = logging.getLogger("themeteo_rtcwake")
 
 # Horaires opérationnels (heure_run_utc, délai_moyen_disponibilité_heures)
+# Calibrés d'après la télémétrie D1 (themeteo-telemetry-db, 16-26 déc. 2026)
 AROME_SCHEDULE = [
-    (0, 3.75),   # 00z -> disponible vers 03h45 UTC
-    (3, 3.75),   # 03z -> disponible vers 06h45 UTC
-    (6, 3.75),   # 06z -> disponible vers 09h45 UTC
-    (9, 3.75),   # 09z -> disponible vers 12h45 UTC
-    (12, 3.75),  # 12z -> disponible vers 15h45 UTC
-    (15, 3.75),  # 15z -> disponible vers 18h45 UTC
-    (18, 3.75),  # 18z -> disponible vers 21h45 UTC
-    (21, 3.75),  # 21z -> disponible vers 00h45 UTC
+    (0, 3 + 0 / 60),    # 00z -> disponible vers 03h00 UTC (observé 02:57..03:40, méd. 03:09)
+    (3, 3 + 0 / 60),    # 03z -> disponible vers 06h00 UTC (observé 05:45..06:44)
+    (6, 6 + 30 / 60),   # 06z -> disponible vers 12h30 UTC (observé 11:33..12:40, 12:34..12:40 depuis 22/12)
+    (9, 4 + 35 / 60),   # 09z -> disponible vers 13h35 UTC (observé 13:21..13:44, méd. 13:37)
+    (12, 6 + 20 / 60),  # 12z -> disponible vers 18h20 UTC (bimodal 16:32..16:44 ou 17:30..18:29, majorité ~18:20 depuis 21/12)
+    (15, 3 + 55 / 60),  # 15z -> disponible vers 18h55 UTC (observé 18:51..19:02, méd. 18:59)
+    (18, 6 + 30 / 60),  # 18z -> disponible vers 00h30 UTC (observé 23:04..00:42, 00:34..00:42 depuis 20/12)
+    (21, 4 + 35 / 60),  # 21z -> disponible vers 01h35 UTC (observé 01:21..01:37, pics jusqu'à 02:55)
 ]
 
 AIFS_SCHEDULE = [
-    (0, 7 + 45 / 60),   # 00z -> fin diffusion 07h40 UTC, disponible vers 07h45 UTC
-    (6, 7 + 45 / 60),   # 06z -> fin diffusion 13h40 UTC, disponible vers 13h45 UTC
-    (12, 7 + 45 / 60),  # 12z -> fin diffusion 19h40 UTC, disponible vers 19h45 UTC
-    (18, 7 + 45 / 60),  # 18z -> fin diffusion 01h40 UTC, disponible vers 01h45 UTC
+    (0, 6 + 40 / 60),   # 00z -> disponible vers 06h40 UTC (déjà prêt à 06:36..06:44)
+    (6, 7 + 40 / 60),   # 06z -> disponible vers 13h40 UTC (observé 13:28..14:03, méd. 13:40)
+    (12, 6 + 25 / 60),  # 12z -> disponible vers 18h25 UTC (déjà prêt à 18:24..18:44, groupé avec AROME 12z)
+    (18, 6 + 30 / 60),  # 18z -> disponible vers 00h30 UTC (déjà prêt à 00:00..00:44, groupé avec AROME 18z)
 ]
 ECMWF_SCHEDULE = AIFS_SCHEDULE
 

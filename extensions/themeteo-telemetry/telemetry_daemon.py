@@ -50,8 +50,23 @@ MAX_HEARTBEAT_SEC = 600
 MAX_OUTBOX_ITEMS = 30
 MAX_RUNS_PER_PUSH = 10
 
-AROME_SCHEDULE = [(h, 3.75) for h in (0, 3, 6, 9, 12, 15, 18, 21)]
-AIFS_SCHEDULE = [(h, 7 + 45 / 60) for h in (0, 6, 12, 18)]
+# Calibrés d'après la télémétrie D1 (themeteo-telemetry-db, 16-26 déc. 2026)
+AROME_SCHEDULE = [
+    (0, 3 + 0 / 60),    # 00z -> ~03h00 UTC
+    (3, 3 + 0 / 60),    # 03z -> ~06h00 UTC
+    (6, 6 + 30 / 60),   # 06z -> ~12h30 UTC
+    (9, 4 + 35 / 60),   # 09z -> ~13h35 UTC
+    (12, 6 + 20 / 60),  # 12z -> ~18h20 UTC
+    (15, 3 + 55 / 60),  # 15z -> ~18h55 UTC
+    (18, 6 + 30 / 60),  # 18z -> ~00h30 UTC
+    (21, 4 + 35 / 60),  # 21z -> ~01h35 UTC
+]
+AIFS_SCHEDULE = [
+    (0, 6 + 40 / 60),   # 00z -> ~06h40 UTC
+    (6, 7 + 40 / 60),   # 06z -> ~13h40 UTC
+    (12, 6 + 25 / 60),  # 12z -> ~18h25 UTC
+    (18, 6 + 30 / 60),  # 18z -> ~00h30 UTC
+]
 ECMWF_0P1_SHORT_SCHEDULE = [
     (0, 9 + 45 / 60),
     (6, 9 + 10 / 60),

@@ -67,16 +67,9 @@ def resolve_aifs_run(
     latest_ifs_med_runtime: Optional[str] = None,
     logger: Optional[logging.Logger] = None,
 ) -> Tuple[Optional[int], Optional[str]]:
-    """Résout l'échéance cible ECMWF AIFS sous forme (eff_time, eff_date)."""
-    from src.download_scripts.download_ifs import detect_latest_complete_ifs_run
-    from src.watcher.upstream_checker import parse_run_datetime
-
-    if latest_ifs_med_runtime and cfg.ifs_run_time is None and cfg.run_time is None:
-        try:
-            med_dt = datetime.fromisoformat(latest_ifs_med_runtime.replace("Z", "+00:00"))
-            return med_dt.hour, med_dt.strftime("%Y-%m-%d")
-        except Exception:
-            pass
+    """Résout le run ECMWF AIFS uniquement à partir de ce que renvoie ECMWF (ou d'un --aifs-time explicite)."""
+    from src.download_scripts.download_ifs import _resolve_run_ymd
+    from src.watcher.upstream_checker import check_aifs_upstream, parse_run_datetime
 
     raw_val = cfg.ifs_run_time if cfg.ifs_run_time is not None else cfg.run_time
     eff_time: Optional[int] = None
@@ -95,27 +88,27 @@ def resolve_aifs_run(
             cleaned = raw_str.lower().rstrip("z")
             if cleaned.isdigit():
                 eff_time = int(cleaned) % 24
-                now_utc = datetime.now(timezone.utc)
-                cand_dt = now_utc.replace(hour=eff_time, minute=0, second=0, microsecond=0)
-                if cand_dt > now_utc:
-                    cand_dt -= timedelta(days=1)
-                eff_date = cand_dt.strftime("%Y-%m-%d")
+                ymd = _resolve_run_ymd(
+                    "aifs-ens",
+                    eff_time,
+                    "enfo",
+                    360,
+                    preferred_mirrors=[cfg.source],
+                )
+                if ymd:
+                    eff_date = f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}"
+        return (eff_time, eff_date) if (eff_time is not None and eff_date) else (None, None)
 
-    if eff_time is None:
-        eff_time, eff_date = detect_latest_complete_ifs_run(
-            source=cfg.source,
-            logger=logger,
-            fallback_to_schedule=True,
-        )
-
-    if eff_time is not None and not eff_date:
-        now_utc = datetime.now(timezone.utc)
-        cand_dt = now_utc.replace(hour=eff_time, minute=0, second=0, microsecond=0)
-        if cand_dt > now_utc:
-            cand_dt -= timedelta(days=1)
-        eff_date = cand_dt.strftime("%Y-%m-%d")
-
-    return eff_time, eff_date
+    aifs_iso, aifs_msg = check_aifs_upstream()
+    if logger:
+        logger.debug(aifs_msg)
+    if not aifs_iso:
+        return None, None
+    dt = parse_run_datetime(aifs_iso)
+    if dt is None:
+        return None, None
+    dt_utc = dt.astimezone(timezone.utc)
+    return dt_utc.hour, dt_utc.strftime("%Y-%m-%d")
 
 
 def download_ifs_short_0p1(
@@ -261,7 +254,7 @@ def stream_download_and_parse_aifs(
     from src.watcher.upstream_checker import is_strictly_newer_run
 
     eff_time, eff_date = resolve_aifs_run(cfg, latest_ifs_med_runtime=latest_ifs_med_runtime, logger=logger)
-    if eff_time is None:
+    if eff_time is None or not eff_date:
         return AifsStreamResult(
             skipped=True,
             skip_reason="Aucun run AIFS complet confirmé disponible sur les serveurs ECMWF (en attente). Skip.",
@@ -273,7 +266,7 @@ def stream_download_and_parse_aifs(
         not cfg.force
         and latest_aifs_local
         and not is_strictly_newer_run(detected_aifs_iso, latest_aifs_local)
-        and cfg.no_ifs_medium_0p1
+        and latest_ifs_med_runtime is None
     ):
         return AifsStreamResult(
             skipped=True,
@@ -282,7 +275,7 @@ def stream_download_and_parse_aifs(
 
     t0 = time.time()
     print("\n" + "=" * 70, flush=True)
-    print("⚡ [ECMWF] Téléchargement & Parsing Streaming AIFS Standalone (Zéro .npy, 2858 o/pt)...", flush=True)
+    print(f"⚡ [ECMWF] Téléchargement & Parsing Streaming AIFS Standalone ({detected_aifs_iso}, zéro .npy, 2858 o/pt)...", flush=True)
     print("=" * 70, flush=True)
 
     aifs_target_dir = str(get_ram_base_dir())
@@ -326,6 +319,7 @@ def stream_download_and_parse_aifs(
             threads=cfg.threads,
             debug=cfg.debug,
             coordinator=aifs_coordinator,
+            run_date=eff_date,
         )
         if stop_event.is_set() and not parser_error:
             return AifsStreamResult(skipped=True, skip_reason="Arrêt demandé.")

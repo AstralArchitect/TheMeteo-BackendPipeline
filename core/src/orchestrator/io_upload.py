@@ -42,11 +42,22 @@ def _upload_and_finalize(
             raise RuntimeError(f"Échec du téléversement {error_label} vers Cloudflare R2.")
 
     if state_updates:
+        from src.watcher.upstream_checker import is_strictly_newer_run
+
+        current_state = state.get()
+        filtered_updates: Dict[str, Any] = {}
+        for key, val in state_updates.items():
+            if key.endswith("_latest_run"):
+                cur_val = current_state.get(key)
+                if cur_val and not is_strictly_newer_run(val, cur_val):
+                    continue
+            filtered_updates[key] = val
+
         full_updates: Dict[str, Any] = {
             "last_success_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "last_status": "SUCCESS",
         }
-        full_updates.update(state_updates)
+        full_updates.update(filtered_updates)
         state.update(full_updates)
 
     if not cfg.keep_bin:

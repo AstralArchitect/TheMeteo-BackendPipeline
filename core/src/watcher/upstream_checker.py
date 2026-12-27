@@ -22,15 +22,16 @@ DATA_GOUV_DATASET_URL = "https://www.data.gouv.fr/api/1/datasets/paquets-arome-r
 
 # Horaires opérationnels de publication des modèles (en UTC)
 # Format : (heure_run, délai_moyen_disponibilité_heures)
+# Calibrés d'après la télémétrie D1 (themeteo-telemetry-db, 16-26 déc. 2026)
 AROME_SCHEDULE = [
-    (0, 3.75),   # 00z -> disponible vers 03h45 UTC
-    (3, 3.75),   # 03z -> disponible vers 06h45 UTC
-    (6, 3.75),   # 06z -> disponible vers 09h45 UTC
-    (9, 3.75),   # 09z -> disponible vers 12h45 UTC
-    (12, 3.75),  # 12z -> disponible vers 15h45 UTC
-    (15, 3.75),  # 15z -> disponible vers 18h45 UTC
-    (18, 3.75),  # 18z -> disponible vers 21h45 UTC
-    (21, 3.75),  # 21z -> disponible vers 00h45 UTC
+    (0, 3 + 0 / 60),    # 00z -> disponible vers 03h00 UTC (observé 02:57..03:40, méd. 03:09)
+    (3, 3 + 0 / 60),    # 03z -> disponible vers 06h00 UTC (observé 05:45..06:44)
+    (6, 6 + 30 / 60),   # 06z -> disponible vers 12h30 UTC (observé 11:33..12:40, 12:34..12:40 depuis 22/12)
+    (9, 4 + 35 / 60),   # 09z -> disponible vers 13h35 UTC (observé 13:21..13:44, méd. 13:37)
+    (12, 6 + 20 / 60),  # 12z -> disponible vers 18h20 UTC (bimodal 16:32..16:44 ou 17:30..18:29, majorité ~18:20 depuis 21/12)
+    (15, 3 + 55 / 60),  # 15z -> disponible vers 18h55 UTC (observé 18:51..19:02, méd. 18:59)
+    (18, 6 + 30 / 60),  # 18z -> disponible vers 00h30 UTC (observé 23:04..00:42, 00:34..00:42 depuis 20/12)
+    (21, 4 + 35 / 60),  # 21z -> disponible vers 01h35 UTC (observé 01:21..01:37, pics jusqu'à 02:55)
 ]
 
 ARPEGE_SCHEDULE = [
@@ -41,10 +42,10 @@ ARPEGE_SCHEDULE = [
 ]
 
 AIFS_SCHEDULE = [
-    (0, 7 + 45 / 60),   # 00z -> fin diffusion 07h40 UTC, disponible vers 07h45 UTC
-    (6, 7 + 45 / 60),   # 06z -> fin diffusion 13h40 UTC, disponible vers 13h45 UTC
-    (12, 7 + 45 / 60),  # 12z -> fin diffusion 19h40 UTC, disponible vers 19h45 UTC
-    (18, 7 + 45 / 60),  # 18z -> fin diffusion 01h40 UTC, disponible vers 01h45 UTC
+    (0, 6 + 40 / 60),   # 00z -> disponible vers 06h40 UTC (déjà prêt à 06:36..06:44)
+    (6, 7 + 40 / 60),   # 06z -> disponible vers 13h40 UTC (observé 13:28..14:03, méd. 13:40)
+    (12, 6 + 25 / 60),  # 12z -> disponible vers 18h25 UTC (déjà prêt à 18:24..18:44, groupé avec AROME 12z)
+    (18, 6 + 30 / 60),  # 18z -> disponible vers 00h30 UTC (déjà prêt à 00:00..00:44, groupé avec AROME 18z)
 ]
 ECMWF_SCHEDULE = AIFS_SCHEDULE
 
@@ -239,10 +240,10 @@ def check_ecmwf_upstream(timeout: float = 18.0) -> Tuple[Optional[str], Optional
         return None, None, f"Sonde ECMWF en attente ou indisponible ({e})"
 
 
-def check_aifs_upstream(timeout: float = 15.0) -> Tuple[Optional[str], str]:
+def check_aifs_upstream(timeout: float = 20.0) -> Tuple[Optional[str], str]:
     """
     Sonde ECMWF Open Data (AIFS-ENS 0.25°) par requetes HEAD legeres pour detecter
-    le dernier run complet (step 360h) disponible.
+    le dernier run complet (step initial + step 360h) disponible.
     """
     session = requests.Session()
     now_utc = datetime.now(timezone.utc)
@@ -250,6 +251,7 @@ def check_aifs_upstream(timeout: float = 15.0) -> Tuple[Optional[str], str]:
     mirrors = (
         "https://data.ecmwf.int/forecasts",
         "https://storage.googleapis.com/ecmwf-open-data",
+        "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
     )
 
     for day_offset in range(0, 3):
@@ -262,11 +264,16 @@ def check_aifs_upstream(timeout: float = 15.0) -> Tuple[Optional[str], str]:
             if cand_dt > now_utc:
                 continue
             run_iso = cand_dt.strftime("%Y-%m-%dT%H:00:00Z")
+            min_step = max(0, 180 - rt)
             for base in mirrors:
                 if time.monotonic() - t_start > timeout:
                     break
                 u_end = f"{base}/{ymd}/{rt:02d}z/aifs-ens/0p25/enfo/{ymd}{rt:02d}0000-360h-enfo-pf.index"
-                if _probe_head_with_retries(session, u_end, max_retries=1, timeout=3.5) == 200:
+                u_start = f"{base}/{ymd}/{rt:02d}z/aifs-ens/0p25/enfo/{ymd}{rt:02d}0000-{min_step}h-enfo-pf.index"
+                if (
+                    _probe_head_with_retries(session, u_end, max_retries=1, timeout=3.5) == 200
+                    and _probe_head_with_retries(session, u_start, max_retries=1, timeout=3.5) == 200
+                ):
                     return run_iso, f"ECMWF AIFS {rt:02d}z ({ymd}) disponible"
 
     return None, "Sonde AIFS : aucun run complet confirme (en attente)"
