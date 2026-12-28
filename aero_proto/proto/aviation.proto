@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package themeteo.aviation;
+
+option java_package = "fr.matthstudio.themeteo.aviation.proto";
+option java_multiple_files = true;
+option java_outer_classname = "TheMeteoAviationProto";
+
+// =============================================================================
+// 1. SYNTHESE AVIATION SURFACE & DIAGNOSTICS (arome_aviation_sfc.bin)
+//    Calculee sur les 25 niveaux natifs HP1/HP2 avant sous-echantillonnage.
+//    Taille strictement fixe = acces HTTP Range O(1) garanti.
+//    Tous les champs scalaires sont encapsules dans `bytes` afin que proto3
+//    n'omette jamais les valeurs nulles (ex: longitude == 0.0 a Greenwich).
+// =============================================================================
+
+message AviationSurfacePointPayload {
+    // Header fixe (16 octets little-endian, format '<ffIHBB') :
+    //  [0..3]   float32  latitude (°N)
+    //  [4..7]   float32  longitude (°E)
+    //  [8..11]  uint32   run_timestamp_utc (secondes Unix du run)
+    //  [12..13] uint16   model_orog_m (altitude du relief modele SP2, m AMSL, 65535=NaN)
+    //  [14]     uint8    first_step_hour (ex: 1 pour H+01..H+48)
+    //  [15]     uint8    flags :
+    //                      bit0: 0=AROME 0.025°, 1=ARPEGE 0.1°
+    //                      bit1: has_sp2_blh
+    //                      bit2: has_hp2
+    //                      bit3: has_ip_upper
+    //                      bit4: has_runway_precip_hist
+    bytes header = 1;
+
+    // Etat piste en herbe : cumuls glissants avant l'heure du run (6 octets, '<eee') :
+    //  [0..1] float16  rain_prev_24h_mm (NaN si indisponible)
+    //  [2..3] float16  rain_prev_48h_mm (NaN si indisponible)
+    //  [4..5] float16  rain_prev_72h_mm (NaN si indisponible)
+    bytes runway_precip_history = 2;
+
+    // Serie horaire brute sur n_hours (ex: 48 h * 38 octets = 1 824 octets LE).
+    // Taille wire totale pour n_hours=48 : 18 + 8 + 3 + 1824 = 1 853 octets stricts.
+    // Disposition d'un pas horaire (38 octets LE) :
+    //   0..1   uint16  ceiling_bkn_low_m    (borne basse fourchette BKN/OVC AGL, 65535=aucun)
+    //   2..3   uint16  ceiling_bkn_high_m   (borne haute fourchette BKN/OVC AGL, 65535=aucun)
+    //   4..5   uint16  ceiling_bkn_top_m    (sommet estime couche plafond AGL, 65535=aucun)
+    //   6..7   uint16  sct_base_m           (base SCT 3-4 octas sous le plafond AGL, 65535=aucun)
+    //   8..9   uint16  layer2_base_m        (base 2e couche nuageuse apres trouee AGL, 65535=aucune)
+    //  10      uint8   cloud_meta           (bits 0..3: octas cumul max sous 3 km [0..8];
+    //                                        bit4: gradient vertical mou / incertain;
+    //                                        bit5: couche fine faible clwc < 0.015 g/kg;
+    //                                        bit6: plafond issu overlap multi-couches;
+    //                                        bit7: brouillard 10 m AGL cc[0] >= 50%)
+    //  11      uint8   layer2_octas         (0..8, 255=aucune)
+    //  12..13  uint16  blh_m                (hauteur de couche limite SP2, m AGL, 65535=NaN)
+    //  14      uint8   cape_q               (CAPE SP2 : 0.1 * q^2 J/kg -> 0..6451, 255=NaN)
+    //  15..16  uint16  iso0_m               (altitude iso 0 °C AMSL m, 0=gel au sol, 65535=NaN)
+    //  17..18  uint16  qnh_dhpa             (P mer en 0.1 hPa : 8500..11050, 65535=NaN)
+    //  19      uint8   vis_est_code         (classe estimee 0..8 : 100,200,400,800,1500,3000,5000,8000,10000+ m, 255=NaN)
+    //  20..21  uint16  icing_base_m         (base givrage cellule AGL, 65535=aucun)
+    //  22..23  uint16  icing_top_m          (sommet givrage cellule AGL, 65535=aucun)
+    //  24      uint8   hazard_flags         (bits 0..1: severite givrage max [0..3];
+    //                                        bits 2..3: severite turbulence TKE max [0..3];
+    //                                        bits 4..5: cisaillement 10m->500m [0..3];
+    //                                        bit6: inversion thermique positive / risque FZRA;
+    //                                        bit7: virga detectee)
+    //  25      uint8   wind_500m_kt         (vitesse a 500 m AGL en kt, 0..254, 255=NaN)
+    //  26      uint8   wind_500m_dir_2deg   (direction / 2 : 0..179 -> 0..358°, 255=NaN)
+    //  27      int8    t_2m_0p5c            (pas 0.5 °C, -128=NaN)
+    //  28      int8    td_2m_0p5c           (point de rosee SP2, pas 0.5 °C, -128=NaN)
+    //  29      uint8   sfc_wind_kt_0p5      (vent 10 m en 0.5 kt : 0..127 kt, 255=NaN)
+    //  30      uint8   sfc_gust_kt_0p5      (rafales 10 m en 0.5 kt : 0..127 kt, 255=NaN)
+    //  31      uint8   sfc_dir_2deg         (direction vent 10 m / 2, 255=NaN)
+    //  32      uint8   precip_q             (pluie horaire : 0.02 * q^2 mm/h -> 0..129, 255=NaN)
+    //  33      uint8   snow_graupel_4b4b    (bits 0..3: classe neige 0..15; bits 4..7: classe graupel 0..15)
+    //  34      uint8   storm_prob_pct       (probabilite / score orage 0..100%, 255=NaN)
+    //  35      uint8   lcc_pct              (nebulosite basse SP2 0..100%, 255=NaN)
+    //  36      uint8   mcc_pct              (nebulosite moyenne SP2 0..100%, 255=NaN)
+    //  37      uint8   hcc_pct              (nebulosite haute SP2 0..100%, 255=NaN)
+    bytes hourly_sfc = 3;
+}
+
+
+// =============================================================================
+// 2. PROFIL VERTICAL 3D (arome_aviation_prof.bin)
+//    Sert a la coupe verticale (GRAMET), au vent/T° par niveau, givrage & TKE 3D.
+//    Les niveaux exacts et echelles de vent sont declares dans *_metadata.json.
+// =============================================================================
+
+message AviationProfilePointPayload {
+    // Meme header fixe 16 octets que AviationSurfacePointPayload.
+    bytes header = 1;
+
+    // Cube aplati [n_hours][n_levels][8 octets] en ordre time-major.
+    // Taille wire totale pour n_hours=48, n_levels=15 : 18 + 3 + 5760 = 5 781 octets stricts.
+    // Disposition d'un niveau (8 octets) :
+    //  0  int8   u_kt        (composante U en kt : echelle par niveau dans metadata, -128=NaN)
+    //  1  int8   v_kt        (composante V en kt : echelle par niveau dans metadata, -128=NaN)
+    //  2  int8   t_0p5c      (temperature pas 0.5 °C, -128=NaN)
+    //  3  uint8  rh_pct      (humidite relative 0..100%, 255=NaN)
+    //  4  uint8  cc_pct      (fraction nuageuse 0..100%, 255=NaN)
+    //  5  uint8  clwc_q      (eau liquide nuageuse : 0.0001 * q^2 g/kg -> 0..6.45, 255=NaN)
+    //  6  uint8  tke_q       (turbulence TKE : 0.0005 * q^2 m²/s² -> 0..32.3, 255=NaN)
+    //  7  uint8  hydro_4b4b  (bits 0..3: classe rain_mr 0..15; bits 4..7: classe snow_mr 0..15)
+    //
+    // Niveaux par defaut (declares dans *_metadata.json) :
+    //  - 12 AGL (HP1+HP2, wind_scale=1.0 kt) : [35, 75, 150, 250, 375, 500, 750, 1000, 1250, 1500, 2000, 3000] m
+    //  -  3 PL  (IP1+IP2+IP4, wind_scale=2.0 kt) : [700, 600, 500] hPa
+    bytes profile_cube = 2;
+}

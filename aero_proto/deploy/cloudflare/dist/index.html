@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme-mode="weather" data-sky="cloudy" data-night="0" data-theme="day">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>TheMeteo Aero — Briefing Météo Aviation Légère</title>
+  <meta name="theme-color" content="#1E3A5F" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23415F91'/%3E%3Cpath fill='white' d='M24 18v-2l-7-4.5V6.5a1.5 1.5 0 0 0-3 0v5L7 16v2l7-2v4.5l-2 1.5v1.5l3.5-1 3.5 1V22l-2-1.5V16l7 2z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- Dynamic atmospheric mesh background (exact mirror of TheMeteo BlurredBackground) -->
+  <div class="sky-bg" id="sky-bg" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Floating transparent top bar (mirrors TheMeteo ForecastMainActivity) -->
+    <header class="tm-topbar">
+      <button id="btn-open-profile" class="frosted-pill" type="button" title="Profil pilote, limites et thème">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.38,8.57l-1.23,1.85a8,8 0 0,1 -0.22,7.58H5.07A8,8 0 0,1 15.58,6.85l1.85,-1.23A10,10 0 0,0 3.35,19a2,2 0 0,0 1.72,1h13.85a2,2 0 0,0 1.74,-1 10,10 0 0,0 -0.27,-10.44zM10.59,15.41a2,2 0 0,0 2.83,0l5.66,-8.49 -8.49,5.66a2,2 0 0,0 0,2.83z"/></svg>
+        <span id="top-profile-label">ULM Multiaxe</span>
+        <span class="pill-sep">·</span>
+        <span id="run-badge" class="mono">Run …</span>
+      </button>
+
+      <div class="tm-topbar-right">
+        <a class="frosted-pill frosted-official" href="https://aviation.meteo.fr/" target="_blank" rel="noopener noreferrer" title="Ouvrir Météo-France AéroWeb (officiel)">AéroWeb ↗</a>
+        <span id="live-clock" class="frosted-pill mono desktop-only" title="Heure UTC / Locale">--:--Z</span>
+        <button id="btn-limits" class="frosted-icon-btn" type="button" title="Paramètres, profil pilote & thème" aria-label="Paramètres">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94 0,-0.32 -0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94L14.4,2.81c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41L9.25,5.35C8.66,5.59 8.12,5.92 7.63,6.29L5.24,5.33c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87C2.62,9.08 2.66,9.34 2.86,9.48l2.03,1.58C4.84,11.36 4.8,11.69 4.8,12s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.56 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61l-2.01,-1.58zM12,15.6c-1.98,0 -3.6,-1.62 -3.6,-3.6s1.62,-3.6 3.6,-3.6 3.6,1.62 3.6,3.6 -1.62,3.6 -3.6,3.6z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="global-banner" class="alert-banner hidden"></div>
+
+      <!-- =================================================================== -->
+      <!-- NIVEAU 1 : TERRAIN (Style TheMeteo ForecastMainActivityScreen)      -->
+      <!-- =================================================================== -->
+      <section id="tab-terrain" class="tab-panel active">
+        <!-- Compact Hero floating on BlurredBackground -->
+        <div class="tm-hero tm-hero-compact">
+          <button id="btn-open-picker" class="tm-location-btn" type="button" title="Changer d’aérodrome">
+            <svg class="ico ico-md" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12,2C8.13,2 5,5.13 5,9c0,5.25 7,13 7,13s7,-7.75 7,-13c0,-3.87 -3.13,-7 -7,-7zM12,11.5c-1.38,0 -2.5,-1.12 -2.5,-2.5s1.12,-2.5 2.5,-2.5 2.5,1.12 2.5,2.5 -1.12,2.5 -2.5,2.5z"/></svg>
+            <span id="ap-name" class="tm-location-name">Chargement…</span>
+            <svg class="ico ico-md" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7,10l5,5 5,-5z"/></svg>
+          </button>
+
+          <div class="tm-ident-subrow">
+            <span id="ap-ident" class="tm-icao-pill mono">—</span>
+            <span id="ap-type-badge" class="tm-sub-text">—</span>
+            <span class="tm-sub-sep">·</span>
+            <span id="ap-meta-short" class="tm-sub-text">—</span>
+            <span id="ap-fltcat-badge" class="badge badge-neutral hidden">—</span>
+          </div>
+
+          <button id="hero-metar-strip" type="button" class="tm-official-strip hidden" title="Aller aux observations officielles (METAR / TAF / SIGMET)"></button>
+
+          <!-- Hidden legacy hooks kept so existing selectors never fail -->
+          <div id="hero-kpi-strip" class="hidden"></div>
+          <div id="hero-summary" class="hidden"></div>
+          <div id="verdict-card" class="hidden"></div>
+          <div id="ap-meta" class="hidden"></div>
+        </div>
+
+        <!-- 1. Choisir une échéance + Essentiel immédiat (sans défiler) -->
+        <div class="bento-card" id="card-slot-picker">
+          <div class="card-head slot-picker-head">
+            <div class="card-title-row">
+              <span class="card-ico-bubble" id="vigilance-ico-bubble">
+                <svg class="ico ico-sm" viewBox="0 0 24 24"><path fill="currentColor" d="M1,21h22L12,2 1,21zM13,18h-2v-2h2v2zM13,14h-2v-4h2v4z"/></svg>
+              </span>
+              <h2>Choisir une échéance</h2>
+            </div>
+            <div class="slot-stepper">
+              <button id="btn-hour-prev" class="slot-step-btn" type="button" aria-label="Heure précédente">
+                <svg class="ico ico-sm" viewBox="0 0 24 24"><path fill="currentColor" d="M15.41,7.41L14,6l-6,6 6,6 1.41,-1.41L10.83,12z"/></svg>
+              </button>
+              <span class="slot-step-lbl mono">H+<span id="sel-step-h">—</span> · <span id="verdict-time">—</span></span>
+              <button id="btn-hour-next" class="slot-step-btn" type="button" aria-label="Heure suivante">
+                <svg class="ico ico-sm" viewBox="0 0 24 24"><path fill="currentColor" d="M10,6L8.59,7.41 13.17,12l-4.58,4.59L10,18l6,-6z"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="windows-strip" class="windows-strip"></div>
+          <div id="timeline-ribbon" class="timeline-ribbon"></div>
+
+          <!-- Essentiel visible immédiatement sous le choix d'échéance -->
+          <div id="slot-essential" class="slot-essential-box">
+            <div class="slot-ess-head">
+              <div class="slot-ess-verdict">
+                <span id="hero-sky-icon" class="slot-sky-icon" aria-hidden="true"></span>
+                <span id="verdict-text" class="slot-verdict-text">—</span>
+                <span id="hero-verdict-dot" class="tm-verdict-dot dot-go"></span>
+                <span id="hero-night-pill" class="slot-night-pill hidden">Nuit aéro</span>
+              </div>
+              <div id="verdict-reasons" class="reasons-list"></div>
+            </div>
+            <div id="slot-essential-grid" class="essential-grid"></div>
+            <button id="btn-open-slot-detail" class="btn-slot-detail" type="button">Voir le briefing détaillé de cette heure →</button>
+          </div>
+
+          <div class="canvas-wrap spark-wrap">
+            <canvas id="hourly-spark-canvas" height="120"></canvas>
+          </div>
+          <div class="hvar-chips" id="hourly-var-chips">
+            <button class="hvar-chip active" data-hvar="wind" type="button">Vent</button>
+            <button class="hvar-chip" data-hvar="ceiling" type="button">Plafond</button>
+            <button class="hvar-chip" data-hvar="vis" type="button">Visi</button>
+            <button class="hvar-chip" data-hvar="precip" type="button">Pluie</button>
+            <button class="hvar-chip" data-hvar="temp" type="button">T° / Td</button>
+          </div>
+        </div>
+
+        <!-- 2. Officiel & Observé (Prioritaire : METAR / TAF / SIGMET + AéroWeb & SIA) -->
+        <div class="bento-card official-card" id="card-official">
+          <div class="card-head">
+            <h2>Officiel &amp; Observé</h2>
+            <span class="badge badge-official">OFFICIEL</span>
+          </div>
+          <div class="official-links-bar">
+            <a class="btn-aeroweb" href="https://aviation.meteo.fr/" target="_blank" rel="noopener noreferrer">Météo-France AéroWeb ↗</a>
+            <a class="btn-sia" href="https://www.sia.aviation-civile.gouv.fr/" target="_blank" rel="noopener noreferrer">SIA · VAC &amp; NOTAM ↗</a>
+          </div>
+          <div id="obs-container" class="obs-container"></div>
+        </div>
+
+        <!-- 4. Dégagements proches (cartes visuelles) -->
+        <div class="bento-card">
+          <div class="card-head">
+            <h2>Dégagements (&lt; 50 NM)</h2>
+            <span class="badge badge-neutral">OurAirports + METAR</span>
+          </div>
+          <div id="alternates-grid" class="alt-grid"></div>
+        </div>
+
+        <!-- 5. AdditionalInfos footer (mirrors TheMeteo) -->
+        <div class="bento-card footer-card">
+          <div class="card-head">
+            <div class="card-title-row">
+              <svg class="ico ico-sm" viewBox="0 0 24 24"><path fill="currentColor" d="M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM13,17h-2v-6h2v6zM13,9h-2V7h2v2z"/></svg>
+              <h2>Source &amp; O(1)</h2>
+            </div>
+            <span id="o1-badge" class="badge badge-o1 mono">— B</span>
+          </div>
+          <p class="legal-note">
+            Aide complémentaire — ne remplace pas <a class="inline-official-link" href="https://aviation.meteo.fr/" target="_blank" rel="noopener noreferrer"><strong>Météo-France AéroWeb ↗</strong></a> ni le <a class="inline-official-link" href="https://www.sia.aviation-civile.gouv.fr/" target="_blank" rel="noopener noreferrer"><strong>SIA ↗</strong></a>.
+          </p>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- NIVEAU 3 : ANALYSE DÉTAILLÉE (Style TheMeteo DayGraphsActivity)     -->
+      <!-- =================================================================== -->
+      <section id="tab-details" class="tab-panel">
+        <div class="tm-subpage-hero">
+          <h1 id="det-airport-title">Analyse détaillée</h1>
+          <p id="det-subtitle">Analyse exhaustive multi-couches &amp; validation observation</p>
+        </div>
+
+        <div class="bento-card details-toolbar-card">
+          <div class="details-toolbar">
+            <label class="det-hour-picker">
+              Échéance analysée
+              <select id="det-hour-select" class="mono"></select>
+            </label>
+          </div>
+          <nav class="anchor-rail" aria-label="Sections détaillées">
+            <a href="#sec-mvm">Modèle vs METAR</a>
+            <a href="#sec-sounding">Sondage vertical</a>
+            <a href="#sec-clouds">Nuages &amp; convection</a>
+            <a href="#sec-carb">Carbu &amp; pistes</a>
+            <a href="#sec-table48">Tableau 48 h</a>
+            <a href="#sec-tech">Technique &amp; SERA</a>
+          </nav>
+        </div>
+
+        <div class="bento-card" id="sec-mvm">
+          <div class="card-head">
+            <h2>3.1 · Validation Modèle AROME vs Observation METAR</h2>
+            <span id="mvm-badge" class="badge badge-neutral">—</span>
+          </div>
+          <div id="mvm-content"></div>
+        </div>
+
+        <div class="bento-card" id="sec-sounding">
+          <div class="card-head">
+            <h2>3.2 · Sondage vertical (15 niveaux) &amp; Inversions</h2>
+            <span class="badge badge-model">ESTIMÉ MODÈLE</span>
+          </div>
+          <div class="legend-inline" style="margin-bottom:8px">
+            <span class="legend-item"><span class="swatch sw-temp"></span> T(z)</span>
+            <span class="legend-item"><span class="swatch sw-td"></span> Td(z)</span>
+            <span class="legend-item"><span class="swatch sw-cloud"></span> Nébulosité %</span>
+            <span class="legend-item"><span class="swatch sw-ice"></span> Givrage SLW</span>
+            <span class="legend-item"><span class="swatch sw-inv"></span> Inversion</span>
+            <span class="legend-item"><span class="swatch sw-iso0"></span> Iso 0 °C</span>
+            <span class="legend-item"><span class="swatch sw-blh"></span> BLH</span>
+            <span class="legend-item"><span class="swatch sw-lcl"></span> LCL</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="sounding-canvas" height="315"></canvas>
+            <div id="sounding-tooltip" class="canvas-tooltip hidden"></div>
+          </div>
+          <div id="inversions-box" class="inversions-box"></div>
+          <div class="table-scroll" style="margin-top:10px">
+            <table class="data-table mono">
+              <thead>
+                <tr>
+                  <th>Niveau</th>
+                  <th>AGL (m/ft)</th>
+                  <th>AMSL</th>
+                  <th>Vent V / M</th>
+                  <th>T / Td</th>
+                  <th>T−Td</th>
+                  <th>Grad.</th>
+                  <th>RH</th>
+                  <th>CC / Oct</th>
+                  <th>CLWC</th>
+                  <th>TKE</th>
+                  <th>Pluie/Neige</th>
+                  <th>Giv.</th>
+                </tr>
+              </thead>
+              <tbody id="det-prof-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="bento-card" id="sec-clouds">
+          <div class="card-head">
+            <h2>3.3 · Diagnostic approfondi Nuages, Plafond &amp; Convection</h2>
+            <span class="badge badge-model">25 NIVEAUX NATIFS</span>
+          </div>
+          <div id="det-clouds-content"></div>
+        </div>
+
+        <div class="grid-2" id="sec-carb">
+          <div class="bento-card">
+            <div class="card-head">
+              <h2>3.4a · Givrage Carburateur (BEA/CAA)</h2>
+              <span class="badge badge-model">T° vs Td°</span>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="carb-canvas" height="275"></canvas>
+            </div>
+            <div id="carb-legend" class="carb-summary"></div>
+          </div>
+
+          <div class="bento-card">
+            <div class="card-head">
+              <h2>3.4b · Pistes, Perfo &amp; Éphémérides</h2>
+              <span class="badge badge-neutral">OurAirports + AROME</span>
+            </div>
+            <div id="det-runways-perf"></div>
+          </div>
+        </div>
+
+        <div class="bento-card" id="sec-table48">
+          <div class="card-head">
+            <h2>3.5 · Tableau horaire complet 48 h</h2>
+            <div class="filter-pills">
+              <button class="mini-btn active" data-t48-filter="all" type="button">Tout 48 h</button>
+              <button class="mini-btn" data-t48-filter="day" type="button">Jour aéro</button>
+              <button class="mini-btn" data-t48-filter="alerts" type="button">Vigilance / No-Go</button>
+            </div>
+          </div>
+          <div class="table-scroll table-scroll-tall">
+            <table class="data-table mono">
+              <thead>
+                <tr>
+                  <th>Heure UTC</th>
+                  <th>Statut</th>
+                  <th>Plafond AGL</th>
+                  <th>Couche 2</th>
+                  <th>L/M/H %</th>
+                  <th>Visi</th>
+                  <th>Vent 10 m</th>
+                  <th>Vent 500 m</th>
+                  <th>Cis.</th>
+                  <th>T/Td</th>
+                  <th>QNH / QFE</th>
+                  <th>DA</th>
+                  <th>Pluie/N/G</th>
+                  <th>Orage</th>
+                  <th>Iso 0°</th>
+                  <th>Giv/TKE</th>
+                  <th>Carbu</th>
+                </tr>
+              </thead>
+              <tbody id="table48-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="bento-card" id="sec-tech">
+          <div class="card-head">
+            <h2>3.6 · Transparence technique, état des flux &amp; rappels SERA</h2>
+            <span class="badge badge-o1">PROTOBUF O(1)</span>
+          </div>
+          <div id="det-tech-content"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal Bottom Sheet: Airfield Picker (mirrors TheMeteo LocationManagementSheet) -->
+  <div id="picker-backdrop" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-label="Choisir un aérodrome">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h3>Choisir un aérodrome</h3>
+        <button id="btn-close-picker" class="icon-close-btn" type="button" aria-label="Fermer">✕</button>
+      </div>
+      <div class="search-wrap">
+        <input id="airport-search" type="search" autocomplete="off" placeholder="OACI, nom ou ville (LFPN, LFLL, herbe…)" aria-label="Rechercher un aérodrome" />
+        <div id="search-results" class="search-dropdown hidden"></div>
+      </div>
+      <div class="quick-chips" aria-label="Terrains rapides">
+        <button class="chip" data-icao="LFPN" type="button">LFPN</button>
+        <button class="chip" data-icao="LFLL" type="button">LFLL</button>
+        <button class="chip" data-icao="LFBI" type="button">LFBI</button>
+        <button class="chip" data-icao="LFMN" type="button">LFMN</button>
+        <button class="chip" data-icao="LFKJ" type="button">LFKJ</button>
+        <button class="chip chip-grass" data-icao="LFNG" type="button" title="Terrain sans METAR (aéroclub / herbe)">LFNG</button>
+      </div>
+      <div id="picker-hint" class="sheet-hint">Tapez un code OACI ou un nom de ville parmi les 3 292 terrains France + frontières.</div>
+    </div>
+  </div>
+
+  <!-- Modal Bottom Sheet: Settings / Theme / Pilot Profile & Limits (mirrors TheMeteo SettingsActivity) -->
+  <div id="limits-drawer" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-label="Paramètres, profil pilote et thème">
+    <div class="bottom-sheet bottom-sheet-tall">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h3>Profil pilote, limites &amp; thème</h3>
+        <button id="btn-close-limits" class="icon-close-btn" type="button" aria-label="Fermer">✕</button>
+      </div>
+
+      <div class="sheet-section">
+        <div class="sheet-label">Apparence (TheMeteo)</div>
+        <div class="theme-chips" id="theme-mode-chips">
+          <button class="mode-chip active" data-theme-mode="weather" type="button">Météo dynamique</button>
+          <button class="mode-chip" data-theme-mode="light" type="button">Clair</button>
+          <button class="mode-chip" data-theme-mode="dark" type="button">Sombre</button>
+          <button class="mode-chip" data-theme-mode="cockpit" type="button">Cockpit Nuit</button>
+        </div>
+      </div>
+
+      <div class="sheet-section">
+        <div class="sheet-label">Profil machine / pilote</div>
+        <select id="preset-select" class="sheet-select" aria-label="Profil pilote"></select>
+        <select id="preset-select-mobile" class="hidden" aria-hidden="true"></select>
+        <span id="run-badge-mobile" class="hidden"></span>
+        <button id="btn-theme" class="hidden" type="button"></button>
+      </div>
+
+      <div class="sheet-section">
+        <div class="sheet-label">Limites personnelles (GO / VIGILANCE / NO-GO)</div>
+        <div class="limits-grid">
+          <label>Vent moyen max (kt) <input type="number" id="lim-wind" min="5" max="60" step="1" /></label>
+          <label>Rafale max (kt) <input type="number" id="lim-gust" min="5" max="70" step="1" /></label>
+          <label>Vent travers max (kt) <input type="number" id="lim-xwind" min="3" max="40" step="1" /></label>
+          <label>Plafond min (ft AGL) <input type="number" id="lim-ceil" min="300" max="8000" step="100" /></label>
+          <label>Visibilité min (m) <input type="number" id="lim-vis" min="800" max="10000" step="500" /></label>
+          <label>Risque orage max (%) <input type="number" id="lim-storm" min="5" max="90" step="5" /></label>
+          <label>Turbulence max (0–3) <input type="number" id="lim-turb" min="0" max="3" step="1" /></label>
+          <label class="checkbox-lbl"><input type="checkbox" id="lim-ice" /> Tolérer givrage cellule</label>
+          <label class="checkbox-lbl"><input type="checkbox" id="lim-night" /> VFR Nuit autorisé</label>
+        </div>
+      </div>
+
+      <div class="limits-actions">
+        <button id="btn-reset-limits" class="btn btn-ghost" type="button">Réinitialiser</button>
+        <button id="btn-apply-limits" class="btn btn-primary" type="button">Appliquer</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Bottom Sheet: Detailed Briefing for Selected Flight Hour -->
+  <div id="slot-detail-backdrop" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-label="Briefing détaillé de l'échéance">
+    <div class="bottom-sheet slot-detail-sheet">
+      <div class="slot-sheet-sticky">
+        <div class="sheet-handle"></div>
+        <div class="slot-sheet-head">
+          <div class="slot-sheet-title-wrap">
+            <h3 id="sheet-slot-title">Briefing détaillé</h3>
+            <span id="sheet-slot-verdict" class="badge badge-neutral">—</span>
+          </div>
+          <div class="slot-sheet-controls">
+            <button id="btn-sheet-hour-prev" class="slot-step-btn" type="button" aria-label="Heure précédente">‹</button>
+            <button id="btn-sheet-hour-next" class="slot-step-btn" type="button" aria-label="Heure suivante">›</button>
+            <button id="btn-close-slot-detail" class="icon-close-btn" type="button" aria-label="Fermer">✕</button>
+          </div>
+        </div>
+      </div>
+      <div class="slot-sheet-body">
+        <!-- 1. Vent & Pistes (QFU) -->
+        <div class="detail-block">
+          <div class="card-head">
+            <h2>Vent &amp; Pistes (QFU)</h2>
+            <div class="qfu-toggle">
+              <button id="qfu-src-model" class="mini-btn active" type="button">AROME</button>
+              <button id="qfu-src-metar" class="mini-btn" type="button" disabled>METAR</button>
+            </div>
+          </div>
+          <div class="qfu-layout">
+            <canvas id="qfu-canvas" width="240" height="240"></canvas>
+            <div id="qfu-details" class="qfu-details"></div>
+          </div>
+          <div id="qfu-alerts" class="qfu-alerts"></div>
+        </div>
+
+        <!-- 2. Instruments opérationnels (4 cartes graphiques) -->
+        <div class="detail-block-title">
+          <h2>Instruments (<span id="ops-hour-lbl" class="mono">—</span>)</h2>
+        </div>
+        <div class="thematic-grid" id="thematic-grid"></div>
+
+        <!-- 3. Météogramme vertical 48 h -->
+        <div class="detail-block">
+          <div class="card-head">
+            <h2>Météogramme 48 h</h2>
+            <div class="legend-inline">
+              <span class="legend-item"><span class="swatch sw-cloud"></span> Nuages</span>
+              <span class="legend-item"><span class="swatch sw-ceil"></span> Plafond</span>
+              <span class="legend-item"><span class="swatch sw-ice"></span> Givrage</span>
+              <span class="legend-item"><span class="swatch sw-iso0"></span> Iso 0 °C</span>
+              <span class="legend-item"><span class="swatch sw-lim"></span> Limite</span>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="meteogram-canvas" height="270"></canvas>
+            <div id="meteogram-tooltip" class="canvas-tooltip hidden"></div>
+          </div>
+        </div>
+
+        <!-- 4. Actions rapides depuis cette heure -->
+        <div class="slot-sheet-actions">
+          <button id="btn-open-details" class="btn btn-primary" type="button">Sondage, Carbu &amp; Tableau 48 h →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fixed Material 3 Bottom NavigationBar (Desktop & Mobile) -->
+  <nav class="bottom-nav" role="tablist" aria-label="Navigation principale">
+    <button class="bnav-btn active" data-tab="terrain" role="tab" aria-selected="true" type="button">
+      <span class="bnav-pill">
+        <svg class="ico" viewBox="0 0 24 24"><path fill="currentColor" d="M21,16v-2l-8,-5V3.5c0,-0.83 -0.67,-1.5 -1.5,-1.5S10,2.67 10,3.5V9l-8,5v2l8,-2.5V19l-2,1.5V22l3.5,-1 3.5,1v-1.5L13,19v-5.5l8,2.5z"/></svg>
+      </span>
+      <span>Terrain</span>
+    </button>
+    <button class="bnav-btn" data-tab="details" role="tab" aria-selected="false" type="button">
+      <span class="bnav-pill">
+        <svg class="ico" viewBox="0 0 24 24"><path fill="currentColor" d="M19,3H5C3.9,3 3,3.9 3,5v14c0,1.1 0.9,2 2,2h14c1.1,0 2,-0.9 2,-2V5C21,3.9 20.1,3 19,3zM9,17H7v-5h2V17zM13,17h-2v-3h2V17zM13,12h-2v-2h2V12zM17,17h-2V7h2V17z"/></svg>
+      </span>
+      <span>Détails</span>
+    </button>
+  </nav>
+
+  <script src="/static/aero_config.js"></script>
+  <script src="/static/aero_client_engine.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

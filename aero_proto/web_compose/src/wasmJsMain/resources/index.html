@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>TheMeteo Aero — Briefing Météo Aviation Légère</title>
+  <meta name="theme-color" content="#1E3A5F" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23415F91'/%3E%3Ctext x='16' y='22' font-size='18' text-anchor='middle' fill='white'%3E%E2%9C%88%3C/text%3E%3C/svg%3E" />
+  <style>
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #181C20;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #loading-overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      background: radial-gradient(circle at 20% 20%, #29485E 0%, #181C20 55%, #111318 100%);
+      color: #E2E2E9;
+      z-index: 9999;
+      transition: opacity 0.25s ease;
+    }
+    #loading-overlay.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .spinner {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      border: 3px solid rgba(170, 199, 255, 0.22);
+      border-top-color: #AAC7FF;
+      animation: spin 0.85s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .loading-title { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+    .loading-sub { font-size: 12.5px; color: rgba(226, 226, 233, 0.72); text-align: center; padding: 0 20px; }
+    #loading-error {
+      display: none;
+      max-width: 340px;
+      margin: 6px 20px 0;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: rgba(185, 28, 28, 0.25);
+      border: 1px solid rgba(248, 113, 113, 0.6);
+      color: #FECACA;
+      font-size: 12px;
+      line-height: 1.4;
+      word-break: break-word;
+      text-align: center;
+    }
+    #loading-fallback {
+      display: none;
+      margin-top: 8px;
+      padding: 9px 16px;
+      border-radius: 999px;
+      background: rgba(170, 199, 255, 0.16);
+      border: 1px solid rgba(170, 199, 255, 0.45);
+      color: #D6E3FF;
+      text-decoration: none;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div id="loading-overlay">
+    <div class="spinner" id="loading-spinner"></div>
+    <div class="loading-title">TheMeteo Aero</div>
+    <div class="loading-sub" id="loading-status">Chargement de l’interface Compose…</div>
+    <div id="loading-error"></div>
+    <a id="loading-fallback" href="/legacy">Ouvrir la version légère HTML (/legacy)</a>
+  </div>
+  <script>
+    (function () {
+      var statusEl = document.getElementById("loading-status");
+      var errEl = document.getElementById("loading-error");
+      var fbEl = document.getElementById("loading-fallback");
+      var spinEl = document.getElementById("loading-spinner");
+      var overlay = document.getElementById("loading-overlay");
+
+      function showError(msg) {
+        if (!overlay || overlay.style.display === "none") return;
+        if (spinEl) spinEl.style.display = "none";
+        if (statusEl) statusEl.textContent = "Impossible d’initialiser Compose Web";
+        if (errEl) {
+          var ctx = "";
+          try {
+            ctx = "\n[" + (document.baseURI || "no-baseURI") + "]";
+          } catch (_) {}
+          errEl.textContent = String(msg || "Erreur inconnue") + ctx;
+          errEl.style.display = "block";
+        }
+        if (fbEl) fbEl.style.display = "inline-block";
+      }
+
+      // Guard against non-hierarchical document.baseURI (e.g. about:srcdoc in WebView previews)
+      // which makes Webpack's `new URL("xxx.wasm", __webpack_require__.b)` throw Invalid URL.
+      try {
+        new URL("test.wasm", document.baseURI || window.location.href);
+      } catch (_baseErr) {
+        var NativeURL = window.URL;
+        if (typeof NativeURL === "function") {
+          var SafeURL = function (input, base) {
+            try {
+              return arguments.length > 1 ? new NativeURL(input, base) : new NativeURL(input);
+            } catch (err) {
+              var s = String(input);
+              try {
+                if (window.location && window.location.origin && window.location.origin !== "null") {
+                  return new NativeURL(s, window.location.origin + "/");
+                }
+              } catch (_) {}
+              return { href: s, pathname: s, toString: function () { return s; } };
+            }
+          };
+          SafeURL.prototype = NativeURL.prototype;
+          if (NativeURL.createObjectURL) SafeURL.createObjectURL = NativeURL.createObjectURL.bind(NativeURL);
+          if (NativeURL.revokeObjectURL) SafeURL.revokeObjectURL = NativeURL.revokeObjectURL.bind(NativeURL);
+          if (NativeURL.canParse) SafeURL.canParse = NativeURL.canParse.bind(NativeURL);
+          if (NativeURL.parse) SafeURL.parse = NativeURL.parse.bind(NativeURL);
+          window.URL = SafeURL;
+        }
+      }
+
+      if (typeof WebAssembly !== "object") {
+        showError("Ce navigateur ne prend pas en charge WebAssembly.");
+      }
+      window.addEventListener("error", function (e) {
+        showError((e && (e.message || (e.error && e.error.message))) || "Erreur de script");
+      });
+      window.addEventListener("unhandledrejection", function (e) {
+        var r = e && e.reason;
+        showError((r && (r.message || String(r))) || "Promesse rejetée");
+      });
+      setTimeout(function () {
+        if (overlay && overlay.style.display !== "none" && fbEl) {
+          if (statusEl && (!errEl || errEl.style.display === "none")) {
+            statusEl.textContent = "Initialisation WebAssembly / Skia en cours…";
+          }
+          fbEl.style.display = "inline-block";
+        }
+      }, 10000);
+    })();
+  </script>
+  <script type="application/javascript" src="themeteoAero.js"></script>
+</body>
+</html>

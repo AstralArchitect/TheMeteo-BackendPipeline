@@ -1,0 +1,10 @@
+/data/
+__pycache__/
+*.py[cod]
+*.so
+*.o
+.pytest_cache/
+web_compose/build/
+web_compose/.gradle/
+web_compose/.kotlin/
+web_compose/kotlin-js-store/

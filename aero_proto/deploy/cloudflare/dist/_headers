@@ -1,0 +1,16 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/index.html
+  Cache-Control: no-cache
+
+/static/aero_config.js
+  Cache-Control: no-cache
+
+/static/*
+  Cache-Control: public, max-age=300
+
+/data/airports_fr.json
+  Cache-Control: public, max-age=86400
+  Access-Control-Allow-Origin: *
