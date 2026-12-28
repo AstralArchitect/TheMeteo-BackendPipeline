@@ -108,13 +108,13 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${JOB_NAME}" \
   --set-env-vars="GCS_BUCKET=${BUCKET_NAME},GCS_PREFIX=${GCS_PREFIX},AERO_HOURS=48,AERO_WORKERS=7" \
   --project="${PROJECT_ID}" "${BILLING_ARGS[@]}" --quiet
 
-# 6. Schedule 2x/day UTC (runs 00Z/12Z available ~2h30 later -> 02:30 and 14:30 UTC)
+# 6. Schedule 2x/day UTC (05:30 and 17:30 UTC — auto-picks latest complete run available)
 SCHED_URI="https://run.googleapis.com/v2/projects/${PROJECT_ID}/locations/${REGION}/jobs/${JOB_NAME}:run"
 if gcloud scheduler jobs describe "${SCHEDULER_NAME}" \
   --location="${REGION}" --project="${PROJECT_ID}" "${BILLING_ARGS[@]}" --quiet >/dev/null 2>&1; then
   gcloud scheduler jobs update http "${SCHEDULER_NAME}" \
     --location="${REGION}" \
-    --schedule="30 2,14 * * *" \
+    --schedule="30 5,17 * * *" \
     --time-zone="Etc/UTC" \
     --uri="${SCHED_URI}" \
     --http-method="POST" \
@@ -123,7 +123,7 @@ if gcloud scheduler jobs describe "${SCHEDULER_NAME}" \
 else
   gcloud scheduler jobs create http "${SCHEDULER_NAME}" \
     --location="${REGION}" \
-    --schedule="30 2,14 * * *" \
+    --schedule="30 5,17 * * *" \
     --time-zone="Etc/UTC" \
     --uri="${SCHED_URI}" \
     --http-method="POST" \

@@ -3,7 +3,7 @@
 Architecture **zéro serveur permanent** :
 - **Frontend (Cloudflare Pages)** : HTML/CSS/JS 100 % statique + moteur [`aero_client_engine.js`](../static/aero_client_engine.js) qui fait des requêtes `HTTP Range (206)` directes (~7,6 Ko par terrain), décode le Protobuf et calcule localement toute la physique (plafond, vent travers QFU, visibilité Koschmieder, givrage carbu, sondage vertical, score GO/VIGILANCE/NO-GO).
 - **Flux temps réel (Cloudflare Pages Function)** : [`functions/api/live.js`](./cloudflare/functions/api/live.js) proxifie et met en cache edge (180 s) NOAA METAR / TAF / ISIGMET et les balises Pioupiou.
-- **Calcul 2×/jour (Google Cloud Run Jobs + GCS)** : [`run_batch_job.py`](./gcp/run_batch_job.py) télécharge AROME 0,025° (48 h, runs `00Z` et `12Z`) depuis OVH S3, compile les binaires `arome_aviation_sfc.bin` (~463 Mo) et `arome_aviation_prof.bin` (~362 Mo) avec le décodeur C natif (`libaero_grib.so`), puis publie **d'abord les `.bin`**, ensuite les `*_metadata.json` (bascule atomique).
+- **Calcul 2×/jour (Google Cloud Run Jobs + GCS)** : [`run_batch_job.py`](./gcp/run_batch_job.py) télécharge automatiquement le dernier run complet AROME 0,025° (48 h) disponible à `05:30Z` et `17:30Z` depuis OVH S3, compile les binaires `arome_aviation_sfc.bin` (~463 Mo) et `arome_aviation_prof.bin` (~362 Mo) avec le décodeur C natif (`libaero_grib.so`), puis publie **d'abord les `.bin`**, ensuite les `*_metadata.json` (bascule atomique).
 
 ---
 
