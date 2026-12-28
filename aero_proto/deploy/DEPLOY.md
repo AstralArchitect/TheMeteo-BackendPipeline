@@ -3,7 +3,7 @@
 Architecture **zéro serveur permanent** :
 - **Frontend (Cloudflare Pages)** : HTML/CSS/JS 100 % statique + moteur [`aero_client_engine.js`](../static/aero_client_engine.js) qui fait des requêtes `HTTP Range (206)` directes (~7,6 Ko par terrain), décode le Protobuf et calcule localement toute la physique (plafond, vent travers QFU, visibilité Koschmieder, givrage carbu, sondage vertical, score GO/VIGILANCE/NO-GO).
 - **Flux temps réel (Cloudflare Pages Function)** : [`functions/api/live.js`](./cloudflare/functions/api/live.js) proxifie et met en cache edge (180 s) NOAA METAR / TAF / ISIGMET et les balises Pioupiou.
-- **Calcul 4×/jour (Google Cloud Run Jobs + GCS)** : [`run_batch_job.py`](./gcp/run_batch_job.py) télécharge AROME 0,025° (48 h) depuis OVH S3, compile les binaires `arome_aviation_sfc.bin` (~463 Mo) et `arome_aviation_prof.bin` (~362 Mo) avec le décodeur C natif (`libaero_grib.so`), puis publie **d'abord les `.bin`**, ensuite les `*_metadata.json` (bascule atomique).
+- **Calcul 2×/jour (Google Cloud Run Jobs + GCS)** : [`run_batch_job.py`](./gcp/run_batch_job.py) télécharge AROME 0,025° (48 h, runs `00Z` et `12Z`) depuis OVH S3, compile les binaires `arome_aviation_sfc.bin` (~463 Mo) et `arome_aviation_prof.bin` (~362 Mo) avec le décodeur C natif (`libaero_grib.so`), puis publie **d'abord les `.bin`**, ensuite les `*_metadata.json` (bascule atomique).
 
 ---
 
@@ -67,6 +67,6 @@ Avec le serveur Python local lancé (`python3 serve.py --port 8090`) :
 | Composant | Usage estimé | Coût mensuel |
 |---|---|---|
 | Cloudflare Pages + Functions (`/api/live` caché 180 s) | Illimité statique, < 100k req/j | **0 €** (Free tier) |
-| Cloud Run Jobs (`2 vCPU / 4 Go`, ~2 min × 4/jour) | ~4 h/mois | **0 €** (dans le free tier Cloud Run) |
-| Cloud Scheduler (`4×/jour`) | 1 job | **0 €** (3 jobs gratuits/mois) |
-| Cloud Storage (`~830 Mo` en `europe-west1`) | < 1 Go stocké + lectures Range ~7,6 Ko/briefing | **~0,02 € à 1 € / mois** |
+| Cloud Run Jobs (`2 vCPU / 8 Go`, ~5 min 30 × 2/jour) | ~5,5 h/mois (22 % CPU / 44 % RAM du free tier) | **0 €** (dans le free tier Cloud Run) |
+| Cloud Scheduler (`2×/jour` — `00Z` & `12Z`) | 1 job | **0 €** (3 jobs gratuits/mois) |
+| Cloud Storage (`~0,86 Go` en `europe-west1`) | < 1 Go stocké + lectures Range ~7,6 Ko via Worker | **~0,02 € / mois** |
