@@ -26,11 +26,12 @@ gcloud run jobs execute themeteo-aero-batch \
   --wait --quiet
 ```
 
-### Lecture des binaires depuis le navigateur (2 options)
-1. **Option A — Bucket GCS public dédié** *(défaut dans `aero_config.pages.js`)* :
-   Décommenter la commande `gcloud storage buckets add-iam-policy-binding ... allUsers` dans `deploy_gcp_batch.sh`. Simple et rapide; attention à la facturation egress si gros trafic (chaque briefing ne pèse que **~7,6 Ko**).
-2. **Option B — Bucket privé + Cloudflare Worker / R2** *(egress quasi nul)* :
-   Garder le bucket privé et exposer le préfixe `/aero/*` via [`TheMeteo-GCS-Gateway-Worker`](../../TheMeteo-GCS-Gateway-Worker/) (ex. `https://weatherdata.19374629.xyz/aero`) ou Cloudflare R2, puis mettre à jour `dataBaseUrl` dans [`deploy/cloudflare/aero_config.pages.js`](./cloudflare/aero_config.pages.js).
+### Lecture des binaires depuis le navigateur (bucket privé + passerelle Cloudflare)
+Le bucket `gs://themeteo-aero-723485906637` est **strictement privé** (`--public-access-prevention`) :
+- Seul `themeteo-aero-runner` écrit (`roles/storage.objectAdmin`).
+- Seul `worker-gcs-reader` lit (`roles/storage.objectViewer`).
+- La passerelle [`TheMeteo-GCS-Gateway-Worker`](../../TheMeteo-GCS-Gateway-Worker/) expose les 4 objets exacts sur `https://weatherdata.19374629.xyz/aero/*` (streaming `HTTP Range 206` strict borné à 1 MiB, `416` sans `Range`, cache edge 60 s uniquement sur `*_metadata.json`).
+- [`deploy/cloudflare/aero_config.pages.js`](./cloudflare/aero_config.pages.js) pointe déjà sur `https://weatherdata.19374629.xyz/aero`.
 
 ---
 
