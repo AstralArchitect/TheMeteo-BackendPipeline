@@ -50,16 +50,16 @@ MAX_HEARTBEAT_SEC = 600
 MAX_OUTBOX_ITEMS = 30
 MAX_RUNS_PER_PUSH = 10
 
-# Calibrés d'après la télémétrie D1 (themeteo-telemetry-db, 16-26 déc. 2026)
+# AROME calibré d'après S3 OVH Météo-France (27-28 déc. 2026), AIFS d'après D1
 AROME_SCHEDULE = [
-    (0, 3 + 0 / 60),    # 00z -> ~03h00 UTC
-    (3, 3 + 0 / 60),    # 03z -> ~06h00 UTC
-    (6, 6 + 30 / 60),   # 06z -> ~12h30 UTC
-    (9, 4 + 35 / 60),   # 09z -> ~13h35 UTC
-    (12, 6 + 20 / 60),  # 12z -> ~18h20 UTC
-    (15, 3 + 55 / 60),  # 15z -> ~18h55 UTC
-    (18, 6 + 30 / 60),  # 18z -> ~00h30 UTC
-    (21, 4 + 35 / 60),  # 21z -> ~01h35 UTC
+    (0, 3 + 15 / 60),   # 00z -> ~03h15 UTC
+    (3, 2 + 45 / 60),   # 03z -> ~05h45 UTC
+    (6, 5 + 40 / 60),   # 06z -> ~11h40 UTC
+    (9, 4 + 15 / 60),   # 09z -> ~13h15 UTC
+    (12, 4 + 45 / 60),  # 12z -> ~16h45 UTC
+    (15, 4 + 0 / 60),   # 15z -> ~19h00 UTC
+    (18, 5 + 35 / 60),  # 18z -> ~23h35 UTC
+    (21, 4 + 15 / 60),  # 21z -> ~01h15 UTC
 ]
 AIFS_SCHEDULE = [
     (0, 6 + 40 / 60),   # 00z -> ~06h40 UTC

@@ -51,16 +51,16 @@ logging.basicConfig(
 logger = logging.getLogger("themeteo_rtcwake")
 
 # Horaires opérationnels (heure_run_utc, délai_moyen_disponibilité_heures)
-# Calibrés d'après la télémétrie D1 (themeteo-telemetry-db, 16-26 déc. 2026)
+# AROME calibré d'après les timestamps réels Last-Modified S3 OVH Météo-France (27-28 déc. 2026)
 AROME_SCHEDULE = [
-    (0, 3 + 0 / 60),    # 00z -> disponible vers 03h00 UTC (observé 02:57..03:40, méd. 03:09)
-    (3, 3 + 0 / 60),    # 03z -> disponible vers 06h00 UTC (observé 05:45..06:44)
-    (6, 6 + 30 / 60),   # 06z -> disponible vers 12h30 UTC (observé 11:33..12:40, 12:34..12:40 depuis 22/12)
-    (9, 4 + 35 / 60),   # 09z -> disponible vers 13h35 UTC (observé 13:21..13:44, méd. 13:37)
-    (12, 6 + 20 / 60),  # 12z -> disponible vers 18h20 UTC (bimodal 16:32..16:44 ou 17:30..18:29, majorité ~18:20 depuis 21/12)
-    (15, 3 + 55 / 60),  # 15z -> disponible vers 18h55 UTC (observé 18:51..19:02, méd. 18:59)
-    (18, 6 + 30 / 60),  # 18z -> disponible vers 00h30 UTC (observé 23:04..00:42, 00:34..00:42 depuis 20/12)
-    (21, 4 + 35 / 60),  # 21z -> disponible vers 01h35 UTC (observé 01:21..01:37, pics jusqu'à 02:55)
+    (0, 3 + 15 / 60),   # 00z -> S3 complet vers 03h15 UTC (SP1 02:59, HP2 03:08, SP2 03:16)
+    (3, 2 + 45 / 60),   # 03z -> S3 complet vers 05h45 UTC (SP1/SP2 05:45, HP2 05:41)
+    (6, 5 + 40 / 60),   # 06z -> S3 complet vers 11h40 UTC (SP1/SP2 11:37, HP2 11:28)
+    (9, 4 + 15 / 60),   # 09z -> S3 complet vers 13h15 UTC (SP1 13:09, SP2 13:10, HP2 13:11)
+    (12, 4 + 45 / 60),  # 12z -> S3 complet vers 16h45 UTC (SP1/SP2 16:38, HP2 16:43)
+    (15, 4 + 0 / 60),   # 15z -> S3 complet vers 19h00 UTC (SP1/SP2 18:57, HP2 18:51)
+    (18, 5 + 35 / 60),  # 18z -> S3 complet vers 23h35 UTC (SP1 23:26, SP2 23:27, HP2 23:33)
+    (21, 4 + 15 / 60),  # 21z -> S3 complet vers 01h15 UTC (SP1 01:11, SP2 01:12, HP2 01:10)
 ]
 
 AIFS_SCHEDULE = [
@@ -901,18 +901,26 @@ class HumanActivityTracker:
     - En mode autonome (réveil RTC sans interaction humaine ou serveur headless sans aucune session SSH) :
       autorise la veille rapide (90s) dès la fin des calculs.
     """
-    def __init__(self, idle_threshold_sec: float = 900, fast_idle_threshold_sec: float = 90):
+    def __init__(
+        self,
+        idle_threshold_sec: float = 900,
+        fast_idle_threshold_sec: float = 90,
+        snooze_probe_wait_sec: float = 360.0,
+    ):
         self.idle_threshold_sec = idle_threshold_sec
         self.fast_idle_threshold_sec = fast_idle_threshold_sec
+        self.snooze_probe_wait_sec = snooze_probe_wait_sec
         self.human_present = False
         self.interacted_since_wake = False
+        self.wake_was_snooze = False
         self.wake_ts = time.time()
 
-    def on_wake(self):
+    def on_wake(self, is_snooze: bool = False):
         self.wake_ts = time.time()
         # Au réveil matériel RTC, aucun humain n'est présumé devant l'ordinateur
         self.human_present = False
         self.interacted_since_wake = False
+        self.wake_was_snooze = bool(is_snooze)
 
     def update(
         self,
@@ -949,12 +957,17 @@ class HumanActivityTracker:
                 desc = f" Inactivité humaine prolongée [{env_label}] (inactivité: {int(user_idle_sec)}s >= seuil: {int(threshold)}s)"
         else:
             threshold = self.fast_idle_threshold_sec
-            # Laisse au moins 45s après le réveil pour la réactivation des cartes réseau
-            rem_wake = max(0, int(45.0 - time_since_wake))
-            is_active = (user_idle_sec < threshold and has_interactive_session) or (time_since_wake < 45.0)
+            # Laisse 45s après un réveil normal, ou 360s après un réveil snooze pour que le
+            # démon (poll toutes les 300s) ait le temps d'exécuter au moins une sonde S3/ECMWF.
+            stabilization_sec = self.snooze_probe_wait_sec if self.wake_was_snooze else 45.0
+            rem_wake = max(0, int(stabilization_sec - time_since_wake))
+            is_active = (user_idle_sec < threshold and has_interactive_session) or (time_since_wake < stabilization_sec)
 
-            if time_since_wake < 45.0:
-                desc = f"Stabilisation post-réveil autonome [{env_label}] (encore {rem_wake}s avant autorisation de veille)"
+            if time_since_wake < stabilization_sec:
+                if self.wake_was_snooze:
+                    desc = f"Attente sonde post-snooze [{env_label}] (encore {rem_wake}s avant autorisation de veille)"
+                else:
+                    desc = f"Stabilisation post-réveil autonome [{env_label}] (encore {rem_wake}s avant autorisation de veille)"
             else:
                 desc = f"Mode autonome sans humain [{env_label}] (inactivité: {int(user_idle_sec)}s, seuil rapide: {int(threshold)}s)"
 
@@ -1430,7 +1443,7 @@ def run_daemon():
                 logger.info("ℹ️ Mise en veille annulée par garde-fou pré-rtcwake (aucun échec comptabilisé).")
 
             if resumed:
-                tracker.on_wake()
+                tracker.on_wake(is_snooze=is_snooze)
                 quiet_monitor.reset()
         else:
             logger.debug(f"[Statut] {block_reason}")
