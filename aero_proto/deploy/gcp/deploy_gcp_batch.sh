@@ -95,13 +95,13 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --role="roles/run.invoker" \
   --quiet
 
-# 5. Deploy Cloud Run Job (2 vCPU / 4 Gi / 30 min / 1 retry)
+# 5. Deploy Cloud Run Job (2 vCPU / 8 Gi / 30 min / 1 retry — /tmp is tmpfs in Cloud Run)
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${JOB_NAME}" \
   --image="${IMAGE}" \
   --region="${REGION}" \
   --service-account="${SA_EMAIL}" \
   --cpu="2" \
-  --memory="4Gi" \
+  --memory="8Gi" \
   --task-timeout="30m" \
   --max-retries="1" \
   --tasks="1" \
