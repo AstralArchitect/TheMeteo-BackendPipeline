@@ -103,31 +103,33 @@ function base64UrlToUint8Array(str) {
 
 async function verifyCloudflareAccessJwt(request, env) {
   const teamDomain = (env.CF_ACCESS_TEAM_DOMAIN || "").trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
-  const expectedAud = (env.CF_ACCESS_AUD || "").trim();
-  if (!teamDomain || !expectedAud) return false;
+  const expectedAudRaw = (env.CF_ACCESS_AUD || "").trim();
+  if (!teamDomain || !expectedAudRaw) return null;
+  const expectedAuds = expectedAudRaw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (expectedAuds.length === 0) return null;
 
   const token = request.headers.get("Cf-Access-Jwt-Assertion") || "";
-  if (!token) return false;
+  if (!token) return null;
 
   const parts = token.split(".");
-  if (parts.length !== 3) return false;
+  if (parts.length !== 3) return null;
 
   try {
     const header = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(parts[0])));
     const payload = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(parts[1])));
     const nowSec = Math.floor(Date.now() / 1000);
 
-    if (typeof payload.exp !== "number" || payload.exp < nowSec) return false;
+    if (typeof payload.exp !== "number" || payload.exp < nowSec) return null;
     const audList = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    if (!audList.includes(expectedAud)) return false;
+    if (!audList.some((a) => expectedAuds.includes(a))) return null;
 
     const expectedIss = `https://${teamDomain}`;
-    if (payload.iss && payload.iss !== expectedIss) return false;
+    if (payload.iss && payload.iss !== expectedIss) return null;
 
     const nowMs = Date.now();
     if (JWKS_CACHE.domain !== teamDomain || nowMs - JWKS_CACHE.fetchedAt > 3600_000 || !JWKS_CACHE.keys.has(header.kid)) {
       const certsResp = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`);
-      if (!certsResp.ok) return false;
+      if (!certsResp.ok) return null;
       const certsJson = await certsResp.json();
       const newMap = new Map();
       for (const jwk of certsJson.keys || []) {
@@ -148,13 +150,18 @@ async function verifyCloudflareAccessJwt(request, env) {
     }
 
     const pubKey = JWKS_CACHE.keys.get(header.kid);
-    if (!pubKey) return false;
+    if (!pubKey) return null;
 
     const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
     const sigBytes = base64UrlToUint8Array(parts[2]);
-    return await crypto.subtle.verify("RSASSA-PKCS1-v1_5", pubKey, sigBytes, signedData);
+    const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", pubKey, sigBytes, signedData);
+    if (!valid) return null;
+    return {
+      ok: true,
+      email: typeof payload.email === "string" ? payload.email : "access-user",
+    };
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -164,6 +171,10 @@ async function authorizeRead(request, env) {
     if (env.READ_API_TOKEN && (await timingSafeEqualStr(token, env.READ_API_TOKEN))) return true;
     if (env.INGEST_API_TOKEN && (await timingSafeEqualStr(token, env.INGEST_API_TOKEN))) return true;
   }
+  return Boolean(await verifyCloudflareAccessJwt(request, env));
+}
+
+async function authorizeCommand(request, env) {
   return await verifyCloudflareAccessJwt(request, env);
 }
 
@@ -675,7 +686,8 @@ export default {
     }
 
     if (request.method === "POST" && path === "/api/commands") {
-      if (!(await authorizeRead(request, env))) {
+      const accessAuth = await authorizeCommand(request, env);
+      if (!accessAuth) {
         return jsonResponse({ error: "Unauthorized" }, 401, cors);
       }
       let body;
@@ -721,9 +733,7 @@ export default {
       const cmdId = crypto.randomUUID();
       const createdUtc = new Date(nowSec * 1000).toISOString();
       const expiresTs = nowSec + 86400;
-      const requestedBy =
-        request.headers.get("Cf-Access-Authenticated-User-Email") ||
-        (body?.requested_by ? String(body.requested_by).slice(0, 120) : "dashboard");
+      const requestedBy = accessAuth.email;
 
       await env.DB
         .prepare(
@@ -756,7 +766,8 @@ export default {
     }
 
     if (request.method === "POST" && path === "/api/commands/cancel") {
-      if (!(await authorizeRead(request, env))) {
+      const accessAuth = await authorizeCommand(request, env);
+      if (!accessAuth) {
         return jsonResponse({ error: "Unauthorized" }, 401, cors);
       }
       let body;

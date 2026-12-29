@@ -22,8 +22,14 @@ function base64UrlToUint8Array(str) {
 
 async function verifyAccessJwtIfConfigured(request, env) {
   const teamDomain = (env.CF_ACCESS_TEAM_DOMAIN || "").trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
-  const expectedAud = (env.CF_ACCESS_AUD || "").trim();
-  if (!teamDomain || !expectedAud) return { ok: true };
+  const expectedAudRaw = (env.CF_ACCESS_AUD || "").trim();
+  if (!teamDomain || !expectedAudRaw) {
+    return { ok: false, reason: "Cloudflare Access not configured (fail-closed)" };
+  }
+  const expectedAuds = expectedAudRaw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (expectedAuds.length === 0) {
+    return { ok: false, reason: "Cloudflare Access AUD missing (fail-closed)" };
+  }
 
   const token = request.headers.get("Cf-Access-Jwt-Assertion") || "";
   if (!token) return { ok: false, reason: "Missing Cf-Access-Jwt-Assertion header" };
@@ -40,7 +46,7 @@ async function verifyAccessJwtIfConfigured(request, env) {
       return { ok: false, reason: "Expired Access JWT" };
     }
     const audList = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    if (!audList.includes(expectedAud)) {
+    if (!audList.some((a) => expectedAuds.includes(a))) {
       return { ok: false, reason: "Invalid Access AUD" };
     }
     const expectedIss = `https://${teamDomain}`;

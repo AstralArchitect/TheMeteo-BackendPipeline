@@ -526,9 +526,9 @@ def run_r2_upload(
     t_global_start = time.time()
 
     # Cache-control : les fichiers binaires sont cachés quelques minutes,
-    # les métadonnées JSON ne doivent JAMAIS être servies périmées.
+    # les métadonnées JSON sont cachées 60s côté CDN pour éviter les lectures Class B R2 directes.
     bin_cache_control = "public, max-age=300, stale-while-revalidate=60"
-    json_cache_control = "public, max-age=0, no-cache, no-store, must-revalidate"
+    json_cache_control = "public, max-age=15, s-maxage=60, stale-while-revalidate=30"
 
     # Téléversement des fichiers binaires (.bin) en premier
     for local_path, target_key, ctype in files_to_upload:

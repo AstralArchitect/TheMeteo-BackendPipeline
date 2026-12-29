@@ -1,6 +1,9 @@
 name = "themeteo-telemetry-api"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
+# Conserver workers_dev = true jusqu'à la bascule du serveur Linux vers telemetry-api.19374629.xyz
+workers_dev = true
+preview_urls = false
 
 [[d1_databases]]
 binding = "DB"
@@ -12,8 +15,8 @@ STALE_ONLINE_SEC = "900"
 MISSED_WAKE_GRACE_SEC = "900"
 RETENTION_DAYS = "90"
 ALLOWED_ORIGIN = ""
-CF_ACCESS_TEAM_DOMAIN = ""
-CF_ACCESS_AUD = ""
+CF_ACCESS_TEAM_DOMAIN = "nameless-pine-91bb.cloudflareaccess.com"
+CF_ACCESS_AUD = "a7c88b0ff94f1c042276dc7877f0cfba655cd263851dea78f9509db16eb581ee,524efdaa3e709faa3bdfa4647f40b97732286abd2a9aa1813e9d65226b680df8"
 
 # Secrets à définir via `npx wrangler secret put` :
 # - INGEST_API_TOKEN : utilisé par l'agent Linux (POST /api/ingest)
