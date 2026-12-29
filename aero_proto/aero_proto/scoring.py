@@ -111,6 +111,19 @@ def _escalate(curr: str, level: str) -> str:
     return level if order[level] > order[curr] else curr
 
 
+def _round50(val: float) -> int:
+    return int(round(val / 50.0) * 50)
+
+
+def _fmt_alt_span_ft(base_ft: Optional[float], top_ft: Optional[float]) -> str:
+    if base_ft is None:
+        return "altitude"
+    b50 = _round50(float(base_ft))
+    if top_ft is None or abs(float(top_ft) - float(base_ft)) < 100.0:
+        return f"~{b50} ft AGL"
+    return f"{b50}–{_round50(float(top_ft))} ft AGL"
+
+
 def evaluate_hour(
     step: Dict[str, Any],
     limits: Dict[str, Any],
@@ -121,6 +134,8 @@ def evaluate_hour(
     has_lighted_runway: bool = False,
     grass_warning: Optional[Dict[str, Any]] = None,
     all_runways_grass: bool = False,
+    max_flight_alt_ft: Optional[int] = None,
+    profile_levels: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Evaluate one hourly AROME step against personal limits with transparent reasons."""
     status = "GO"
@@ -154,17 +169,19 @@ def evaluate_hour(
     if best_gust_xwind_kt is not None and best_gust_xwind_kt > limits["max_xwind_kt"] * 1.15:
         add("CAUTION", "XWIND_GUST", f"Travers rafale {best_gust_xwind_kt:.0f} kt")
 
-    # Ceiling bracket [low_ft, high_ft]
+    # Ceiling bracket [low_ft, high_ft] (rounded consistently to 50 ft)
     c_low = step.get("ceiling_low_ft")
     c_high = step.get("ceiling_high_ft")
     min_c = limits["min_ceiling_ft"]
     if c_high is not None:
+        lo50 = _round50(float(c_low or 0))
+        hi50 = _round50(float(c_high))
         if c_high < min_c:
-            add("NOGO", "CEIL", f"Plafond estimé {c_low}–{c_high} ft < limite {min_c:.0f} ft")
+            add("NOGO", "CEIL", f"Plafond estimé {lo50}–{hi50} ft < limite {min_c:.0f} ft")
         elif c_low is not None and c_low < min_c <= c_high:
-            add("CAUTION", "CEIL", f"Fourchette plafond à cheval sur la limite ({c_low}–{c_high} ft)")
+            add("CAUTION", "CEIL", f"Fourchette plafond à cheval sur la limite ({lo50}–{hi50} ft)")
         elif c_high < min_c + 500:
-            add("CAUTION", "CEIL", f"Plafond proche du minimum ({c_low}–{c_high} ft)")
+            add("CAUTION", "CEIL", f"Plafond proche du minimum ({lo50}–{hi50} ft)")
 
     # Fog 10 m & estimated visibility
     if step.get("fog_10m"):
@@ -184,17 +201,40 @@ def evaluate_hour(
         elif storm >= limits["max_storm_pct"]:
             add("CAUTION", "STORM", f"Risque convectif / orage ({storm} %)")
 
-    # Icing & Freezing rain
+    # Icing & Freezing rain (FZRA always NOGO; SLW filtered by max_flight_alt_ft + 500 ft buffer)
     ice_sev = step.get("icing_sev", 0)
+    ice_base = step.get("icing_base_ft")
+    ice_relevant = (
+        max_flight_alt_ft is None
+        or ice_base is None
+        or float(ice_base) <= float(max_flight_alt_ft) + 500.0
+    )
     if step.get("fzra_inversion"):
         add("NOGO", "FZRA", "Inversion positive en altitude (risque pluie verglaçante FZRA)")
-    elif ice_sev >= 2 and not limits["allow_icing"]:
-        add("CAUTION", "ICE", f"Givrage estimé modéré/fort ({step.get('icing_base_ft')}–{step.get('icing_top_ft')} ft AGL)")
-    elif ice_sev == 1 and not limits["allow_icing"]:
-        add("CAUTION", "ICE", f"Givrage léger possible ({step.get('icing_base_ft')}–{step.get('icing_top_ft')} ft AGL)")
+    elif ice_relevant and ice_sev >= 2 and not limits["allow_icing"]:
+        add("CAUTION", "ICE", f"Givrage estimé modéré/fort ({_fmt_alt_span_ft(ice_base, step.get('icing_top_ft'))})")
+    elif ice_relevant and ice_sev == 1 and not limits["allow_icing"]:
+        add("CAUTION", "ICE", f"Givrage léger possible ({_fmt_alt_span_ft(ice_base, step.get('icing_top_ft'))})")
 
-    # Turbulence & Shear
-    turb = step.get("turb_sev", 0)
+    # Turbulence (filtered by planned altitude band when profile levels are supplied) & Shear
+    if max_flight_alt_ft is not None and profile_levels:
+        band_tkes = [
+            float(lv.get("tke_m2s2") or 0.0)
+            for lv in profile_levels
+            if (lv.get("alt_agl_ft") or 0) <= float(max_flight_alt_ft) + 500.0
+        ]
+        max_tke = max(band_tkes) if band_tkes else 0.0
+        if max_tke >= 3.5:
+            turb = 3
+        elif max_tke >= 1.5:
+            turb = 2
+        elif max_tke >= 0.5:
+            turb = 1
+        else:
+            turb = 0
+    else:
+        turb = step.get("turb_sev", 0)
+
     if turb >= 3 or turb > limits["max_turb_sev"] + 1:
         add("NOGO", "TURB", f"Turbulence TKE forte (niveau {turb}/3)")
     elif turb > limits["max_turb_sev"]:

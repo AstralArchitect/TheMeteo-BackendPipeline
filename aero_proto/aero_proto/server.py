@@ -27,9 +27,12 @@ from .constants import (
 )
 from .live_feeds import LiveAviationFeeds
 from .physics import (
+    FLIGHT_BANDS,
     analyze_ceiling_detail,
     carb_icing_risk,
+    compute_comfort_info,
     compute_flyable_windows,
+    compute_fog_and_trend_insight,
     density_altitude_info,
     detect_vertical_diagnostics,
     estimate_qfe_hpa,
@@ -38,6 +41,7 @@ from .physics import (
     initial_bearing_deg,
     lcl_agl_ft,
     magnetic_declination_deg,
+    recommend_flight_altitude,
     runway_sun_glare,
     runway_wind_components,
     semicircular_vfr_check,
@@ -296,6 +300,7 @@ def airport_briefing(
     request: Request,
     preset: str = Query("ulm_multiaxe"),
     hour_idx: Optional[int] = Query(None),
+    flight_band: str = Query("nav"),
 ):
     if not STORE.is_ready:
         STORE.reload()
@@ -307,6 +312,9 @@ def airport_briefing(
     ap = CATALOG.get(ident)
     if ap is None:
         raise HTTPException(status_code=404, detail=f"Terrain '{ident}' introuvable dans OurAirports (France+frontières).")
+
+    band_key = flight_band if flight_band in FLIGHT_BANDS else "nav"
+    max_flight_alt_ft = FLIGHT_BANDS[band_key]
 
     lat, lon = float(ap["lat"]), float(ap["lon"])
     sfc = STORE.read_sfc_point(lat, lon)
@@ -328,27 +336,42 @@ def airport_briefing(
         elev_diff_m = int(ap["elev_m"] - sfc["model_orog_m"])
 
     # Runway saturation alert for grass/unpaved runways (computed BEFORE scoring)
-    rh = sfc["runway_precip_history"]
-    r24 = rh.get("rain_24h_mm")
-    r48 = rh.get("rain_48h_mm")
-    r72 = rh.get("rain_72h_mm")
-    r_tot = sum(x for x in (r24, r48, r72) if x is not None) if any(x is not None for x in (r24, r48, r72)) else None
-    grass_warning = None
-    if has_grass and r_tot is not None:
-        if r_tot >= 30.0 or (r24 is not None and r24 >= 15.0):
-            grass_warning = {"level": "NOGO", "label": "Piste herbe probablement détrempée", "total_72h_mm": round(r_tot, 1)}
-        elif r_tot >= 15.0 or (r24 is not None and r24 >= 7.0):
-            grass_warning = {"level": "CAUTION", "label": "Piste herbe possiblement humide / grasse", "total_72h_mm": round(r_tot, 1)}
-        else:
-            grass_warning = {"level": "GO", "label": "Cumul récent modéré / faible", "total_72h_mm": round(r_tot, 1)}
+    def _grass_warning_for(rh_obj: Dict[str, Any], has_g: bool) -> Optional[Dict[str, Any]]:
+        r24_v = rh_obj.get("rain_24h_mm")
+        r48_v = rh_obj.get("rain_48h_mm")
+        r72_v = rh_obj.get("rain_72h_mm")
+        r_sum = sum(x for x in (r24_v, r48_v, r72_v) if x is not None) if any(x is not None for x in (r24_v, r48_v, r72_v)) else None
+        if not has_g or r_sum is None:
+            return None
+        if r_sum >= 30.0 or (r24_v is not None and r24_v >= 15.0):
+            return {"level": "NOGO", "label": "Piste herbe probablement détrempée", "total_72h_mm": round(r_sum, 1)}
+        if r_sum >= 15.0 or (r24_v is not None and r24_v >= 7.0):
+            return {"level": "CAUTION", "label": "Piste herbe possiblement humide / grasse", "total_72h_mm": round(r_sum, 1)}
+        return {"level": "GO", "label": "Cumul récent modéré / faible", "total_72h_mm": round(r_sum, 1)}
 
-    # Compute per-hour QFU wind, DA, QFE, LCL, perf, ceiling detail, carb icing, and GO/CAUTION/NOGO score
+    rh = sfc["runway_precip_history"]
+    grass_warning = _grass_warning_for(rh, has_grass)
+
+    # Compute per-hour vertical diagnostics BEFORE scoring so turbulence filters by flight_band
     enriched_hours = []
     profiles_diag = []
     raw_profiles = prof["hourly_profiles"]
     for i, step in enumerate(hourly):
         step = {**step, "vis_est_raw_m": step.get("vis_est_m")}
         step["vis_est_m"] = estimate_vis_from_sfc_step(step)
+        if i < len(raw_profiles):
+            diag = detect_vertical_diagnostics(
+                raw_profiles[i],
+                step.get("t2m_c"),
+                step.get("td2m_c"),
+                orog_m,
+                lat,
+                lon,
+            )
+        else:
+            diag = {"levels": [], "inversions": [], "max_wind": None, "max_tke": None}
+        profiles_diag.append(diag)
+
         rw = runway_wind_components(
             step.get("wind_dir_true"), step.get("wind_kt"), step.get("gust_kt"),
             ap.get("runways", []), lat, lon,
@@ -365,6 +388,8 @@ def airport_briefing(
             has_lighted_runway=has_lighted,
             grass_warning=grass_warning,
             all_runways_grass=all_grass,
+            max_flight_alt_ft=max_flight_alt_ft,
+            profile_levels=diag["levels"],
         )
         da = density_altitude_info(elev_ft, step.get("qnh_hpa"), step.get("t2m_c"))
         qfe = estimate_qfe_hpa(step.get("qnh_hpa"), elev_ft, step.get("t2m_c"))
@@ -378,6 +403,9 @@ def airport_briefing(
             headwind_kt=best_hw,
         )
         ceil_det = analyze_ceiling_detail(step, orog_ft)
+        eph_h = solar_ephemeris(lat, lon, datetime.fromtimestamp(step["valid_ts_utc"], tz=timezone.utc))
+        alt_advice = recommend_flight_altitude(step, diag["levels"], max_flight_alt_ft)
+        comfort = compute_comfort_info(step, diag["levels"], eph_h, max_flight_alt_ft)
         enriched_hours.append({
             **step,
             "verdict": ev["status"],
@@ -391,20 +419,9 @@ def airport_briefing(
             "carb_icing": carb,
             "perf_estimate": perf,
             "ceiling_detail": ceil_det,
+            "alt_advice": alt_advice,
+            "comfort": comfort,
         })
-        if i < len(raw_profiles):
-            profiles_diag.append(
-                detect_vertical_diagnostics(
-                    raw_profiles[i],
-                    step.get("t2m_c"),
-                    step.get("td2m_c"),
-                    orog_m,
-                    lat,
-                    lon,
-                )
-            )
-        else:
-            profiles_diag.append({"levels": [], "inversions": [], "max_wind": None, "max_tke": None})
 
     # If a live direct METAR exists, compute derived operational parameters from OBSERVED values
     metar_derived = None
@@ -453,16 +470,49 @@ def airport_briefing(
     glare_ends = sel_step["runway_wind"]["ends"] if sel_step else []
     sun_glare = runway_sun_glare(eph_sel["sun_azimuth_deg"], eph_sel["sun_elevation_deg"], glare_ends)
 
-    # Flyable windows across 48h
+    # Flyable windows across 48h + fog/stratus evolution insight
     flyable_windows = compute_flyable_windows(enriched_hours, allow_night=bool(limits.get("allow_night")))
+    fog_insight = compute_fog_and_trend_insight(enriched_hours, sel_i)
 
-    # Nearest alternates
+    # Nearest alternates with full 48h AROME verdict evaluation
     alternates = CATALOG.find_nearest(lat, lon, limit=6, min_runway_m=450, exclude_idents={ap["ident"]}, max_dist_nm=50.0)
     metar_map, _ = LIVE.metars.get()
     for alt in alternates:
         mm = (metar_map or {}).get(alt["ident"])
         alt["flt_cat"] = mm["flt_cat"] if mm else None
         alt["metar_age_min"] = mm["age_min"] if mm else None
+        alt_lat, alt_lon = float(alt["lat"]), float(alt["lon"])
+        alt_rwys = alt.get("runways", [])
+        alt_has_lighted = any(r.get("lighted") for r in alt_rwys)
+        alt_has_grass = any(r.get("is_grass") for r in alt_rwys)
+        alt_all_grass = bool(alt_rwys) and all(r.get("is_grass") for r in alt_rwys)
+        alt_sfc = STORE.read_sfc_point(alt_lat, alt_lon)
+        alt_gw = _grass_warning_for(alt_sfc["runway_precip_history"], alt_has_grass)
+        verdicts = []
+        for st_raw in alt_sfc["hourly"]:
+            st = {**st_raw, "vis_est_m": estimate_vis_from_sfc_step(st_raw)}
+            arw = runway_wind_components(st.get("wind_dir_true"), st.get("wind_kt"), st.get("gust_kt"), alt_rwys, alt_lat, alt_lon)
+            ab = arw.get("best_qfu")
+            aev = evaluate_hour(
+                st, limits, alt_lat, alt_lon,
+                best_xwind_kt=ab["crosswind_kt"] if ab else None,
+                best_gust_xwind_kt=ab["gust_crosswind_kt"] if ab else None,
+                has_lighted_runway=alt_has_lighted,
+                grass_warning=alt_gw,
+                all_runways_grass=alt_all_grass,
+                max_flight_alt_ft=max_flight_alt_ft,
+            )
+            verdicts.append({
+                "v": aev["status"],
+                "cl": st.get("ceiling_low_ft"),
+                "ch": st.get("ceiling_high_ft"),
+                "vis": st.get("vis_est_m"),
+                "w": st.get("wind_kt"),
+                "g": st.get("gust_kt"),
+                "xw": ab["crosswind_kt"] if ab else None,
+                "qfu": ab["qfu"] if ab else None,
+            })
+        alt["hourly_verdicts"] = verdicts
 
     prof_sel = profiles_diag[sel_i]["levels"] if sel_i < len(profiles_diag) else []
 
@@ -470,6 +520,8 @@ def airport_briefing(
         "airport": ap,
         "declination_deg": magnetic_declination_deg(lat, lon),
         "all_runways_grass": all_grass,
+        "flight_band": band_key,
+        "max_flight_alt_ft": max_flight_alt_ft,
         "model": {
             "name": "AROME 0.025° (Météo-France)",
             "run_utc": sfc["run_utc"],
@@ -493,6 +545,7 @@ def airport_briefing(
         "ephemeris_days": eph_days,
         "sun_glare": sun_glare,
         "flyable_windows": flyable_windows,
+        "fog_insight": fog_insight,
         "runway_precip_history": rh,
         "grass_warning": grass_warning,
         "live": live,

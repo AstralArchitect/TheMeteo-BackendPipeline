@@ -1,9 +1,29 @@
 (() => {
   "use strict";
 
+  const FR_DAYS = ["Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam"];
+  const AIRAC_MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+  const VALID_PRESETS = new Set(["ulm_multiaxe", "avion_ecole", "avion_voyage", "vfr_nuit"]);
+  const VALID_BANDS = new Set(["tpd", "local", "nav"]);
+
+  function readStoredTzMode() {
+    try {
+      const v = localStorage.getItem("aero_tz_mode");
+      return v === "utc" ? "utc" : "local";
+    } catch (_) {
+      return "local";
+    }
+  }
+
   const state = {
     currentIcao: "LFPN",
     preset: "ulm_multiaxe",
+    flightBand: "nav",
+    userPickedBand: false,
+    tzMode: readStoredTzMode(), // "local" | "utc"
+    altFilter: "all",           // "all" | "go" | "paved"
+    autoJumpedFromNight: false,
+    initialHashTarget: null,
     presets: [],
     overrides: {},
     hourIdx: null,
@@ -24,6 +44,11 @@
   // ============================================================================
   // HELPERS
   // ============================================================================
+
+  function round50(v) {
+    if (v === null || v === undefined || Number.isNaN(Number(v))) return null;
+    return Math.round(Number(v) / 50) * 50;
+  }
 
   function fmtNum(v, dec = 0, unit = "") {
     if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
@@ -53,7 +78,18 @@
     if (!step || step.ceiling_high_ft === null || step.ceiling_high_ft === undefined) {
       return "CAVOK / > 10 000 ft";
     }
-    return `${step.ceiling_low_ft ?? 0}–${step.ceiling_high_ft} ft`;
+    const lo = round50(step.ceiling_low_ft ?? 0);
+    const hi = round50(step.ceiling_high_ft);
+    return `${lo}–${hi} ft`;
+  }
+
+  function fmtIcingSpan(step) {
+    if (!step) return "—";
+    const b = round50(step.icing_base_ft);
+    const t = round50(step.icing_top_ft);
+    if (b === null && t === null) return "—";
+    if (b === null || t === null || b === t) return `~${b ?? t} ft AGL`;
+    return `${b}–${t} ft AGL`;
   }
 
   function fmtVis(m) {
@@ -63,6 +99,264 @@
     return `${m} m`;
   }
 
+  function fmtSlotParts(tsUtc, fallbackStep = null) {
+    if (tsUtc !== null && tsUtc !== undefined && !Number.isNaN(Number(tsUtc))) {
+      const dt = new Date(Number(tsUtc) * 1000);
+      const isUtc = state.tzMode === "utc";
+      const dow = FR_DAYS[isUtc ? dt.getUTCDay() : dt.getDay()];
+      const dd = String(isUtc ? dt.getUTCDate() : dt.getDate()).padStart(2, "0");
+      const mm = String((isUtc ? dt.getUTCMonth() : dt.getMonth()) + 1).padStart(2, "0");
+      const hh = String(isUtc ? dt.getUTCHours() : dt.getHours()).padStart(2, "0");
+      const mi = String(isUtc ? dt.getUTCMinutes() : dt.getMinutes()).padStart(2, "0");
+      const suffix = isUtc ? "Z" : "";
+      return {
+        dayName: dow,
+        dateShort: `${dd}/${mm}`,
+        dayLabel: `${dow} ${dd}/${mm}`,
+        hh,
+        hhmm: `${hh}:${mi}${suffix}`,
+        hourTick: `${hh}${isUtc ? "Z" : "h"}`,
+        isMidnight: hh === "00" && mi === "00",
+      };
+    }
+    const dl = (fallbackStep && fallbackStep.day_label) || "";
+    const u = (fallbackStep && fallbackStep.valid_hhmm_utc) || "—";
+    return {
+      dayName: dl.slice(0, 3),
+      dateShort: dl.slice(4, 9),
+      dayLabel: dl,
+      hh: u.slice(0, 2),
+      hhmm: u,
+      hourTick: u.slice(0, 2) + "Z",
+      isMidnight: u === "00:00Z",
+    };
+  }
+
+  function fmtSlotTime(step, opts = {}) {
+    if (!step) return "—";
+    const p = fmtSlotParts(step.valid_ts_utc, step);
+    const tz = state.tzMode === "utc" ? "" : " loc.";
+    if (opts.compact) return `${p.dayLabel} ${p.hhmm}`;
+    if (opts.withStep) return `${p.dayLabel} · ${p.hhmm}${tz} (H+${step.step_hour})`;
+    return `${p.dayLabel} · ${p.hhmm}${opts.withTz ? tz : ""}`;
+  }
+
+  function fmtClockShort(tsUtc) {
+    return fmtSlotParts(tsUtc).hhmm;
+  }
+
+  function fmtUtcHhmmForTz(hhmmUtc, refTsSec = null) {
+    if (!hhmmUtc || typeof hhmmUtc !== "string") return "—";
+    const m = hhmmUtc.match(/(\d{1,2}):(\d{2})/);
+    if (!m) return hhmmUtc;
+    if (state.tzMode === "utc") return `${m[1].padStart(2, "0")}:${m[2]}Z`;
+    const base = refTsSec ? new Date(Number(refTsSec) * 1000) : new Date();
+    const dt = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(), Number(m[1]), Number(m[2]), 0));
+    return `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function fmtWindowRange(win) {
+    if (win && win.start_ts_utc !== undefined && win.end_ts_utc !== undefined && win.start_ts_utc !== null && win.end_ts_utc !== null) {
+      const p1 = fmtSlotParts(win.start_ts_utc);
+      const p2 = fmtSlotParts(win.end_ts_utc);
+      return `${p1.dayName} ${p1.dateShort} ${p1.hhmm.replace("Z", "")}–${p2.hhmm}`;
+    }
+    return `${win.day_label || ""} ${String(win.start_hhmm || "").slice(0, 5)}–${String(win.end_hhmm || "").slice(0, 5)}Z`;
+  }
+
+  function currentAiracSlug(nowDate = new Date()) {
+    const anchor = Date.UTC(2026, 11, 24);
+    const cycleMs = 28 * 86400 * 1000;
+    const cycles = Math.floor((nowDate.getTime() - anchor) / cycleMs);
+    const eff = new Date(anchor + cycles * cycleMs);
+    const dd = String(eff.getUTCDate()).padStart(2, "0");
+    return `eAIP_${dd}_${AIRAC_MONTHS[eff.getUTCMonth()]}_${eff.getUTCFullYear()}`;
+  }
+
+  function buildVacLink(ap) {
+    const ident = String((ap && ap.ident) || "").toUpperCase();
+    if (/^LF[A-Z]{2}$/.test(ident)) {
+      const slug = currentAiracSlug();
+      return {
+        url: `https://www.sia.aviation-civile.gouv.fr/media/dvd/${slug}/Atlas-VAC/PDF_AIPparSSection/VAC/AD/AD-2.${ident}.pdf`,
+        label: `VAC ${ident} (PDF) ↗`,
+      };
+    }
+    if (/^LF\d{4}$/.test(ident)) {
+      return {
+        url: `https://basulm.ffplum.fr/PDF/${ident}.pdf`,
+        label: `Fiche BasULM ${ident} ↗`,
+      };
+    }
+    return {
+      url: "https://www.sia.aviation-civile.gouv.fr/",
+      label: "SIA · VAC & AIP ↗",
+    };
+  }
+
+  function svgMiniRunwayCompass(bestQfu, windDirTrue, maxXwindKt = 12) {
+    const size = 42;
+    const cx = 21;
+    const cy = 21;
+    const r = 17;
+    const qfuHdg = bestQfu && bestQfu.hdg_true !== undefined && bestQfu.hdg_true !== null
+      ? Number(bestQfu.hdg_true)
+      : null;
+    const rwySvg = qfuHdg !== null
+      ? `<g transform="rotate(${Math.round(qfuHdg)} ${cx} ${cy})"><rect x="${cx - 2.6}" y="6" width="5.2" height="30" rx="1.8" fill="rgba(100,116,139,0.55)"/><line x1="${cx}" y1="8.5" x2="${cx}" y2="33.5" stroke="#FFFFFF" stroke-width="0.9" stroke-dasharray="2.5 2.5"/></g>`
+      : `<circle cx="${cx}" cy="${cy}" r="3" fill="var(--muted)"/>`;
+
+    let windSvg = "";
+    if (windDirTrue !== null && windDirTrue !== undefined && !Number.isNaN(Number(windDirTrue))) {
+      const xw = bestQfu ? Number(bestQfu.crosswind_kt || 0) : 0;
+      const wCol = bestQfu
+        ? (xw > maxXwindKt ? "var(--nogo)" : xw > maxXwindKt * 0.75 ? "var(--caution)" : "var(--go)")
+        : "var(--primary)";
+      // Arrow shows wind blowing FROM windDirTrue toward center (at 0 deg, points from top downward)
+      const rot = ((Math.round(Number(windDirTrue)) % 360) + 360) % 360;
+      windSvg = `<g transform="rotate(${rot} ${cx} ${cy})"><line x1="${cx}" y1="3" x2="${cx}" y2="17" stroke="${wCol}" stroke-width="2.2" stroke-linecap="round"/><polygon points="${cx},20 ${cx - 3.6},13.5 ${cx + 3.6},13.5" fill="${wCol}"/></g>`;
+    }
+    return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">
+      <circle cx="${cx}" cy="${cy}" r="${r}" fill="var(--surface-soft)" stroke="var(--card-border)" stroke-width="1"/>
+      <text x="${cx}" y="5.5" text-anchor="middle" font-size="4.8" font-weight="800" fill="var(--muted)" font-family="ui-monospace, monospace">N</text>
+      ${rwySvg}
+      ${windSvg}
+    </svg>`;
+  }
+
+  function computeDynamicFogInsight(hourly, startIdx) {
+    if (!hourly || !hourly.length) return null;
+    const sIdx = Math.max(0, Math.min(hourly.length - 1, Number(startIdx) || 0));
+    const isLowImc = (st) => {
+      if (st.fog_10m) return true;
+      if (st.vis_est_m !== null && st.vis_est_m !== undefined && st.vis_est_m < 5000) return true;
+      if (st.ceiling_high_ft !== null && st.ceiling_high_ft !== undefined && st.ceiling_high_ft < 1500) return true;
+      return false;
+    };
+    const cur = hourly[sIdx];
+    const endScan = Math.min(hourly.length, sIdx + 19);
+    if (isLowImc(cur)) {
+      const hasFog = Boolean(cur.fog_10m || (cur.vis_est_m !== null && cur.vis_est_m < 3000));
+      for (let j = sIdx + 1; j < endScan; j++) {
+        if (!isLowImc(hourly[j])) {
+          return { kind: "CLEARING", ts_utc: hourly[j].valid_ts_utc, hour_idx: j, has_fog: hasFog };
+        }
+      }
+      return { kind: "PERSISTENT", ts_utc: null, hour_idx: null, has_fog: hasFog };
+    }
+    for (let j = sIdx + 1; j < endScan; j++) {
+      const hj = hourly[j];
+      if (isLowImc(hj)) {
+        const hasFog = Boolean(hj.fog_10m || (hj.vis_est_m !== null && hj.vis_est_m < 3000));
+        let endIdx = null;
+        let endTs = null;
+        for (let k = j + 1; k < Math.min(hourly.length, j + 15); k++) {
+          if (!isLowImc(hourly[k])) {
+            endIdx = k;
+            endTs = hourly[k].valid_ts_utc;
+            break;
+          }
+        }
+        return { kind: "DEGRADING", start_ts_utc: hj.valid_ts_utc, start_idx: j, end_ts_utc: endTs, end_idx: endIdx, has_fog: hasFog };
+      }
+    }
+    return null;
+  }
+
+  function parseUrlHash() {
+    const raw = (window.location.hash || "").replace(/^#/, "");
+    if (!raw) return;
+    const hp = new URLSearchParams(raw);
+    const icao = hp.get("icao");
+    if (icao && /^[A-Z0-9]{3,7}$/i.test(icao.trim())) {
+      state.currentIcao = icao.trim().toUpperCase();
+    }
+    const preset = hp.get("preset");
+    if (preset && VALID_PRESETS.has(preset)) {
+      state.preset = preset;
+    }
+    const alt = hp.get("alt");
+    if (alt && VALID_BANDS.has(alt)) {
+      state.flightBand = alt;
+      state.userPickedBand = true;
+    }
+    const tz = hp.get("tz");
+    if (tz === "utc" || tz === "local") {
+      state.tzMode = tz;
+    }
+    const t = hp.get("t");
+    if (t && /^\d{9,12}$/.test(t)) {
+      state.initialHashTarget = Number(t);
+    }
+  }
+
+  function syncUrlHash() {
+    const hp = new URLSearchParams();
+    hp.set("icao", state.currentIcao);
+    const h = state.briefing && state.briefing.hourly && state.briefing.hourly[state.hourIdx];
+    if (h && h.valid_ts_utc) hp.set("t", String(Math.round(h.valid_ts_utc)));
+    hp.set("preset", state.preset);
+    hp.set("alt", state.flightBand);
+    hp.set("tz", state.tzMode);
+    const nextHash = `#${hp.toString()}`;
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(null, "", nextHash);
+    }
+  }
+
+  async function shareBriefingToFi() {
+    const d = state.briefing;
+    if (!d) return;
+    const h = d.hourly[state.hourIdx] || d.hourly[0];
+    if (!h) return;
+    syncUrlHash();
+    const tzTag = state.tzMode === "utc" ? " UTC" : " loc.";
+    const p = fmtSlotParts(h.valid_ts_utc, h);
+    const bandLbl = state.flightBand === "tpd" ? "TdP 1500 ft" : state.flightBand === "local" ? "Local 3000 ft" : "Nav 5500+ ft";
+    const best = h.best_qfu || (h.runway_wind && h.runway_wind.best_qfu);
+    const gustTxt = h.gust_kt && h.gust_kt > (h.wind_kt ?? 0) + 1 ? `G${Math.round(h.gust_kt)}` : "";
+    const qfuTxt = best ? ` · QFU ${best.qfu} (trav ${best.crosswind_kt.toFixed(0)} kt)` : "";
+    const lines = [
+      `Briefing ${d.airport.ident} (${d.airport.municipality || d.airport.name}) — ${p.dayLabel} ${p.hhmm}${tzTag}`,
+      `Profil : ${(d.limits && d.limits.label) || state.preset} · ${bandLbl}`,
+      `Statut : ${statusFr(h.verdict)}`,
+      `Plafond : ${fmtCeilingBracket(h)} AGL · Visi : ${fmtVis(h.vis_est_m)}`,
+      `Vent 10 m : ${fmtDir(h.wind_dir_true)} / ${Math.round(h.wind_kt ?? 0)}${gustTxt} kt${qfuTxt}`,
+      `QNH : ${h.qnh_hpa != null ? Math.round(h.qnh_hpa) : "—"} hPa · T/Td : ${fmtNum(h.t2m_c, 0)}°/${fmtNum(h.td2m_c, 0)}°C · Orage ${h.storm_prob_pct ?? 0}%`,
+    ];
+    if (h.alt_advice && h.alt_advice.label) lines.push(h.alt_advice.label);
+    if (h.comfort && h.comfort.level) lines.push(`Confort : ${h.comfort.level} — ${h.comfort.summary}`);
+    lines.push(window.location.href);
+    const text = lines.join("\n");
+
+    let copied = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch (_) {}
+    if (!copied) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { copied = document.execCommand("copy"); } catch (_) {}
+      document.body.removeChild(ta);
+    }
+    const btn = $("btn-share-briefing");
+    if (btn) {
+      btn.textContent = copied ? "Copié ✓" : "Erreur";
+      btn.classList.toggle("copied", copied);
+      setTimeout(() => {
+        btn.textContent = "Partager FI";
+        btn.classList.remove("copied");
+      }, 2200);
+    }
+  }
+
   function statusFr(st) {
     if (st === "GO") return "GO";
     if (st === "CAUTION") return "VIGILANCE";
@@ -70,8 +364,8 @@
     return st || "—";
   }
 
-  function fltCatBadge(cat) {
-    if (!cat) return '<span class="badge badge-neutral">SANS METAR</span>';
+  function fltCatBadge(cat, hideEmpty = false) {
+    if (!cat) return hideEmpty ? "" : '<span class="badge badge-neutral">SANS METAR</span>';
     const cls = { VFR: "badge-vfr", MVFR: "badge-mvfr", IFR: "badge-ifr", LIFR: "badge-lifr" }[cat] || "badge-neutral";
     return `<span class="badge ${cls}">${escapeHtml(cat)}</span>`;
   }
@@ -91,6 +385,7 @@
   function limitsQueryString() {
     const p = new URLSearchParams();
     p.set("preset", state.preset);
+    p.set("flight_band", state.flightBand);
     for (const [k, v] of Object.entries(state.overrides)) {
       if (v !== null && v !== undefined && v !== "") p.set(k, String(v));
     }
@@ -148,12 +443,22 @@
   // CLOCK & THEME
   // ============================================================================
 
+  function syncTzUi() {
+    const btn = $("btn-tz-toggle");
+    if (btn) {
+      btn.textContent = state.tzMode === "utc" ? "UTC" : "Loc.";
+      btn.classList.toggle("is-utc", state.tzMode === "utc");
+    }
+    const hdr = $("table48-tz-hdr");
+    if (hdr) hdr.textContent = state.tzMode === "utc" ? "Heure UTC" : "Heure loc.";
+  }
+
   function updateClock() {
     const now = new Date();
     const utc = `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}Z`;
-    const loc = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")} LOC`;
+    const loc = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")} loc.`;
     const cl = $("live-clock");
-    if (cl) cl.textContent = `${utc} · ${loc}`;
+    if (cl) cl.textContent = state.tzMode === "utc" ? `${utc} · ${loc}` : `${loc} · ${utc}`;
   }
 
   const SKY_ICONS = {
@@ -333,8 +638,8 @@
         <line x1="${padX - 4}" y1="${baseY}" x2="${W - padX + 4}" y2="${baseY}" stroke="var(--canvas-grid)" stroke-width="1.2"/>
         <path d="${pts}" fill="none" stroke="var(--primary)" stroke-width="2" opacity="0.65"/>
         ${dot}
-        <text x="${padX}" y="${H - 4}" font-size="8.5" font-family="ui-monospace, monospace" fill="var(--muted)">LS-30 ${escapeHtml(eph.aero_day_start_utc || "")}</text>
-        <text x="${W - padX}" y="${H - 4}" text-anchor="end" font-size="8.5" font-family="ui-monospace, monospace" fill="var(--muted)">CS+30 ${escapeHtml(eph.aero_night_start_utc || "")}</text>
+        <text x="${padX}" y="${H - 4}" font-size="8.5" font-family="ui-monospace, monospace" fill="var(--muted)">LS-30 ${escapeHtml(fmtUtcHhmmForTz(eph.aero_day_start_utc))}</text>
+        <text x="${W - padX}" y="${H - 4}" text-anchor="end" font-size="8.5" font-family="ui-monospace, monospace" fill="var(--muted)">CS+30 ${escapeHtml(fmtUtcHhmmForTz(eph.aero_night_start_utc))}</text>
       </svg>`;
   }
 
@@ -379,6 +684,8 @@
   // ============================================================================
 
   async function init() {
+    parseUrlHash();
+    syncTzUi();
     updateClock();
     setInterval(updateClock, 15000);
 
@@ -406,9 +713,10 @@
       if (curPr && $("top-profile-label")) $("top-profile-label").textContent = curPr.label;
 
       if (health.run_utc) {
-        const hhmm = health.run_utc.slice(11, 16) + "Z";
-        if ($("run-badge")) $("run-badge").textContent = `Run ${hhmm}`;
-        if ($("run-badge-mobile")) $("run-badge-mobile").textContent = `${hhmm} · ${fmtAge(health.run_age_min)}`;
+        const runTs = Math.floor(Date.parse(health.run_utc) / 1000);
+        const runLbl = Number.isNaN(runTs) ? health.run_utc.slice(11, 16) + "Z" : fmtUtcHhmmForTz(health.run_utc.slice(11, 16) + "Z", runTs);
+        if ($("run-badge")) $("run-badge").textContent = `Run ${runLbl}`;
+        if ($("run-badge-mobile")) $("run-badge-mobile").textContent = `${runLbl} · ${fmtAge(health.run_age_min)}`;
       } else {
         if ($("run-badge")) $("run-badge").textContent = "AROME absent";
         if ($("run-badge-mobile")) $("run-badge-mobile").textContent = "AROME absent";
@@ -510,6 +818,7 @@
           preset: state.preset,
           overrides: state.overrides,
           hourIdx: keepHour && state.hourIdx !== null ? state.hourIdx : null,
+          flightBand: state.flightBand,
         });
       } else {
         const res = await fetch(`/api/airport/${encodeURIComponent(state.currentIcao)}?${qs}${hrParam}`);
@@ -521,11 +830,11 @@
         data = await res.json();
       }
       state.briefing = data;
-      state.hourIdx = data.selected_hour_idx;
+      const hourly = data.hourly || [];
       const nowSec = Date.now() / 1000;
       let bestIdx = data.selected_hour_idx ?? 0;
       let bestDiff = Infinity;
-      (data.hourly || []).forEach((st, i) => {
+      hourly.forEach((st, i) => {
         const diff = Math.abs((st.valid_ts_utc || 0) - nowSec);
         if (diff < bestDiff) {
           bestDiff = diff;
@@ -533,13 +842,44 @@
         }
       });
       state.nowHourIdx = bestIdx;
-      applyThemeAndSky(data.hourly && data.hourly[state.nowHourIdx]);
+
+      const hadHashTarget = state.initialHashTarget !== null;
+      if (hadHashTarget && hourly.length) {
+        let hIdx = 0;
+        let hDiff = Infinity;
+        hourly.forEach((st, i) => {
+          const diff = Math.abs((st.valid_ts_utc || 0) - state.initialHashTarget);
+          if (diff < hDiff) {
+            hDiff = diff;
+            hIdx = i;
+          }
+        });
+        state.hourIdx = hIdx;
+        state.autoJumpedFromNight = false;
+        state.initialHashTarget = null;
+      } else if (!keepHour) {
+        state.hourIdx = data.selected_hour_idx;
+        state.autoJumpedFromNight = false;
+        const allowNight = Boolean(data.limits && data.limits.allow_night);
+        if (!allowNight && hourly[bestIdx] && hourly[bestIdx].is_aero_night) {
+          const firstDay = hourly.findIndex((st, i) => i >= bestIdx && !st.is_aero_night);
+          if (firstDay >= 0 && firstDay !== bestIdx) {
+            state.hourIdx = firstDay;
+            state.autoJumpedFromNight = true;
+          }
+        }
+      } else {
+        state.hourIdx = Math.max(0, Math.min(Math.max(0, hourly.length - 1), data.selected_hour_idx ?? state.hourIdx ?? 0));
+      }
+
+      applyThemeAndSky(hourly[state.nowHourIdx]);
       if (!keepHour) closeSlotDetail();
       syncLimitsDrawer(data.limits);
       if (state.qfuSource === "metar" && !data.live.metar) {
         state.qfuSource = "model";
       }
-      populateHourSelectors(data.hourly);
+      populateHourSelectors(hourly);
+      syncUrlHash();
       renderTerrain();
       const ribbon = $("timeline-ribbon");
       const selBtn = ribbon && ribbon.querySelector(".tl-cell.selected");
@@ -555,7 +895,7 @@
   function populateHourSelectors(hourly) {
     if (!hourly || !hourly.length) return;
     const opts = hourly
-      .map((st, i) => `<option value="${i}">H+${st.step_hour} (${st.day_label} ${st.valid_hhmm_utc})</option>`)
+      .map((st, i) => `<option value="${i}">${escapeHtml(fmtSlotTime(st, { withStep: true }))}</option>`)
       .join("");
     const rtSel = $("rt-dep-hour");
     if (rtSel && rtSel.options.length !== hourly.length) {
@@ -569,17 +909,104 @@
     }
   }
 
-  function setSelectedHour(idx) {
+  function setSelectedHour(idx, opts = {}) {
     if (!state.briefing || !state.briefing.hourly.length) return;
     state.hourIdx = Math.max(0, Math.min(state.briefing.hourly.length - 1, Number(idx)));
-    $("det-hour-select").value = String(state.hourIdx);
+    if (!opts.keepNightJumpBanner) state.autoJumpedFromNight = false;
+    if ($("det-hour-select")) $("det-hour-select").value = String(state.hourIdx);
+    syncUrlHash();
     renderTerrain();
     renderDetails();
+  }
+
+  function buildTimelineRibbonHtml(hourly, activeIdx) {
+    return hourly
+      .map((st, i) => {
+        const p = fmtSlotParts(st.valid_ts_utc, st);
+        const prevP = i > 0 ? fmtSlotParts(hourly[i - 1].valid_ts_utc, hourly[i - 1]) : null;
+        const newDay = i > 0 && (p.isMidnight || (prevP && prevP.dateShort !== p.dateShort));
+        const firstDayAfterNight = !st.is_aero_night && i > 0 && hourly[i - 1].is_aero_night;
+        const showDay = i === 0 || firstDayAfterNight || (newDay && !st.is_aero_night);
+        const dayLbl = showDay ? p.dateShort : "&nbsp;";
+        const titleTxt = `${p.dayLabel} ${p.hhmm} (H+${st.step_hour}) — ${statusFr(st.verdict)}`;
+        return `
+          <button class="tl-cell status-${st.verdict} ${st.is_aero_night ? "night" : ""} ${newDay ? "day-sep" : ""} ${i === activeIdx ? "selected" : ""}" data-idx="${i}" title="${escapeHtml(titleTxt)}">
+            <div class="tl-day">${dayLbl}</div>
+            <div>${p.hh}<span class="tl-hr-suffix">${state.tzMode === "utc" ? "Z" : "h"}</span></div>
+          </button>`;
+      })
+      .join("");
   }
 
   // ============================================================================
   // NIVEAU 1 : TERRAIN (Synthèse & Décision)
   // ============================================================================
+
+  function renderOfficialLinksBar(ap) {
+    const bar = $("official-links-bar");
+    if (!bar) return;
+    const vac = buildVacLink(ap);
+    bar.innerHTML =
+      `<a class="btn-aeroweb" href="https://aviation.meteo.fr/" target="_blank" rel="noopener noreferrer">AéroWeb · TEMSI / WINTEM ↗</a>` +
+      `<a class="btn-sia" href="${escapeHtml(vac.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(vac.label)}</a>` +
+      `<a class="btn-sofia" href="https://sofia-briefing.aviation-civile.gouv.fr/" target="_blank" rel="noopener noreferrer">SOFIA · NOTAM / SUP AIP ↗</a>`;
+  }
+
+  function renderAlternates(d) {
+    const altGrid = $("alternates-grid");
+    if (!altGrid) return;
+    document.querySelectorAll(".alt-filter-chip").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.altFilter === state.altFilter);
+    });
+    const allAlts = d.alternates || [];
+    const filtered = allAlts.filter((alt) => {
+      if (state.altFilter === "paved") return Boolean(alt.has_paved);
+      if (state.altFilter === "go") {
+        const hv = (alt.hourly_verdicts || [])[state.hourIdx];
+        return hv ? hv.v === "GO" : false;
+      }
+      return true;
+    });
+    if (!allAlts.length) {
+      altGrid.innerHTML = `<div class="muted" style="font-size:12px">Aucun dégagement répertorié à &lt; 50 NM.</div>`;
+      return;
+    }
+    if (!filtered.length) {
+      altGrid.innerHTML = `<div class="muted" style="font-size:12px">Aucun dégagement ne correspond à ce filtre pour cette échéance.</div>`;
+      return;
+    }
+    altGrid.innerHTML = filtered
+      .map((alt) => {
+        const hv = (alt.hourly_verdicts || [])[state.hourIdx];
+        const vBadge = hv
+          ? `<span class="badge ${hv.v === "GO" ? "badge-ok" : hv.v === "CAUTION" ? "badge-warn" : "badge-bad"}">${statusFr(hv.v)}</span>`
+          : "";
+        let fcstLine = "";
+        if (hv) {
+          const ceilStr = hv.ch !== null && hv.ch !== undefined ? `${round50(hv.cl ?? 0)}–${round50(hv.ch)} ft` : ">10k ft";
+          const gustStr = hv.g && hv.g > (hv.w ?? 0) + 1 ? `G${Math.round(hv.g)}` : "";
+          const qfuStr = hv.qfu ? ` · QFU ${escapeHtml(hv.qfu)}` : "";
+          fcstLine = `<div class="alt-card-fcst">Plaf. ${escapeHtml(ceilStr)} · ${Math.round(hv.w ?? 0)}${gustStr} kt${qfuStr}</div>`;
+        }
+        return `
+          <button class="alt-card" type="button" data-icao="${escapeHtml(alt.ident)}">
+            <div class="alt-card-top">
+              <span class="alt-card-id">${escapeHtml(alt.ident)}</span>
+              <span class="alt-card-badges">${vBadge}${fltCatBadge(alt.flt_cat, true)}</span>
+            </div>
+            <div class="alt-card-name">${escapeHtml(alt.municipality || alt.name)}</div>
+            ${fcstLine}
+            <div class="alt-card-meta">
+              <span style="display:inline-flex;align-items:center;gap:3px">${svgBearingArrow(alt.bearing_true, 12)}${alt.dist_nm} NM · ${fmtDir(alt.bearing_true)}</span>
+              <span class="muted">${alt.max_runway_m} m · ${alt.has_paved ? "Dure" : "Herbe"}</span>
+            </div>
+          </button>`;
+      })
+      .join("");
+    altGrid.querySelectorAll(".alt-card").forEach((card) => {
+      card.addEventListener("click", () => loadAirport(card.dataset.icao));
+    });
+  }
 
   function renderTerrain() {
     const d = state.briefing;
@@ -587,6 +1014,27 @@
     const ap = d.airport;
     const h = d.hourly[state.hourIdx] || d.hourly[0];
     if (!h) return;
+
+    // Sync quick preset & flight band chips
+    document.querySelectorAll("#quick-preset-chips .sb-chip").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.preset === state.preset);
+    });
+    document.querySelectorAll("#quick-alt-chips .sb-chip").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.band === state.flightBand);
+    });
+
+    // Night jump banner (1.C)
+    const njBanner = $("night-jump-banner");
+    if (njBanner) {
+      if (state.autoJumpedFromNight) {
+        const pSel = fmtSlotParts(h.valid_ts_utc, h);
+        const njText = $("night-jump-text");
+        if (njText) njText.textContent = `Nuit aéro en cours — 1er créneau de jour (${pSel.dayLabel} ${pSel.hhmm}) affiché.`;
+        njBanner.classList.remove("hidden");
+      } else {
+        njBanner.classList.add("hidden");
+      }
+    }
 
     // Keep the app theme stable across forecast hours; only compute the icon for the chosen hour
     const stepSky = skyKindForStep(h);
@@ -611,7 +1059,7 @@
       ? ` · Δ orog. ${d.model.elev_diff_m > 0 ? "+" : ""}${d.model.elev_diff_m} m`
       : "";
     $("ap-meta").textContent =
-      `Lat ${ap.lat.toFixed(3)} · Lon ${ap.lon.toFixed(3)} · Alt. ${elevStr}${diffStr} · Décl. ${d.declination_deg >= 0 ? "+" : ""}${d.declination_deg}°E · Jour aéro ${d.ephemeris.aero_day_start_utc}–${d.ephemeris.aero_night_start_utc}`;
+      `Lat ${ap.lat.toFixed(3)} · Lon ${ap.lon.toFixed(3)} · Alt. ${elevStr}${diffStr} · Décl. ${d.declination_deg >= 0 ? "+" : ""}${d.declination_deg}°E · Jour aéro ${fmtUtcHhmmForTz(d.ephemeris.aero_day_start_utc)}–${fmtUtcHhmmForTz(d.ephemeris.aero_night_start_utc)}`;
 
     if ($("top-profile-label") && d.limits && d.limits.label) {
       $("top-profile-label").textContent = d.limits.label;
@@ -632,7 +1080,7 @@
     if ($("hero-kpi-strip")) {
       const kpiWindTxt = `${Math.round(h.wind_kt ?? 0)}${h.gust_kt && h.gust_kt > (h.wind_kt ?? 0) + 1 ? "G" + Math.round(h.gust_kt) : ""} kt`;
       const kpiCeil = h.ceiling_high_ft !== null && h.ceiling_high_ft !== undefined
-        ? `${Math.round((h.ceiling_low_ft ?? 0) / 100) * 100}–${h.ceiling_high_ft}`
+        ? `${round50(h.ceiling_low_ft ?? 0)}–${round50(h.ceiling_high_ft)}`
         : ">10k";
       $("hero-kpi-strip").innerHTML = `
         <div class="hero-kpi"><span class="hero-kpi-lbl">Plafond</span><span class="hero-kpi-val">${escapeHtml(kpiCeil)} ft</span></div>
@@ -644,10 +1092,16 @@
       $("hero-night-pill").classList.toggle("hidden", !h.is_aero_night);
     }
 
-    $("o1-badge").textContent = `O(1): ${(d.model.byte_ranges.total_bytes / 1024).toFixed(1)} Ko`;
-    $("o1-badge").title =
-      `SFC bytes ${d.model.byte_ranges.sfc.offset}-${d.model.byte_ranges.sfc.end} (${d.model.byte_ranges.sfc.bytes} B) + ` +
-      `PROF bytes ${d.model.byte_ranges.prof.offset}-${d.model.byte_ranges.prof.end} (${d.model.byte_ranges.prof.bytes} B)`;
+    // Clean pilot footer badge (1.A)
+    const pFoot = $("pilot-footer-status");
+    if (pFoot && d.model && d.model.run_utc) {
+      const rTs = Math.floor(Date.parse(d.model.run_utc) / 1000);
+      const rLbl = Number.isNaN(rTs) ? d.model.run_utc.slice(11, 16) + "Z" : fmtUtcHhmmForTz(d.model.run_utc.slice(11, 16) + "Z", rTs);
+      pFoot.textContent = `AROME ${rLbl} · ${fmtAge(d.model.run_age_min)}`;
+      if ($("run-badge")) $("run-badge").textContent = `Run ${rLbl}`;
+    }
+
+    renderOfficialLinksBar(ap);
 
     const fcBadge = $("ap-fltcat-badge");
     const heroMetar = d.live.metar || (d.live.nearest_metars && d.live.nearest_metars[0]);
@@ -680,12 +1134,13 @@
       }
     }
 
-    // Verdict box (legacy hook + new hero labels)
+    // Verdict box (legacy hook + human-readable labels)
     const vb = $("verdict-card");
     if (vb) vb.className = `verdict-box verdict-${h.verdict}`;
-    $("sel-step-h").textContent = h.step_hour;
+    if ($("sel-step-h")) $("sel-step-h").textContent = h.step_hour;
     $("verdict-text").textContent = statusFr(h.verdict);
-    $("verdict-time").textContent = `${h.day_label} · ${h.valid_hhmm_utc}`;
+    $("verdict-time").textContent = fmtSlotTime(h);
+    $("verdict-time").title = `Échéance modèle H+${h.step_hour} (${h.valid_hhmm_utc})`;
 
     const vib = $("vigilance-ico-bubble");
     if (vib) {
@@ -693,13 +1148,13 @@
       vib.style.color = h.verdict === "GO" ? "var(--go)" : h.verdict === "CAUTION" ? "var(--caution)" : "var(--nogo)";
     }
 
-    // Best flyable windows
+    // Best flyable windows (fixed +1h end time in active TZ)
     const wins = d.flyable_windows || [];
     if (wins.length) {
       $("windows-strip").innerHTML =
         wins.slice(0, 4).map((w) => `
           <button class="win-pill win-${w.status}" data-start-idx="${w.start_idx}">
-            ${statusFr(w.status)} ${escapeHtml(w.day_label.slice(4, 9))} ${w.start_hhmm.slice(0, 5)}–${w.end_hhmm.slice(0, 5)}Z (${w.duration_h}h)
+            ${statusFr(w.status)} ${escapeHtml(fmtWindowRange(w))} (${w.duration_h}h)
           </button>`).join("");
       $("windows-strip").querySelectorAll(".win-pill").forEach((b) => {
         b.addEventListener("click", () => setSelectedHour(b.dataset.startIdx));
@@ -719,19 +1174,7 @@
     // Timeline ribbon grouped by day (preserve horizontal scroll across hour clicks)
     const ribbon = $("timeline-ribbon");
     const prevRibbonScroll = ribbon.scrollLeft;
-    ribbon.innerHTML = d.hourly
-      .map((st, i) => {
-        const newDay = i > 0 && st.valid_hhmm_utc === "00:00Z";
-        const firstDayAfterNight = !st.is_aero_night && i > 0 && d.hourly[i - 1].is_aero_night;
-        const showDay = i === 0 || firstDayAfterNight || (newDay && !st.is_aero_night);
-        const dayLbl = showDay ? st.day_label.slice(4, 9) : "&nbsp;";
-        return `
-          <button class="tl-cell status-${st.verdict} ${st.is_aero_night ? "night" : ""} ${newDay ? "day-sep" : ""} ${i === state.hourIdx ? "selected" : ""}" data-idx="${i}" title="${st.day_label} ${st.valid_hhmm_utc} — ${statusFr(st.verdict)} (re-cliquer pour le détail)">
-            <div class="tl-day">${dayLbl}</div>
-            <div>${st.valid_hhmm_utc.slice(0, 2)}<span class="tl-hr-suffix">h</span></div>
-          </button>`;
-      })
-      .join("");
+    ribbon.innerHTML = buildTimelineRibbonHtml(d.hourly, state.hourIdx);
     ribbon.scrollLeft = prevRibbonScroll;
     ribbon.querySelectorAll(".tl-cell").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -757,7 +1200,7 @@
       const ceilVal = h.ceiling_high_ft !== null && h.ceiling_high_ft !== undefined ? Math.min(ceilScale, Number(h.ceiling_high_ft)) : ceilScale;
       const ceilCol = h.ceiling_high_ft != null && h.ceiling_high_ft < minCeil ? "var(--nogo)" : h.ceiling_high_ft != null && h.ceiling_high_ft < minCeil * 1.4 ? "var(--caution)" : "var(--go)";
       const ceilTxt = h.ceiling_high_ft !== null && h.ceiling_high_ft !== undefined
-        ? `${Math.round((h.ceiling_low_ft ?? 0) / 100) * 100}–${h.ceiling_high_ft} ft`
+        ? `${round50(h.ceiling_low_ft ?? 0)}–${round50(h.ceiling_high_ft)} ft`
         : "> 10 000 ft";
 
       const minVis = Number(lims.min_vis_m || 5000);
@@ -794,12 +1237,17 @@
           <span class="ess-sub">T−Td ${fmtNum(h.spread_c, 1)}°</span>
           ${svgProgressBar((visVal / visScale) * 100, visCol, (minVis / visScale) * 100)}
         </div>
-        <div class="ess-tile">
+        <button type="button" class="ess-tile ess-tile-btn" id="ess-wind-tile" title="Ouvrir le schéma vent & piste détaillé">
           <span class="ess-lbl">Vent &amp; Piste</span>
-          <span class="ess-val">${svgWindArrow(h.wind_dir_true, 13)}${Math.round(h.wind_kt ?? 0)}${gustStr} kt</span>
-          <span class="ess-sub">${escapeHtml(windSub)}</span>
+          <div class="ess-wind-body">
+            <div class="ess-wind-text">
+              <span class="ess-val">${Math.round(h.wind_kt ?? 0)}${gustStr} kt</span>
+              <span class="ess-sub">${escapeHtml(windSub)}</span>
+            </div>
+            <span class="mini-rwy-wrap">${svgMiniRunwayCompass(best, h.wind_dir_true, maxXw)}</span>
+          </div>
           ${svgProgressBar((xwVal / xwBarScale) * 100, xwCol, (xwLim / xwBarScale) * 100)}
-        </div>
+        </button>
         <div class="ess-tile">
           <span class="ess-lbl">Risques &amp; QNH</span>
           <span class="ess-val">QNH ${h.qnh_hpa != null ? Math.round(h.qnh_hpa) : "—"}</span>
@@ -811,11 +1259,46 @@
             ${svgLedMeter(turbMax, 3)}
           </div>
         </div>`;
+      const windTile = $("ess-wind-tile");
+      if (windTile) windTile.addEventListener("click", openSlotDetail);
+    }
+
+    // Pilot insights strip (2.1 Altitude conseillée + 2.3 Confort & Brouillard dynamique)
+    const insightsEl = $("pilot-insights-strip");
+    if (insightsEl) {
+      const rows = [];
+      if (h.alt_advice && h.alt_advice.label) {
+        const aCls = h.alt_advice.status === "OK" ? "ok" : h.alt_advice.status === "LOW_CEIL" ? "bad" : "warn";
+        rows.push(`<div class="insight-row"><span class="insight-tag ${aCls}">Alt.</span><span>${escapeHtml(h.alt_advice.label)}</span></div>`);
+      }
+      if (h.comfort && h.comfort.level) {
+        const cCls = h.comfort.code === 0 ? "ok" : h.comfort.code === 1 ? "warn" : "bad";
+        rows.push(`<div class="insight-row"><span class="insight-tag ${cCls}">${escapeHtml(h.comfort.level)}</span><span>${escapeHtml(h.comfort.summary)}</span></div>`);
+      }
+      const fog = computeDynamicFogInsight(d.hourly, state.hourIdx);
+      if (fog) {
+        const noun = fog.has_fog ? "Brouillard / visi réduite" : "Plafond bas";
+        if (fog.kind === "CLEARING" && fog.ts_utc) {
+          rows.push(`<div class="insight-row"><span class="insight-tag info">Tendance</span><span>${noun} — amélioration prévue vers <strong>${escapeHtml(fmtClockShort(fog.ts_utc))}</strong>.</span></div>`);
+        } else if (fog.kind === "PERSISTENT") {
+          rows.push(`<div class="insight-row"><span class="insight-tag bad">Tendance</span><span>${noun} persistant sur les 18 prochaines heures.</span></div>`);
+        } else if (fog.kind === "DEGRADING" && fog.start_ts_utc) {
+          const endPart = fog.end_ts_utc ? ` jusqu’à ~${escapeHtml(fmtClockShort(fog.end_ts_utc))}` : "";
+          rows.push(`<div class="insight-row"><span class="insight-tag warn">Tendance</span><span>${noun} attendu dès <strong>${escapeHtml(fmtClockShort(fog.start_ts_utc))}</strong>${endPart}.</span></div>`);
+        }
+      }
+      if (rows.length) {
+        insightsEl.innerHTML = rows.join("");
+        insightsEl.classList.remove("hidden");
+      } else {
+        insightsEl.classList.add("hidden");
+      }
     }
 
     const detailBtn = $("btn-open-slot-detail");
     if (detailBtn) {
-      detailBtn.textContent = `Voir le détail complet · H+${h.step_hour} (${h.valid_hhmm_utc}) →`;
+      const pBtn = fmtSlotParts(h.valid_ts_utc, h);
+      detailBtn.textContent = `Voir le détail · ${pBtn.hhmm} →`;
     }
 
     // Official & Observed (Card #2)
@@ -826,32 +1309,8 @@
       renderSlotDetailContent();
     }
 
-    // Alternates visual cards grid
-    const altGrid = $("alternates-grid");
-    if (altGrid) {
-      const alts = d.alternates || [];
-      altGrid.innerHTML = alts.length
-        ? alts
-            .map(
-              (alt) => `
-                <button class="alt-card" type="button" data-icao="${escapeHtml(alt.ident)}">
-                  <div class="alt-card-top">
-                    <span class="alt-card-id">${escapeHtml(alt.ident)}</span>
-                    ${fltCatBadge(alt.flt_cat)}
-                  </div>
-                  <div class="alt-card-name">${escapeHtml(alt.municipality || alt.name)}</div>
-                  <div class="alt-card-meta">
-                    <span style="display:inline-flex;align-items:center;gap:3px">${svgBearingArrow(alt.bearing_true, 12)}${alt.dist_nm} NM · ${fmtDir(alt.bearing_true)}</span>
-                    <span class="muted">${alt.max_runway_m} m · ${alt.has_paved ? "Dure" : "Herbe"}</span>
-                  </div>
-                </button>`
-            )
-            .join("")
-        : `<div class="muted" style="font-size:12px">Aucun dégagement répertorié à &lt; 50 NM.</div>`;
-      altGrid.querySelectorAll(".alt-card").forEach((card) => {
-        card.addEventListener("click", () => loadAirport(card.dataset.icao));
-      });
-    }
+    // Alternates visual cards grid (2.2)
+    renderAlternates(d);
   }
 
   function renderSlotDetailContent() {
@@ -862,7 +1321,8 @@
 
     const titleEl = $("sheet-slot-title");
     if (titleEl) {
-      titleEl.textContent = `${d.airport.ident} · H+${h.step_hour} · ${h.day_label} ${h.valid_hhmm_utc}`;
+      titleEl.textContent = `${d.airport.ident} · ${fmtSlotTime(h, { withTz: true })}`;
+      titleEl.title = `H+${h.step_hour} (${h.valid_hhmm_utc})`;
     }
     const vBadge = $("sheet-slot-verdict");
     if (vBadge) {
@@ -894,7 +1354,10 @@
     const h = state.briefing.hourly[state.hourIdx] || state.briefing.hourly[0];
     if (h) {
       const titleEl = $("sheet-slot-title");
-      if (titleEl) titleEl.textContent = `${state.briefing.airport.ident} · H+${h.step_hour} · ${h.day_label} ${h.valid_hhmm_utc}`;
+      if (titleEl) {
+        titleEl.textContent = `${state.briefing.airport.ident} · ${fmtSlotTime(h, { withTz: true })}`;
+        titleEl.title = `H+${h.step_hour} (${h.valid_hhmm_utc})`;
+      }
       const vBadge = $("sheet-slot-verdict");
       if (vBadge) {
         vBadge.className = `badge badge-${h.verdict === "GO" ? "ok" : h.verdict === "CAUTION" ? "warn" : "bad"}`;
@@ -1058,7 +1521,7 @@
       drawLimitLine(lim, nogoCol, `Lim ${lim}kt`);
       dotVal = cur.wind_kt ?? 0;
       dotCol = primary;
-      headerText = `Vent H+${cur.step_hour} : ${Math.round(cur.wind_kt ?? 0)} G${Math.round(cur.gust_kt ?? cur.wind_kt ?? 0)} kt (${fmtDir(cur.wind_dir_true)})`;
+      headerText = `Vent ${fmtSlotParts(cur.valid_ts_utc, cur).hhmm} : ${Math.round(cur.wind_kt ?? 0)} G${Math.round(cur.gust_kt ?? cur.wind_kt ?? 0)} kt (${fmtDir(cur.wind_dir_true)})`;
     } else if (v === "ceiling") {
       const cVals = hrs.map((x) => (x.ceiling_high_ft !== null && x.ceiling_high_ft !== undefined ? Math.min(10000, x.ceiling_high_ft) : 10000));
       const lim = (d.limits && d.limits.min_ceiling_ft) || 1500;
@@ -1070,7 +1533,7 @@
       drawLimitLine(lim, cautionCol, `Lim ${lim}ft`);
       dotVal = cur.ceiling_high_ft !== null && cur.ceiling_high_ft !== undefined ? Math.min(10000, cur.ceiling_high_ft) : 10000;
       dotCol = "#0EA5E9";
-      headerText = `Plafond H+${cur.step_hour} : ${fmtCeilingBracket(cur)}`;
+      headerText = `Plafond ${fmtSlotParts(cur.valid_ts_utc, cur).hhmm} : ${fmtCeilingBracket(cur)}`;
     } else if (v === "vis") {
       const vVals = hrs.map((x) => Math.min(15, (x.vis_est_m ?? 15000) / 1000));
       const lim = ((d.limits && d.limits.min_vis_m) || 5000) / 1000;
@@ -1082,7 +1545,7 @@
       drawLimitLine(lim, nogoCol, `Lim ${lim.toFixed(0)}km`);
       dotVal = Math.min(15, (cur.vis_est_m ?? 15000) / 1000);
       dotCol = goCol;
-      headerText = `Visibilité H+${cur.step_hour} : ${fmtVis(cur.vis_est_m)}`;
+      headerText = `Visibilité ${fmtSlotParts(cur.valid_ts_utc, cur).hhmm} : ${fmtVis(cur.vis_est_m)}`;
     } else if (v === "precip") {
       const pVals = hrs.map((x) => x.precip_mmh ?? 0);
       maxV = Math.max(4, Math.ceil(Math.max(...pVals) + 1));
@@ -1100,7 +1563,7 @@
         ctx.roundRect ? ctx.roundRect(xOf(i) - bw / 2, pad.t + ph - bh, bw, bh, [3, 3, 0, 0]) : ctx.rect(xOf(i) - bw / 2, pad.t + ph - bh, bw, bh);
         ctx.fill();
       }
-      headerText = `Pluie H+${cur.step_hour} : ${fmtNum(cur.precip_mmh, 1)} mm/h`;
+      headerText = `Pluie ${fmtSlotParts(cur.valid_ts_utc, cur).hhmm} : ${fmtNum(cur.precip_mmh, 1)} mm/h`;
     } else if (v === "temp") {
       const tVals = hrs.map((x) => x.t2m_c);
       const tdVals = hrs.map((x) => x.td2m_c);
@@ -1115,7 +1578,7 @@
       drawSeries(tdVals, "#10B981", 0, true);
       dotVal = cur.t2m_c;
       dotCol = "#EF4444";
-      headerText = `T/Td H+${cur.step_hour} : ${fmtNum(cur.t2m_c, 1)}° / ${fmtNum(cur.td2m_c, 1)}°C`;
+      headerText = `T/Td ${fmtSlotParts(cur.valid_ts_utc, cur).hhmm} : ${fmtNum(cur.t2m_c, 1)}° / ${fmtNum(cur.td2m_c, 1)}°C`;
     }
 
     // Dot for selected hour
@@ -1137,7 +1600,7 @@
     ctx.textBaseline = "top";
     const tickStep = w < 420 ? 12 : 6;
     for (let i = 0; i < n; i += tickStep) {
-      ctx.fillText(hrs[i].valid_hhmm_utc.slice(0, 2) + "h", xOf(i), pad.t + ph + 5);
+      ctx.fillText(fmtSlotParts(hrs[i].valid_ts_utc, hrs[i]).hourTick, xOf(i), pad.t + ph + 5);
     }
 
     // Top summary text
@@ -1320,7 +1783,7 @@
   }
 
   function renderThematicCards(h, d) {
-    $("ops-hour-lbl").textContent = `H+${h.step_hour} · ${h.valid_hhmm_utc}`;
+    $("ops-hour-lbl").textContent = fmtSlotTime(h, { withTz: true });
     const cd = h.ceiling_detail || {};
     const da = h.density_alt || {};
     const carb = h.carb_icing || {};
@@ -1332,7 +1795,7 @@
     const iceLabel = h.fzra_inversion
       ? "FZRA"
       : h.icing_sev > 0
-      ? `Niv. ${h.icing_sev}/3 (${h.icing_base_ft}–${h.icing_top_ft} ft)`
+      ? `Niv. ${h.icing_sev}/3 (${fmtIcingSpan(h)})`
       : "Aucun";
     const carbClass = carb.code >= 3 ? "flag-bad" : carb.code >= 1 ? "flag-warn" : "flag-ok";
     const carbLevel = Math.max(0, Math.min(3, Number(carb.code) || 0));
@@ -1740,7 +2203,7 @@
       if (i % stepX === 0 || i === n - 1) {
         ctx.fillStyle = fg;
         ctx.textAlign = "center";
-        ctx.fillText(st.valid_hhmm_utc.slice(0, 2) + "Z", xOf(i), h - 18);
+        ctx.fillText(fmtSlotParts(st.valid_ts_utc, st).hourTick, xOf(i), h - 18);
         ctx.fillStyle = getCss("--muted");
         ctx.fillText(`${Math.round(st.wind_kt ?? 0)}kt`, xOf(i), h - 6);
       }
@@ -1759,8 +2222,9 @@
       (pos) => {
         const idx = Math.max(0, Math.min(n - 1, Math.round(((pos.x - pad.l) / pw) * (n - 1))));
         const st = d.hourly[idx];
+        const pSt = fmtSlotParts(st.valid_ts_utc, st);
         tooltip.innerHTML =
-          `<strong>${st.day_label} ${st.valid_hhmm_utc}</strong> (${statusFr(st.verdict)})<br>` +
+          `<strong>${escapeHtml(pSt.dayLabel)} ${escapeHtml(pSt.hhmm)}</strong> (${statusFr(st.verdict)})<br>` +
           `Plafond : ${fmtCeilingBracket(st)}<br>` +
           `Visi est.: ${fmtVis(st.vis_est_m)} · Pluie: ${fmtNum(st.precip_mmh, 1)} mm/h<br>` +
           `Vent 10m: ${fmtDir(st.wind_dir_true)}/${fmtNum(st.wind_kt, 0)}G${fmtNum(st.gust_kt, 0)} kt<br>` +
@@ -2129,9 +2593,22 @@
     const h = d.hourly[state.hourIdx] || d.hourly[0];
     if (!h) return;
 
+    const rTs = d.model && d.model.run_utc ? Math.floor(Date.parse(d.model.run_utc) / 1000) : NaN;
+    const rLbl = !Number.isNaN(rTs) ? fmtUtcHhmmForTz(d.model.run_utc.slice(11, 16) + "Z", rTs) : (d.model.run_utc || "");
     $("det-airport-title").textContent = `${d.airport.ident} · ${d.airport.name}`;
-    $("det-subtitle").textContent = `Échéance H+${h.step_hour} (${h.day_label} ${h.valid_hhmm_utc}) · Run ${d.model.run_utc}`;
-    $("det-hour-select").value = String(state.hourIdx);
+    $("det-subtitle").textContent = `${fmtSlotTime(h, { withTz: true })} · Run ${rLbl}`;
+    if ($("det-hour-select")) $("det-hour-select").value = String(state.hourIdx);
+    if ($("det-step-lbl")) $("det-step-lbl").textContent = fmtSlotTime(h);
+
+    const detRibbon = $("det-timeline-ribbon");
+    if (detRibbon) {
+      const prevScroll = detRibbon.scrollLeft;
+      detRibbon.innerHTML = buildTimelineRibbonHtml(d.hourly, state.hourIdx);
+      detRibbon.scrollLeft = prevScroll;
+      detRibbon.querySelectorAll(".tl-cell").forEach((btn) => {
+        btn.addEventListener("click", () => setSelectedHour(Number(btn.dataset.idx)));
+      });
+    }
 
     renderModelVsMetar(d);
     renderSoundingTableAndInversions(d, h);
@@ -2160,34 +2637,34 @@
     badge.textContent = mvm.verdict === "COHERENT" ? "COHÉRENT" : mvm.verdict === "MODERATE" ? "ÉCART MODÉRÉ" : "DIVERGENCE";
 
     const srcTxt = mvm.is_direct
-      ? `METAR direct <strong>${escapeHtml(mvm.icao)}</strong> (âge ${fmtAge(mvm.obs_age_min)})`
-      : `METAR voisin <strong>${escapeHtml(mvm.icao)}</strong> à ${mvm.dist_nm} NM (âge ${fmtAge(mvm.obs_age_min)})`;
+      ? `METAR direct <strong>${escapeHtml(mvm.icao)}</strong> (${fmtAge(mvm.obs_age_min)})`
+      : `METAR voisin <strong>${escapeHtml(mvm.icao)}</strong> à ${mvm.dist_nm} NM (${fmtAge(mvm.obs_age_min)})`;
+    const mvmTime = fmtUtcHhmmForTz(mvm.model_hhmm_utc);
 
     $("mvm-content").innerHTML = `
       <div style="font-size:12px;margin-bottom:8px">
-        ${srcTxt} comparé au créneau AROME <strong>H+${mvm.model_step_hour} (${escapeHtml(mvm.model_hhmm_utc)})</strong>.
+        ${srcTxt} vs AROME <strong>${escapeHtml(mvmTime)}</strong>.
         <span class="muted"> ${escapeHtml(mvm.verdict_label)}</span>
       </div>
-      <div class="table-scroll">
-        <table class="data-table mono">
-          <thead><tr><th>Paramètre</th><th>OBSERVÉ</th><th>MODÈLE AROME</th><th>Écart (Δ)</th><th>Fiabilité</th></tr></thead>
-          <tbody>
-            ${mvm.rows.map((r) => {
-              const stCls = r.status === "ok" ? "flag-ok" : r.status === "warn" ? "flag-warn" : r.status === "bad" ? "flag-bad" : "";
-              const stLbl = r.status === "ok" ? "OK" : r.status === "warn" ? "Écart" : r.status === "bad" ? "Fort" : "—";
-              const dTxt = r.delta !== null && r.delta !== undefined ? `${r.delta > 0 ? "+" : ""}${r.delta} ${r.unit}` : "—";
-              return `
-                <tr>
-                  <td><strong>${escapeHtml(r.label)}</strong></td>
-                  <td>${escapeHtml(r.obs ?? "—")} ${r.obs !== null && typeof r.obs === "number" ? r.unit : ""}</td>
-                  <td>${escapeHtml(r.model ?? "—")} ${r.model !== null && typeof r.model === "number" ? r.unit : ""}</td>
-                  <td>${escapeHtml(dTxt)}</td>
-                  <td>${stCls ? `<span class="kpi-flag ${stCls}">${stLbl}</span>` : "—"}</td>
-                </tr>`;
-            }).join("")}
-          </tbody>
-        </table>
-      </div>`;
+      <table class="data-table mvm-table mono">
+        <thead><tr><th>Param.</th><th>Obs.</th><th>AROME</th><th>Écart</th></tr></thead>
+        <tbody>
+          ${mvm.rows.map((r) => {
+            const stCls = r.status === "ok" ? "flag-ok" : r.status === "warn" ? "flag-warn" : r.status === "bad" ? "flag-bad" : "";
+            const dTxt = r.delta !== null && r.delta !== undefined ? `${r.delta > 0 ? "+" : ""}${r.delta} ${r.unit}` : "—";
+            const badgeHtml = stCls
+              ? `<span class="kpi-flag ${stCls}">${escapeHtml(dTxt)}</span>`
+              : escapeHtml(dTxt);
+            return `
+              <tr>
+                <td><strong>${escapeHtml(r.label)}</strong></td>
+                <td>${escapeHtml(r.obs ?? "—")}${r.obs !== null && typeof r.obs === "number" ? " " + r.unit : ""}</td>
+                <td>${escapeHtml(r.model ?? "—")}${r.model !== null && typeof r.model === "number" ? " " + r.unit : ""}</td>
+                <td><span class="mvm-delta-cell">${badgeHtml}</span></td>
+              </tr>`;
+          }).join("")}
+        </tbody>
+      </table>`;
   }
 
   function renderSoundingTableAndInversions(d, h) {
@@ -2652,7 +3129,7 @@
       ctx.stroke();
 
       // Callout pill placed above-left (empty sky area above Td=T diagonal)
-      const tag = `H+${cur.step_hour}`;
+      const tag = fmtSlotParts(cur.valid_ts_utc, cur).hhmm;
       ctx.font = "800 9.5px ui-monospace, monospace";
       const tw = ctx.measureText(tag).width + 8;
       const tx = Math.max(pad.l + 2, sx - tw - 8);
@@ -2688,18 +3165,23 @@
     const badgeCls = cCode >= 3 ? "badge-bad" : cCode >= 1 ? "badge-warn" : "badge-ok";
     const ribbonHtml = d.hourly.map((st, idx) => {
       const lv = Number((st.carb_icing && st.carb_icing.code) || 0);
-      return `<button type="button" class="carb-seg lvl-${Math.min(3, lv)} ${idx === state.hourIdx ? "sel" : ""}" data-idx="${idx}" title="H+${st.step_hour} (${st.valid_hhmm_utc}) : ${escapeHtml(st.carb_icing?.label || "—")}"></button>`;
+      const pSt = fmtSlotParts(st.valid_ts_utc, st);
+      return `<button type="button" class="carb-seg lvl-${Math.min(3, lv)} ${idx === state.hourIdx ? "sel" : ""}" data-idx="${idx}" title="${escapeHtml(pSt.dayLabel)} ${escapeHtml(pSt.hhmm)} : ${escapeHtml(st.carb_icing?.label || "—")}"></button>`;
     }).join("");
+    const firstP = fmtSlotParts(d.hourly[0]?.valid_ts_utc, d.hourly[0]);
+    const lastSt = d.hourly[d.hourly.length - 1];
+    const lastP = fmtSlotParts(lastSt?.valid_ts_utc, lastSt);
+    const curP = cur ? fmtSlotParts(cur.valid_ts_utc, cur) : null;
 
     const leg = $("carb-legend");
     leg.innerHTML = `
       <div class="carb-verdict-row">
         <span class="badge ${badgeCls}">${escapeHtml(ci.label || "—")}</span>
-        <span><strong>H+${cur?.step_hour}</strong> : T ${fmtNum(cur?.t2m_c, 1)}° · Td ${fmtNum(cur?.td2m_c, 1)}° (écart ${fmtNum(cur?.spread_c, 1)}°)</span>
+        <span><strong>${curP ? escapeHtml(curP.hhmm) : "—"}</strong> : T ${fmtNum(cur?.t2m_c, 1)}° · Td ${fmtNum(cur?.td2m_c, 1)}° (écart ${fmtNum(cur?.spread_c, 1)}°)</span>
       </div>
       ${ci.detail ? `<div class="muted" style="font-size:11px;margin-top:2px">${escapeHtml(ci.detail)}</div>` : ""}
       <div class="carb-ribbon-wrap">
-        <div class="carb-ribbon-lbl"><span>Évolution 48 h (cliquer pour choisir l’heure)</span><span>H+0 → H+${d.hourly[d.hourly.length - 1]?.step_hour ?? 47}</span></div>
+        <div class="carb-ribbon-lbl"><span>Évolution 48 h (cliquer pour choisir l’heure)</span><span>${escapeHtml(firstP.hhmm)} → ${escapeHtml(lastP.dayLabel)} ${escapeHtml(lastP.hhmm)}</span></div>
         <div class="carb-ribbon">${ribbonHtml}</div>
       </div>
       <div class="carb-legend-pills">
@@ -2731,9 +3213,10 @@
     const ephRows = (d.ephemeris_days || []).map((e) => `
       <tr>
         <td><strong>${escapeHtml(e.label)}</strong> (${e.date_short})</td>
-        <td class="mono">${e.sunrise_utc} / ${e.sunset_utc}</td>
-        <td class="mono">${e.aero_day_start_utc} – ${e.aero_night_start_utc}</td>
+        <td class="mono">${escapeHtml(fmtUtcHhmmForTz(e.sunrise_utc))} / ${escapeHtml(fmtUtcHhmmForTz(e.sunset_utc))}</td>
+        <td class="mono">${escapeHtml(fmtUtcHhmmForTz(e.aero_day_start_utc))} – ${escapeHtml(fmtUtcHhmmForTz(e.aero_night_start_utc))}</td>
       </tr>`).join("");
+    const tzHdr = state.tzMode === "utc" ? "UTC" : "heure loc.";
 
     $("det-runways-perf").innerHTML = `
       <div class="obs-decoded-grid">
@@ -2747,7 +3230,7 @@
       <div class="table-scroll" style="max-height:150px">
         <table class="data-table"><thead><tr><th>Piste</th><th>Dim.</th><th>Surface</th><th>Balisage</th><th>QFU V</th></tr></thead><tbody>${rwyRows || '<tr><td colspan="5">Aucune piste renseignée</td></tr>'}</tbody></table>
       </div>
-      <div class="obs-subhead"><span>Éphémérides aéro (UTC, marge ±30 min)</span></div>
+      <div class="obs-subhead"><span>Éphémérides aéro (${tzHdr}, marge ±30 min)</span></div>
       <div class="table-scroll" style="max-height:140px">
         <table class="data-table"><thead><tr><th>Jour</th><th>Lever / Coucher</th><th>Jour aéro</th></tr></thead><tbody>${ephRows}</tbody></table>
       </div>`;
@@ -2755,6 +3238,8 @@
 
   function renderTable48(d) {
     const f = state.t48Filter;
+    const hdr = $("table48-tz-hdr");
+    if (hdr) hdr.textContent = state.tzMode === "utc" ? "Heure UTC" : "Heure loc.";
     const rows = d.hourly
       .map((st, i) => ({ st, i }))
       .filter(({ st }) => {
@@ -2763,12 +3248,17 @@
         return true;
       });
     $("table48-tbody").innerHTML = rows
-      .map(({ st, i }) => `
+      .map(({ st, i }) => {
+        const pSt = fmtSlotParts(st.valid_ts_utc, st);
+        const ceilCell = st.ceiling_high_ft !== null && st.ceiling_high_ft !== undefined
+          ? `${round50(st.ceiling_low_ft ?? 0)}–${round50(st.ceiling_high_ft)}`
+          : ">10k";
+        return `
         <tr class="clickable ${i === state.hourIdx ? "row-selected" : ""}" data-idx="${i}">
-          <td><strong>${st.day_label.slice(4, 9)} ${st.valid_hhmm_utc}</strong>${st.is_aero_night ? " ☾" : ""}</td>
+          <td><strong>${escapeHtml(pSt.dayName)} ${escapeHtml(pSt.dateShort)} ${escapeHtml(pSt.hhmm)}</strong>${st.is_aero_night ? " ☾" : ""}</td>
           <td><span class="reason-pill reason-${st.verdict}" style="padding:1px 6px;font-size:10px">${statusFr(st.verdict)}</span></td>
-          <td>${st.ceiling_high_ft !== null ? (st.ceiling_low_ft ?? 0) + "–" + st.ceiling_high_ft : ">10k"}</td>
-          <td>${st.layer2_base_ft ? `${st.layer2_base_ft}ft` : "—"}</td>
+          <td>${ceilCell}</td>
+          <td>${st.layer2_base_ft ? `${round50(st.layer2_base_ft)}ft` : "—"}</td>
           <td>${st.lcc_pct ?? "-"}/${st.mcc_pct ?? "-"}/${st.hcc_pct ?? "-"}</td>
           <td>${fmtVis(st.vis_est_m)}</td>
           <td>${fmtDir(st.wind_dir_true)}/${fmtNum(st.wind_kt, 0)}G${fmtNum(st.gust_kt, 0)}</td>
@@ -2782,7 +3272,8 @@
           <td>${st.iso0_ft ?? "Sol"}</td>
           <td>${st.icing_sev}/${st.turb_sev}</td>
           <td>${escapeHtml(st.carb_icing?.level === "NONE" ? "OK" : st.carb_icing?.level || "—")}</td>
-        </tr>`)
+        </tr>`;
+      })
       .join("");
     $("table48-tbody").querySelectorAll("tr.clickable").forEach((tr) => {
       tr.addEventListener("click", () => setSelectedHour(tr.dataset.idx));
@@ -2792,13 +3283,9 @@
   function renderTechAndSera(d) {
     const fs = (d.live && d.live.feed_status) || {};
     const br = d.model.byte_ranges;
+    const rTs = d.model && d.model.run_utc ? Math.floor(Date.parse(d.model.run_utc) / 1000) : NaN;
+    const rLbl = !Number.isNaN(rTs) ? fmtUtcHhmmForTz(d.model.run_utc.slice(11, 16) + "Z", rTs) : (d.model.run_utc || "");
     $("det-tech-content").innerHTML = `
-      <div class="tech-grid">
-        <div class="obs-kv"><div class="k">Modèle / Run</div><div class="v mono">${escapeHtml(d.model.name)}<br>${escapeHtml(d.model.run_utc)} (âge ${fmtAge(d.model.run_age_min)})</div></div>
-        <div class="obs-kv"><div class="k">Maille AROME</div><div class="v mono">y=${d.model.grid_y}, x=${d.model.grid_x} (${d.model.grid_lat}, ${d.model.grid_lon})</div></div>
-        <div class="obs-kv"><div class="k">Lecture HTTP Range O(1)</div><div class="v mono">SFC: ${br.sfc.bytes} B (${br.sfc.offset}–${br.sfc.end})<br>PROF: ${br.prof.bytes} B (${br.prof.offset}–${br.prof.end})</div></div>
-        <div class="obs-kv"><div class="k">Flux temps réel</div><div class="v mono">METAR ${fs.metar?.ok ? "OK" : "ERR"} · TAF ${fs.taf?.ok ? "OK" : "ERR"} · SIGMET ${fs.sigmet?.ok ? "OK" : "ERR"} · Pioupiou ${fs.pioupiou?.ok ? "OK" : "ERR"}</div></div>
-      </div>
       <div class="sera-box">
         <div><strong>Rappels réglementaires SERA / France :</strong></div>
         <div>• ${escapeHtml(d.sera.vfr_day_below_fl100)}</div>
@@ -2807,7 +3294,18 @@
         <div>• ${escapeHtml(d.sera.semicircular)}</div>
         <div>• ${escapeHtml(d.sera.min_height)}</div>
         <div style="margin-top:5px"><strong>Mention légale :</strong> ${escapeHtml(d.sera.legal)}</div>
-      </div>`;
+      </div>
+      <div class="tech-grid" style="margin-top:10px">
+        <div class="obs-kv"><div class="k">Modèle météo</div><div class="v mono">${escapeHtml(d.model.name)}<br>Run ${escapeHtml(rLbl)} (âge ${fmtAge(d.model.run_age_min)})</div></div>
+        <div class="obs-kv"><div class="k">Flux temps réel</div><div class="v mono">METAR ${fs.metar?.ok ? "OK" : "ERR"} · TAF ${fs.taf?.ok ? "OK" : "ERR"} · SIGMET ${fs.sigmet?.ok ? "OK" : "ERR"} · Pioupiou ${fs.pioupiou?.ok ? "OK" : "ERR"}</div></div>
+      </div>
+      <details class="tech-details">
+        <summary>Diagnostics techniques (développeur) ▾</summary>
+        <div class="tech-grid">
+          <div class="obs-kv"><div class="k">Maille AROME</div><div class="v mono">y=${d.model.grid_y}, x=${d.model.grid_x} (${d.model.grid_lat}, ${d.model.grid_lon})</div></div>
+          <div class="obs-kv"><div class="k">Lecture HTTP Range O(1)</div><div class="v mono">SFC: ${br.sfc.bytes} B (${br.sfc.offset}–${br.sfc.end})<br>PROF: ${br.prof.bytes} B (${br.prof.offset}–${br.prof.end})</div></div>
+        </div>
+      </details>`;
   }
 
   // ============================================================================
@@ -2826,7 +3324,14 @@
       p.classList.toggle("active", p.id === `tab-${tabName}`);
     });
     window.scrollTo({ top: 0, behavior: "instant" });
-    setTimeout(redrawVisibleCanvases, 30);
+    setTimeout(() => {
+      redrawVisibleCanvases();
+      if (tabName === "details") {
+        const dr = $("det-timeline-ribbon");
+        const sel = dr && dr.querySelector(".tl-cell.selected");
+        if (dr && sel) dr.scrollLeft = Math.max(0, sel.offsetLeft - dr.clientWidth / 2 + sel.offsetWidth / 2);
+      }
+    }, 30);
   }
 
   const closePicker = () => {
@@ -3046,6 +3551,76 @@
   if ($("rt-compute")) $("rt-compute").addEventListener("click", computeRoute);
 
   $("det-hour-select").addEventListener("change", (ev) => setSelectedHour(ev.target.value));
+  if ($("btn-det-hour-prev")) {
+    $("btn-det-hour-prev").addEventListener("click", () => {
+      if (state.hourIdx > 0) setSelectedHour(state.hourIdx - 1);
+    });
+  }
+  if ($("btn-det-hour-next")) {
+    $("btn-det-hour-next").addEventListener("click", () => {
+      if (state.briefing && state.hourIdx < state.briefing.hourly.length - 1) setSelectedHour(state.hourIdx + 1);
+    });
+  }
+
+  if ($("btn-tz-toggle")) {
+    $("btn-tz-toggle").addEventListener("click", () => {
+      state.tzMode = state.tzMode === "utc" ? "local" : "utc";
+      try { localStorage.setItem("aero_tz_mode", state.tzMode); } catch (_) {}
+      syncTzUi();
+      updateClock();
+      syncUrlHash();
+      if (state.briefing) {
+        populateHourSelectors(state.briefing.hourly);
+        renderTerrain();
+        renderDetails();
+      }
+    });
+  }
+
+  document.querySelectorAll("#quick-preset-chips .sb-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = btn.dataset.preset;
+      if (preset && VALID_PRESETS.has(preset)) {
+        onPresetChange(preset);
+      }
+    });
+  });
+
+  document.querySelectorAll("#quick-alt-chips .sb-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const band = btn.dataset.band;
+      if (band && VALID_BANDS.has(band)) {
+        state.flightBand = band;
+        state.userPickedBand = true;
+        document.querySelectorAll("#quick-alt-chips .sb-chip").forEach((b) => b.classList.toggle("active", b === btn));
+        syncUrlHash();
+        loadAirport(state.currentIcao, true);
+      }
+    });
+  });
+
+  if ($("btn-jump-now")) {
+    $("btn-jump-now").addEventListener("click", () => {
+      setSelectedHour(state.nowHourIdx);
+      const ribbon = $("timeline-ribbon");
+      const selBtn = ribbon && ribbon.querySelector(".tl-cell.selected");
+      if (ribbon && selBtn) {
+        ribbon.scrollLeft = Math.max(0, selBtn.offsetLeft - ribbon.clientWidth / 2 + selBtn.offsetWidth / 2);
+      }
+    });
+  }
+
+  if ($("btn-share-briefing")) {
+    $("btn-share-briefing").addEventListener("click", shareBriefingToFi);
+  }
+
+  document.querySelectorAll(".alt-filter-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.altFilter = btn.dataset.altFilter || "all";
+      if (state.briefing) renderAlternates(state.briefing);
+    });
+  });
+
   document.querySelectorAll("#hourly-var-chips .hvar-chip").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.hourlyVar = btn.dataset.hvar;

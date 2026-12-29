@@ -44,14 +44,17 @@ from aero_proto.physics import (
     _compute_vis_est_code,
     analyze_ceiling_detail,
     carb_icing_risk,
-    estimate_vis_from_sfc_step,
+    compute_comfort_info,
     compute_flyable_windows,
+    compute_fog_and_trend_insight,
     density_altitude_info,
     detect_vertical_diagnostics,
     estimate_qfe_hpa,
+    estimate_vis_from_sfc_step,
     lcl_agl_ft,
     pack_prof_level,
     pack_sfc_step,
+    recommend_flight_altitude,
     runway_sun_glare,
     runway_wind_components,
     semicircular_vfr_check,
@@ -410,6 +413,122 @@ class TestLiveCDecoder(unittest.TestCase):
         self.assertGreater(float(np.nanmedian(td1)), -25.0)
         self.assertLess(float(np.nanmedian(td1)), 35.0)
         self.assertGreater(stats["msgs_kept"], 20)
+
+
+class TestPilotInsightsAndFlightBands(unittest.TestCase):
+    def test_evaluate_hour_flight_band_icing_fzra_tke_and_rounding(self):
+        lim = resolve_limits("ulm_multiaxe")
+        # Noon UTC in late December -> aero day in France (LFPN)
+        noon_ts = int(datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc).timestamp())
+        base = {
+            "valid_ts_utc": noon_ts,
+            "wind_kt": 6.0, "gust_kt": 8.0,
+            "ceiling_low_ft": 3100, "ceiling_high_ft": 3500,
+            "fog_10m": False, "vis_est_m": 10000,
+            "storm_prob_pct": 0,
+            "icing_sev": 2, "icing_base_ft": 5500, "icing_top_ft": 5500,
+            "fzra_inversion": False, "turb_sev": 3, "shear_sev": 0,
+        }
+        profile_levels = [
+            {"alt_agl_ft": 1000, "tke_m2s2": 0.2, "icing_level_sev": 0, "cc_pct": 10, "wind_kt": 8.0, "wind_dir_mag": 240},
+            {"alt_agl_ft": 6000, "tke_m2s2": 4.0, "icing_level_sev": 2, "cc_pct": 80, "wind_kt": 25.0, "wind_dir_mag": 260},
+        ]
+
+        # TdP cap (1500 ft + 500 = 2000 ft): high icing & high TKE ignored
+        res_tpd = evaluate_hour(base, lim, 48.7, 2.1, max_flight_alt_ft=1500, profile_levels=profile_levels)
+        codes_tpd = {r["code"] for r in res_tpd["reasons"]}
+        self.assertNotIn("ICE", codes_tpd)
+        self.assertNotIn("TURB", codes_tpd)
+        self.assertEqual(res_tpd["status"], "GO")
+
+        # FZRA must always trigger NOGO regardless of cap
+        fzra_step = {**base, "fzra_inversion": True}
+        res_fzra = evaluate_hour(fzra_step, lim, 48.7, 2.1, max_flight_alt_ft=1500, profile_levels=profile_levels)
+        self.assertEqual(res_fzra["status"], "NOGO")
+        self.assertIn("FZRA", {r["code"] for r in res_fzra["reasons"]})
+
+        # Uncapped nav: single-level icing formatted as ~5500 ft AGL & ceiling rounded to 50 ft
+        nav_step = {**base, "ceiling_low_ft": 1420, "ceiling_high_ft": 1830}
+        res_nav = evaluate_hour(nav_step, lim, 48.7, 2.1, max_flight_alt_ft=None, profile_levels=profile_levels)
+        reason_texts = {r["code"]: r["text"] for r in res_nav["reasons"]}
+        self.assertIn("ICE", reason_texts)
+        self.assertIn("~5500 ft AGL", reason_texts["ICE"])
+        self.assertIn("1400–1850 ft", reason_texts["CEIL"])
+
+    def test_recommend_flight_altitude(self):
+        levels = [
+            {"alt_agl_ft": 1000, "icing_level_sev": 0, "cc_pct": 10, "tke_m2s2": 0.4, "wind_kt": 12, "wind_dir_mag": 240},
+            {"alt_agl_ft": 2500, "icing_level_sev": 0, "cc_pct": 20, "tke_m2s2": 0.2, "wind_kt": 9, "wind_dir_mag": 250},
+            {"alt_agl_ft": 4500, "icing_level_sev": 2, "cc_pct": 90, "tke_m2s2": 2.1, "wind_kt": 30, "wind_dir_mag": 270},
+        ]
+        adv_ok = recommend_flight_altitude({"ceiling_low_ft": 6000, "wind_kt": 8}, levels, max_flight_alt_ft=5500)
+        self.assertEqual(adv_ok["status"], "OK")
+        self.assertEqual(adv_ok["recommended_agl_ft"], 2500)
+
+        adv_low = recommend_flight_altitude({"ceiling_low_ft": 1020, "wind_kt": 8}, levels, max_flight_alt_ft=5500)
+        self.assertEqual(adv_low["status"], "LOW_CEIL")
+        self.assertIsNone(adv_low["recommended_agl_ft"])
+        self.assertIn("1000 ft AGL", adv_low["label"])
+
+    def test_compute_comfort_info_levels(self):
+        eph_day = {"is_aero_night": False, "sun_elevation_deg": 25.0}
+        calm = compute_comfort_info(
+            {"wind_kt": 6, "gust_kt": 8, "blh_ft": 1500, "cape_jkg": 0, "shear_sev": 0},
+            [{"alt_agl_ft": 1000, "tke_m2s2": 0.2}],
+            eph_day,
+        )
+        self.assertEqual((calm["code"], calm["level"]), (0, "CALME"))
+
+        brasse = compute_comfort_info(
+            {"wind_kt": 10, "gust_kt": 18, "blh_ft": 3200, "cape_jkg": 150, "shear_sev": 0},
+            [{"alt_agl_ft": 1500, "tke_m2s2": 0.7}],
+            eph_day,
+        )
+        self.assertEqual((brasse["code"], brasse["level"]), (1, "BRASSÉ"))
+
+        agite = compute_comfort_info(
+            {"wind_kt": 14, "gust_kt": 29, "blh_ft": 3500, "cape_jkg": 300, "shear_sev": 2},
+            [{"alt_agl_ft": 1500, "tke_m2s2": 2.0}],
+            eph_day,
+        )
+        self.assertEqual((agite["code"], agite["level"]), (2, "AGITÉ"))
+
+    def test_compute_fog_and_trend_insight(self):
+        t0 = 1767000000
+        clearing_hrs = [
+            {"valid_ts_utc": t0, "fog_10m": True, "vis_est_m": 800, "ceiling_high_ft": 400},
+            {"valid_ts_utc": t0 + 3600, "fog_10m": False, "vis_est_m": 4000, "ceiling_high_ft": 900},
+            {"valid_ts_utc": t0 + 7200, "fog_10m": False, "vis_est_m": 10000, "ceiling_high_ft": 4000},
+        ]
+        cl = compute_fog_and_trend_insight(clearing_hrs, 0)
+        self.assertEqual(cl["kind"], "CLEARING")
+        self.assertEqual(cl["hour_idx"], 2)
+        self.assertEqual(cl["ts_utc"], t0 + 7200)
+
+        degrading_hrs = [
+            {"valid_ts_utc": t0, "fog_10m": False, "vis_est_m": 10000, "ceiling_high_ft": 5000},
+            {"valid_ts_utc": t0 + 3600, "fog_10m": True, "vis_est_m": 1200, "ceiling_high_ft": 500},
+            {"valid_ts_utc": t0 + 7200, "fog_10m": False, "vis_est_m": 10000, "ceiling_high_ft": 4500},
+        ]
+        dg = compute_fog_and_trend_insight(degrading_hrs, 0)
+        self.assertEqual(dg["kind"], "DEGRADING")
+        self.assertEqual(dg["start_idx"], 1)
+        self.assertEqual(dg["end_idx"], 2)
+
+    def test_flyable_windows_plus_one_hour_end_ts(self):
+        t_11 = int(datetime(2026, 12, 29, 11, 0, tzinfo=timezone.utc).timestamp())
+        hrs = [
+            {"step_hour": 10, "verdict": "NOGO", "is_aero_night": False, "day_label": "Mar 29/12", "valid_hhmm_utc": "10:00Z", "valid_iso_utc": "2026-12-29T10:00:00Z", "valid_ts_utc": t_11 - 3600},
+            {"step_hour": 11, "verdict": "GO", "is_aero_night": False, "day_label": "Mar 29/12", "valid_hhmm_utc": "11:00Z", "valid_iso_utc": "2026-12-29T11:00:00Z", "valid_ts_utc": t_11},
+            {"step_hour": 12, "verdict": "NOGO", "is_aero_night": False, "day_label": "Mar 29/12", "valid_hhmm_utc": "12:00Z", "valid_iso_utc": "2026-12-29T12:00:00Z", "valid_ts_utc": t_11 + 3600},
+        ]
+        wins = compute_flyable_windows(hrs)
+        self.assertEqual(len(wins), 1)
+        w = wins[0]
+        self.assertEqual(w["duration_h"], 1)
+        self.assertEqual(w["start_hhmm"], "11:00Z")
+        self.assertEqual(w["end_hhmm"], "12:00Z")
+        self.assertEqual(w["end_ts_utc"], t_11 + 3600)
 
 
 if __name__ == "__main__":

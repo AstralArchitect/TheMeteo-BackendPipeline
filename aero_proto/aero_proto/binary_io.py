@@ -312,13 +312,14 @@ def _decode_sfc_step(buf: bytes, base: int, valid_ts: int, step_h: int) -> Dict[
 
     spread = round(t2m - td2m, 1) if (t2m is not None and td2m is not None) else None
     dt = datetime.fromtimestamp(valid_ts, tz=timezone.utc)
+    fr_days = ("Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim")
 
     return {
         "step_hour": step_h,
         "valid_ts_utc": valid_ts,
         "valid_iso_utc": dt.strftime("%Y-%m-%dT%H:%MZ"),
         "valid_hhmm_utc": dt.strftime("%H:%MZ"),
-        "day_label": dt.strftime("%a %d/%m"),
+        "day_label": f"{fr_days[dt.weekday()]} {dt.strftime('%d/%m')}",
         "ceiling_low_m": c_low,
         "ceiling_high_m": c_high,
         "ceiling_low_ft": round(c_low * M_TO_FT) if c_low is not None else None,

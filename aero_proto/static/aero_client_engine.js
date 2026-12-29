@@ -33,7 +33,8 @@
     0.55, 0.85, 1.2, 1.8, 2.5, 3.5, 5.0, 7.0,
   ];
   const PL_STD_ALT_M = { 850: 1457, 700: 3012, 600: 4206, 500: 5574 };
-  const SHORT_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const SHORT_DAYS = ["Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam"];
+  const FLIGHT_BANDS = { tpd: 1500, local: 3000, nav: null };
 
   const DEFAULT_PRESETS = {
     ulm_multiaxe: {
@@ -1239,6 +1240,19 @@
     };
   }
 
+  function round50(val) {
+    return pyRound(val / 50.0) * 50;
+  }
+
+  function fmtAltSpanFt(baseFt, topFt) {
+    if (baseFt === null || baseFt === undefined) return "altitude";
+    const b50 = round50(Number(baseFt));
+    if (topFt === null || topFt === undefined || Math.abs(Number(topFt) - Number(baseFt)) < 100.0) {
+      return `~${b50} ft AGL`;
+    }
+    return `${b50}–${round50(Number(topFt))} ft AGL`;
+  }
+
   function computeFlyableWindows(enrichedHours, allowNight) {
     function group(targets) {
       const wins = [];
@@ -1250,15 +1264,28 @@
         const ceils = run.map((p) => p[1].ceiling_low_ft).filter((v) => v !== null && v !== undefined);
         const winds = run.map((p) => p[1].gust_kt || p[1].wind_kt || 0.0);
         const allGo = run.every((p) => p[1].verdict === "GO");
+        let endIso = h1.valid_iso_utc;
+        let endHhmm = h1.valid_hhmm_utc;
+        let startTsOut = null;
+        let endTsOut = null;
+        if (h0.valid_ts_utc !== null && h0.valid_ts_utc !== undefined && h1.valid_ts_utc !== null && h1.valid_ts_utc !== undefined) {
+          startTsOut = Math.trunc(h0.valid_ts_utc);
+          endTsOut = Math.trunc(h1.valid_ts_utc) + 3600;
+          const endDt = new Date(endTsOut * 1000);
+          endIso = fmtIsoUtc(endDt);
+          endHhmm = fmtHhmmUtc(endDt);
+        }
         wins.push({
           status: allGo ? "GO" : "CAUTION",
           start_idx: i0,
           end_idx: i1,
           duration_h: run.length,
           start_iso: h0.valid_iso_utc,
-          end_iso: h1.valid_iso_utc,
+          end_iso: endIso,
           start_hhmm: h0.valid_hhmm_utc,
-          end_hhmm: h1.valid_hhmm_utc,
+          end_hhmm: endHhmm,
+          start_ts_utc: startTsOut,
+          end_ts_utc: endTsOut,
           day_label: h0.day_label,
           min_ceil_ft: ceils.length ? Math.min(...ceils) : null,
           max_wind_kt: winds.length ? roundTo(Math.max(...winds), 1) : null,
@@ -1276,6 +1303,173 @@
     }
     const goWins = group(["GO"]);
     return goWins.length ? goWins : group(["GO", "CAUTION"]);
+  }
+
+  function recommendFlightAltitude(step, profileLevels, maxFlightAltFt) {
+    const capFt = maxFlightAltFt !== null && maxFlightAltFt !== undefined ? maxFlightAltFt : 8500;
+    const cLow = step.ceiling_low_ft;
+    if (cLow !== null && cLow !== undefined && cLow < 1500) {
+      const safeCap = round50(Math.max(0, cLow));
+      return {
+        recommended_agl_ft: null,
+        status: "LOW_CEIL",
+        label: `Plafond bas — rester sous ${safeCap} ft AGL (si VMC)`,
+        wind_kt: step.wind_kt ?? null,
+        wind_dir_mag: null,
+        tke_m2s2: null,
+      };
+    }
+
+    const minAlt = capFt >= 2000 ? 1000 : 500;
+    const maxAlt = cLow === null || cLow === undefined ? capFt : Math.min(capFt, Math.max(500, cLow - 500));
+    let cands = (profileLevels || []).filter((lv) => lv.alt_agl_ft !== null && lv.alt_agl_ft !== undefined && lv.alt_agl_ft >= minAlt && lv.alt_agl_ft <= maxAlt);
+    if (!cands.length) {
+      cands = (profileLevels || []).filter((lv) => lv.alt_agl_ft !== null && lv.alt_agl_ft !== undefined && lv.alt_agl_ft >= 500 && lv.alt_agl_ft <= Math.max(500, maxAlt));
+    }
+    if (!cands.length) {
+      return {
+        recommended_agl_ft: null,
+        status: "UNAVAILABLE",
+        label: "Tranche conseillée indisponible",
+        wind_kt: step.wind_kt ?? null,
+        wind_dir_mag: null,
+        tke_m2s2: null,
+      };
+    }
+
+    const targetPref = Math.min(capFt, capFt <= 3500 ? 2500 : 4500);
+    const score = (lv) => {
+      const ice = lv.icing_level_sev || 0;
+      const cc = lv.cc_pct || 0;
+      const tke = lv.tke_m2s2 || 0.0;
+      const wkt = lv.wind_kt || 0.0;
+      const alt = lv.alt_agl_ft || 0;
+      let pen = 0.0;
+      if (ice > 0) pen += 100.0 * ice;
+      if (cc >= 50) pen += 40.0 + (cc - 50) * 0.4;
+      pen += tke * 18.0 + wkt * 0.35 + (Math.abs(alt - targetPref) / 1000.0) * 1.5;
+      return pen;
+    };
+
+    let best = cands[0];
+    let bestScore = score(best);
+    for (let i = 1; i < cands.length; i++) {
+      const sc = score(cands[i]);
+      if (sc < bestScore) { bestScore = sc; best = cands[i]; }
+    }
+
+    const bestFt = round50(Number(best.alt_agl_ft || 0));
+    const tkeB = Number(best.tke_m2s2 || 0.0);
+    const ccB = Math.trunc(best.cc_pct || 0);
+    const iceB = Math.trunc(best.icing_level_sev || 0);
+    const wktB = best.wind_kt;
+    const wdirM = best.wind_dir_mag;
+    const status = iceB > 0 || ccB >= 60 || tkeB >= 1.5 ? "CAUTION" : "OK";
+    let airTxt = tkeB < 0.5 ? "air calme" : (tkeB < 1.5 ? "léger brassage" : "turbulence");
+    if (ccB >= 50) airTxt += `, nuages ${ccB}%`;
+    let windPart = "";
+    if (wktB !== null && wktB !== undefined && wdirM !== null && wdirM !== undefined) {
+      windPart = ` · ${String(pyMod(pyRound(wdirM), 360)).padStart(3, "0")}°M / ${pyRound(wktB)} kt`;
+    } else if (wktB !== null && wktB !== undefined) {
+      windPart = ` · ${pyRound(wktB)} kt`;
+    }
+    return {
+      recommended_agl_ft: bestFt,
+      status,
+      label: `Tranche conseillée : ${bestFt} ft AGL (${airTxt}${windPart})`,
+      wind_kt: wktB ?? null,
+      wind_dir_mag: wdirM ?? null,
+      tke_m2s2: roundTo(tkeB, 2),
+    };
+  }
+
+  function computeComfortInfo(step, profileLevels, eph, maxFlightAltFt) {
+    const altCap = maxFlightAltFt ? Math.min(3500, maxFlightAltFt) : 3500;
+    let tkeLow = 0.0;
+    for (const lv of (profileLevels || [])) {
+      if (lv.tke_m2s2 !== null && lv.tke_m2s2 !== undefined && (lv.alt_agl_ft || 0) <= altCap + 500) {
+        if (Number(lv.tke_m2s2) > tkeLow) tkeLow = Number(lv.tke_m2s2);
+      }
+    }
+    const wKt = Number(step.wind_kt || 0.0);
+    const gKt = Number(step.gust_kt || wKt);
+    const gustDelta = Math.max(0.0, gKt - wKt);
+    const blhFt = step.blh_ft ?? null;
+    const cape = Number(step.cape_jkg || 0.0);
+    const shearSev = Math.trunc(step.shear_sev || 0);
+    const isDay = !Boolean(eph.is_aero_night) && Number(eph.sun_elevation_deg || 0.0) > 10.0;
+
+    const blh50 = blhFt !== null ? round50(Number(blhFt)) : null;
+    const above50 = blhFt !== null ? round50(Number(blhFt) + 500.0) : null;
+
+    let code, level, summary;
+    if (tkeLow >= 1.5 || gustDelta >= 12.0 || shearSev >= 2) {
+      code = 2;
+      level = "AGITÉ";
+      summary = isDay && blh50 !== null && blh50 >= 2000
+        ? `Air agité sous ${blh50} ft (rafales/cisaillement) — inconfortable pour un passager novice.`
+        : `Turbulence marquée en basse couche (TKE ${tkeLow.toFixed(1)}, Δraf +${gustDelta.toFixed(0)} kt).`;
+    } else if (tkeLow >= 0.5 || gustDelta >= 6.0 || (isDay && blhFt !== null && blhFt >= 2500 && (cape >= 120 || tkeLow >= 0.35))) {
+      code = 1;
+      level = "BRASSÉ";
+      summary = isDay && blh50 !== null && blh50 >= 2000
+        ? `Brassage thermique sous ${blh50} ft — plus calme au-dessus de ${above50} ft.`
+        : `Légères secousses en basse couche (TKE ${tkeLow.toFixed(1)}, Δraf +${gustDelta.toFixed(0)} kt).`;
+    } else {
+      code = 0;
+      level = "CALME";
+      summary = "Air calme attendu pour un vol confortable.";
+    }
+
+    return {
+      code,
+      level,
+      tke_low: roundTo(tkeLow, 2),
+      gust_delta_kt: roundTo(gustDelta, 1),
+      blh_ft: blhFt,
+      summary,
+    };
+  }
+
+  function computeFogAndTrendInsight(enrichedHours, startIdx = 0) {
+    if (!enrichedHours || !enrichedHours.length) return null;
+    const sI = Math.max(0, Math.min(enrichedHours.length - 1, Math.trunc(startIdx)));
+    const isLowImc = (h) => {
+      if (h.fog_10m) return true;
+      if (h.vis_est_m !== null && h.vis_est_m !== undefined && h.vis_est_m < 5000) return true;
+      if (h.ceiling_high_ft !== null && h.ceiling_high_ft !== undefined && h.ceiling_high_ft < 1500) return true;
+      return false;
+    };
+
+    const cur = enrichedHours[sI];
+    const endScan = Math.min(enrichedHours.length, sI + 19);
+    if (isLowImc(cur)) {
+      const hasFog = Boolean(cur.fog_10m || (cur.vis_est_m !== null && cur.vis_est_m !== undefined && cur.vis_est_m < 3000));
+      for (let j = sI + 1; j < endScan; j++) {
+        if (!isLowImc(enrichedHours[j])) {
+          return { kind: "CLEARING", ts_utc: enrichedHours[j].valid_ts_utc ?? null, hour_idx: j, has_fog: hasFog };
+        }
+      }
+      return { kind: "PERSISTENT", ts_utc: null, hour_idx: null, has_fog: hasFog };
+    }
+
+    for (let j = sI + 1; j < endScan; j++) {
+      const hj = enrichedHours[j];
+      if (isLowImc(hj)) {
+        const hasFog = Boolean(hj.fog_10m || (hj.vis_est_m !== null && hj.vis_est_m !== undefined && hj.vis_est_m < 3000));
+        let endIdx = null;
+        let endTs = null;
+        for (let k = j + 1; k < Math.min(enrichedHours.length, j + 15); k++) {
+          if (!isLowImc(enrichedHours[k])) {
+            endIdx = k;
+            endTs = enrichedHours[k].valid_ts_utc ?? null;
+            break;
+          }
+        }
+        return { kind: "DEGRADING", start_ts_utc: hj.valid_ts_utc ?? null, start_idx: j, end_ts_utc: endTs, end_idx: endIdx, has_fog: hasFog };
+      }
+    }
+    return null;
   }
 
   // ============================================================================
@@ -1304,11 +1498,14 @@
   }
 
   function evaluateHour(step, limits, lat, lon, opts) {
-    const bestXw = opts.bestXwindKt;
-    const bestGxw = opts.bestGustXwindKt;
-    const hasLighted = Boolean(opts.hasLightedRunway);
-    const grassWarning = opts.grassWarning;
-    const allGrass = Boolean(opts.allRunwaysGrass);
+    const o = opts || {};
+    const bestXw = o.bestXwindKt;
+    const bestGxw = o.bestGustXwindKt;
+    const hasLighted = Boolean(o.hasLightedRunway);
+    const grassWarning = o.grassWarning;
+    const allGrass = Boolean(o.allRunwaysGrass);
+    const maxFlightAltFt = o.maxFlightAltFt !== undefined ? o.maxFlightAltFt : null;
+    const profileLevels = o.profileLevels || null;
 
     const order = { GO: 0, CAUTION: 1, NOGO: 2 };
     let status = "GO";
@@ -1340,9 +1537,11 @@
     const cHigh = step.ceiling_high_ft;
     const minC = limits.min_ceiling_ft;
     if (cHigh !== null && cHigh !== undefined) {
-      if (cHigh < minC) add("NOGO", "CEIL", `Plafond estimé ${cLow}–${cHigh} ft < limite ${minC.toFixed(0)} ft`);
-      else if (cLow !== null && cLow !== undefined && cLow < minC && minC <= cHigh) add("CAUTION", "CEIL", `Fourchette plafond à cheval sur la limite (${cLow}–${cHigh} ft)`);
-      else if (cHigh < minC + 500) add("CAUTION", "CEIL", `Plafond proche du minimum (${cLow}–${cHigh} ft)`);
+      const lo50 = round50(Number(cLow || 0));
+      const hi50 = round50(Number(cHigh));
+      if (cHigh < minC) add("NOGO", "CEIL", `Plafond estimé ${lo50}–${hi50} ft < limite ${minC.toFixed(0)} ft`);
+      else if (cLow !== null && cLow !== undefined && cLow < minC && minC <= cHigh) add("CAUTION", "CEIL", `Fourchette plafond à cheval sur la limite (${lo50}–${hi50} ft)`);
+      else if (cHigh < minC + 500) add("CAUTION", "CEIL", `Plafond proche du minimum (${lo50}–${hi50} ft)`);
     }
 
     if (step.fog_10m) add("NOGO", "FOG", "Brouillard modélisé à 10 m AGL (nébulosité ≥ 50 %)");
@@ -1359,11 +1558,23 @@
     }
 
     const iceSev = step.icing_sev || 0;
+    const iceBase = step.icing_base_ft;
+    const iceRelevant = maxFlightAltFt === null || iceBase === null || iceBase === undefined || Number(iceBase) <= Number(maxFlightAltFt) + 500.0;
     if (step.fzra_inversion) add("NOGO", "FZRA", "Inversion positive en altitude (risque pluie verglaçante FZRA)");
-    else if (iceSev >= 2 && !limits.allow_icing) add("CAUTION", "ICE", `Givrage estimé modéré/fort (${step.icing_base_ft}–${step.icing_top_ft} ft AGL)`);
-    else if (iceSev === 1 && !limits.allow_icing) add("CAUTION", "ICE", `Givrage léger possible (${step.icing_base_ft}–${step.icing_top_ft} ft AGL)`);
+    else if (iceRelevant && iceSev >= 2 && !limits.allow_icing) add("CAUTION", "ICE", `Givrage estimé modéré/fort (${fmtAltSpanFt(iceBase, step.icing_top_ft)})`);
+    else if (iceRelevant && iceSev === 1 && !limits.allow_icing) add("CAUTION", "ICE", `Givrage léger possible (${fmtAltSpanFt(iceBase, step.icing_top_ft)})`);
 
-    const turb = step.turb_sev || 0;
+    let turb = step.turb_sev || 0;
+    if (maxFlightAltFt !== null && profileLevels && profileLevels.length) {
+      let maxTke = 0.0;
+      for (const lv of profileLevels) {
+        if ((lv.alt_agl_ft || 0) <= Number(maxFlightAltFt) + 500.0) {
+          const t = Number(lv.tke_m2s2 || 0.0);
+          if (t > maxTke) maxTke = t;
+        }
+      }
+      turb = maxTke >= 3.5 ? 3 : (maxTke >= 1.5 ? 2 : (maxTke >= 0.5 ? 1 : 0));
+    }
     if (turb >= 3 || turb > limits.max_turb_sev + 1) add("NOGO", "TURB", `Turbulence TKE forte (niveau ${turb}/3)`);
     else if (turb > limits.max_turb_sev) add("CAUTION", "TURB", `Turbulence TKE marquée (niveau ${turb}/3)`);
 
@@ -1643,6 +1854,9 @@
     const preset = (opts && opts.preset) || "ulm_multiaxe";
     const overrides = (opts && opts.overrides) || {};
     const requestedHourIdx = opts && opts.hourIdx !== undefined ? opts.hourIdx : null;
+    const rawBand = (opts && opts.flightBand) || "nav";
+    const bandKey = rawBand in FLIGHT_BANDS ? rawBand : "nav";
+    const maxFlightAltFt = FLIGHT_BANDS[bandKey];
 
     const [{ sfc: sfcMeta, prof: profMeta }, cat, liveAll] = await Promise.all([
       fetchMetadata(false),
@@ -1676,19 +1890,21 @@
     const orogFt = sfc.model_orog_ft !== null && sfc.model_orog_ft !== undefined ? sfc.model_orog_ft : pyRound(orogM * M_TO_FT);
     const elevDiffM = ap.elev_m !== null && ap.elev_m !== undefined && sfc.model_orog_m !== null ? Math.trunc(ap.elev_m - sfc.model_orog_m) : null;
 
-    const rh = sfc.runway_precip_history;
-    const vals = [rh.rain_24h_mm, rh.rain_48h_mm, rh.rain_72h_mm].filter((x) => x !== null && x !== undefined);
-    const rTot = vals.length ? vals.reduce((a, b) => a + b, 0) : null;
-    let grassWarning = null;
-    if (hasGrass && rTot !== null) {
-      if (rTot >= 30.0 || (rh.rain_24h_mm !== null && rh.rain_24h_mm >= 15.0)) {
-        grassWarning = { level: "NOGO", label: "Piste herbe probablement détrempée", total_72h_mm: roundTo(rTot, 1) };
-      } else if (rTot >= 15.0 || (rh.rain_24h_mm !== null && rh.rain_24h_mm >= 7.0)) {
-        grassWarning = { level: "CAUTION", label: "Piste herbe possiblement humide / grasse", total_72h_mm: roundTo(rTot, 1) };
-      } else {
-        grassWarning = { level: "GO", label: "Cumul récent modéré / faible", total_72h_mm: roundTo(rTot, 1) };
+    const grassWarningFor = (rhObj, hasG) => {
+      const vals = [rhObj.rain_24h_mm, rhObj.rain_48h_mm, rhObj.rain_72h_mm].filter((x) => x !== null && x !== undefined);
+      const rTot = vals.length ? vals.reduce((a, b) => a + b, 0) : null;
+      if (!hasG || rTot === null) return null;
+      if (rTot >= 30.0 || (rhObj.rain_24h_mm !== null && rhObj.rain_24h_mm >= 15.0)) {
+        return { level: "NOGO", label: "Piste herbe probablement détrempée", total_72h_mm: roundTo(rTot, 1) };
       }
-    }
+      if (rTot >= 15.0 || (rhObj.rain_24h_mm !== null && rhObj.rain_24h_mm >= 7.0)) {
+        return { level: "CAUTION", label: "Piste herbe possiblement humide / grasse", total_72h_mm: roundTo(rTot, 1) };
+      }
+      return { level: "GO", label: "Cumul récent modéré / faible", total_72h_mm: roundTo(rTot, 1) };
+    };
+
+    const rh = sfc.runway_precip_history;
+    const grassWarning = grassWarningFor(rh, hasGrass);
 
     const enrichedHours = [];
     const profilesDiag = [];
@@ -1696,6 +1912,11 @@
     for (let i = 0; i < hourly.length; i++) {
       const step = Object.assign({}, hourly[i], { vis_est_raw_m: hourly[i].vis_est_m });
       step.vis_est_m = estimateVisFromSfcStep(step);
+      const diag = i < rawProfiles.length
+        ? detectVerticalDiagnostics(rawProfiles[i], step.t2m_c, step.td2m_c, orogM, lat, lon)
+        : { levels: [], inversions: [], max_wind: null, max_tke: null };
+      profilesDiag.push(diag);
+
       const rw = runwayWindComponents(step.wind_dir_true, step.wind_kt, step.gust_kt, rwys, lat, lon);
       const best = rw.best_qfu;
       const bestIsGrass = best ? Boolean(best.is_grass) : hasGrass;
@@ -1705,6 +1926,8 @@
         hasLightedRunway: hasLighted,
         grassWarning,
         allRunwaysGrass: allGrass,
+        maxFlightAltFt,
+        profileLevels: diag.levels,
       });
       const da = densityAltitudeInfo(elevFt, step.qnh_hpa, step.t2m_c);
       const qfe = estimateQfeHpa(step.qnh_hpa, elevFt, step.t2m_c);
@@ -1718,6 +1941,9 @@
         best ? best.headwind_kt : null
       );
       const ceilDet = analyzeCeilingDetail(step, orogFt);
+      const ephH = solarEphemeris(lat, lon, new Date(step.valid_ts_utc * 1000));
+      const altAdvice = recommendFlightAltitude(step, diag.levels, maxFlightAltFt);
+      const comfort = computeComfortInfo(step, diag.levels, ephH, maxFlightAltFt);
       enrichedHours.push(Object.assign({}, step, {
         verdict: ev.status,
         reasons: ev.reasons,
@@ -1730,12 +1956,9 @@
         carb_icing: carb,
         perf_estimate: perf,
         ceiling_detail: ceilDet,
+        alt_advice: altAdvice,
+        comfort,
       }));
-      if (i < rawProfiles.length) {
-        profilesDiag.push(detectVerticalDiagnostics(rawProfiles[i], step.t2m_c, step.td2m_c, orogM, lat, lon));
-      } else {
-        profilesDiag.push({ levels: [], inversions: [], max_wind: null, max_tke: null });
-      }
     }
 
     let metarDerived = null;
@@ -1776,6 +1999,7 @@
     const ephSel = solarEphemeris(lat, lon, selStep ? new Date(selStep.valid_ts_utc * 1000) : nowDt);
     const sunGlare = runwaySunGlare(ephSel.sun_azimuth_deg, ephSel.sun_elevation_deg, selStep ? selStep.runway_wind.ends : []);
     const flyableWindows = computeFlyableWindows(enrichedHours, Boolean(limits.allow_night));
+    const fogInsight = computeFogAndTrendInsight(enrichedHours, selI);
 
     const alternates = findNearestAirports(cat, lat, lon, {
       limit: 6,
@@ -1784,10 +2008,49 @@
       maxDistNm: 50.0,
     });
     const metarMap = (liveAll && liveAll.metars) || {};
-    for (const alt of alternates) {
+    const altSfcList = await Promise.all(
+      alternates.map((alt) => readSfcPoint(sfcMeta, Number(alt.lat), Number(alt.lon)).catch(() => null))
+    );
+    for (let ai = 0; ai < alternates.length; ai++) {
+      const alt = alternates[ai];
       const mm = metarMap[alt.ident];
       alt.flt_cat = mm ? mm.flt_cat : null;
       alt.metar_age_min = mm ? mm.age_min : null;
+      const altSfc = altSfcList[ai];
+      if (!altSfc) {
+        alt.hourly_verdicts = [];
+        continue;
+      }
+      const altLat = Number(alt.lat);
+      const altLon = Number(alt.lon);
+      const altRwys = alt.runways || [];
+      const altHasLighted = altRwys.some((r) => Boolean(r.lighted));
+      const altHasGrass = altRwys.some((r) => Boolean(r.is_grass));
+      const altAllGrass = altRwys.length > 0 && altRwys.every((r) => Boolean(r.is_grass));
+      const altGw = grassWarningFor(altSfc.runway_precip_history, altHasGrass);
+      alt.hourly_verdicts = altSfc.hourly.map((stRaw) => {
+        const st = Object.assign({}, stRaw, { vis_est_m: estimateVisFromSfcStep(stRaw) });
+        const arw = runwayWindComponents(st.wind_dir_true, st.wind_kt, st.gust_kt, altRwys, altLat, altLon);
+        const ab = arw.best_qfu;
+        const aev = evaluateHour(st, limits, altLat, altLon, {
+          bestXwindKt: ab ? ab.crosswind_kt : null,
+          bestGustXwindKt: ab ? ab.gust_crosswind_kt : null,
+          hasLightedRunway: altHasLighted,
+          grassWarning: altGw,
+          allRunwaysGrass: altAllGrass,
+          maxFlightAltFt,
+        });
+        return {
+          v: aev.status,
+          cl: st.ceiling_low_ft ?? null,
+          ch: st.ceiling_high_ft ?? null,
+          vis: st.vis_est_m ?? null,
+          w: st.wind_kt ?? null,
+          g: st.gust_kt ?? null,
+          xw: ab ? ab.crosswind_kt : null,
+          qfu: ab ? ab.qfu : null,
+        };
+      });
     }
 
     const runAgeMin = sfcMeta.run_timestamp_utc
@@ -1798,6 +2061,8 @@
       airport: ap,
       declination_deg: magneticDeclinationDeg(lat, lon),
       all_runways_grass: allGrass,
+      flight_band: bandKey,
+      max_flight_alt_ft: maxFlightAltFt,
       model: {
         name: "AROME 0.025° (Météo-France)",
         run_utc: sfc.run_utc,
@@ -1821,6 +2086,7 @@
       ephemeris_days: ephDays,
       sun_glare: sunGlare,
       flyable_windows: flyableWindows,
+      fog_insight: fogInsight,
       runway_precip_history: rh,
       grass_warning: grassWarning,
       live,
@@ -1847,5 +2113,9 @@
     decodeProfPayload,
     estimateVisFromSfcStep,
     solarEphemeris,
+    recommendFlightAltitude,
+    computeComfortInfo,
+    computeFogAndTrendInsight,
+    evaluateHour,
   };
 });

@@ -694,7 +694,10 @@ html[data-theme="night"] .mini-btn.active { color: #0A192F; }
   overflow-x: auto;
   padding: 4px 0 6px;
   -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
+.timeline-ribbon::-webkit-scrollbar { display: none; }
 .tl-cell {
   flex: 0 0 36px;
   border: 1px solid transparent;
@@ -1042,7 +1045,10 @@ html[data-theme="night"] .raw-box { background: rgba(0, 0, 0, 0.30); }
   gap: 6px;
   overflow-x: auto;
   padding-top: 10px;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
+.anchor-rail::-webkit-scrollbar { display: none; }
 .anchor-rail a {
   flex-shrink: 0;
   text-decoration: none;
@@ -1631,7 +1637,10 @@ html[data-theme="night"] .mini-bar-track { background: rgba(148, 163, 184, 0.22)
   overflow-x: auto;
   padding: 2px 0 6px;
   -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
+.taf-timeline::-webkit-scrollbar { display: none; }
 .taf-block {
   flex: 1 0 102px;
   background: var(--surface-soft);
@@ -2232,3 +2241,344 @@ html[data-theme="night"] .btn-slot-detail { color: #0A192F; }
 .carb-legend-pills .sw-c3 { background: #DC2626; }
 .carb-legend-pills .sw-traj { background: #38BDF8; }
 
+/* ==========================================================================
+   UX & Pilot Feature Upgrades (1.A-1.E, 2.1-2.3, 2.5, 2.7)
+   ========================================================================== */
+
+/* Topbar Loc./UTC toggle */
+.frosted-tz {
+  cursor: pointer;
+  font-weight: 800;
+  font-size: 11px;
+  padding: 5px 10px;
+  min-width: 44px;
+  text-align: center;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  transition: background 0.14s ease, transform 0.1s ease;
+}
+.frosted-tz.is-utc {
+  background: rgba(14, 165, 233, 0.36);
+  border-color: rgba(125, 211, 252, 0.65);
+}
+.frosted-tz:active { transform: scale(0.96); }
+
+/* Sandbox preset + flight altitude chips */
+.sandbox-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+.quick-chip-row {
+  display: flex;
+  gap: 5px;
+  overflow-x: auto;
+  padding: 1px 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.quick-chip-row::-webkit-scrollbar { display: none; }
+.sb-chip {
+  flex: 0 0 auto;
+  border: 1px solid var(--card-border);
+  background: var(--surface-soft);
+  color: var(--card-fg);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.sb-chip:hover { border-color: var(--primary); }
+.sb-chip.active {
+  background: var(--primary);
+  color: #FFFFFF;
+  border-color: transparent;
+}
+html[data-theme="night"] .sb-chip.active { color: #0A192F; }
+.sb-chip-alt {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 3px 9px;
+}
+.sb-chip-alt.active {
+  background: rgba(14, 165, 233, 0.16);
+  color: #0369A1;
+  border-color: rgba(14, 165, 233, 0.55);
+}
+html[data-theme="night"] .sb-chip-alt.active {
+  background: rgba(56, 189, 248, 0.2);
+  color: #7DD3FC;
+  border-color: rgba(56, 189, 248, 0.6);
+}
+
+/* Smart daytime landing banner (1.C) */
+.night-jump-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: rgba(30, 58, 138, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  color: var(--card-fg);
+  border-radius: 12px;
+  padding: 6px 10px;
+  margin-bottom: 7px;
+  font-size: 11px;
+  font-weight: 600;
+}
+html[data-theme="night"] .night-jump-banner {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(125, 211, 252, 0.35);
+}
+.night-jump-btn {
+  flex-shrink: 0;
+  border: 1px solid var(--primary);
+  background: var(--card-bg);
+  color: var(--primary);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+html[data-theme="night"] .night-jump-btn {
+  color: #93C5FD;
+  border-color: #93C5FD;
+}
+
+/* Clickable Wind & Runway tile with mini runway compass (1.D) */
+.ess-tile-btn {
+  text-align: left;
+  font-family: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s ease, transform 0.12s ease;
+}
+.ess-tile-btn:hover {
+  border-color: var(--primary);
+  transform: translateY(-1px);
+}
+.ess-wind-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ess-wind-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.mini-rwy-wrap {
+  flex: 0 0 42px;
+  width: 42px;
+  height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Pilot insights strip inside #slot-essential (2.1 & 2.3) */
+.pilot-insights-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+  padding: 7px 10px;
+}
+.insight-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--card-fg);
+}
+.insight-tag {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 6px;
+  margin-top: 1px;
+}
+.insight-tag.ok { background: var(--go-soft); color: var(--go); }
+.insight-tag.warn { background: var(--caution-soft); color: var(--caution); }
+.insight-tag.bad { background: var(--nogo-soft); color: var(--nogo); }
+.insight-tag.info { background: rgba(14, 165, 233, 0.14); color: #0369A1; }
+html[data-theme="night"] .insight-tag.info { color: #7DD3FC; }
+
+/* Slot essential actions (Detail + Share FI 2.7) */
+.slot-ess-actions {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+.slot-ess-actions .btn-slot-detail {
+  flex: 1 1 auto;
+}
+.btn-share-fi {
+  flex: 0 0 auto;
+  border: 1px solid var(--primary);
+  background: var(--card-bg);
+  color: var(--primary);
+  border-radius: 14px;
+  padding: 0 13px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.btn-share-fi:hover { background: var(--surface-soft); }
+.btn-share-fi.copied {
+  background: var(--go);
+  border-color: var(--go);
+  color: #FFFFFF;
+}
+html[data-theme="night"] .btn-share-fi {
+  color: #93C5FD;
+  border-color: #93C5FD;
+}
+html[data-theme="night"] .btn-share-fi.copied {
+  background: var(--go);
+  border-color: var(--go);
+  color: #052E16;
+}
+
+/* Official links bar with SOFIA button (2.5) */
+.official-links-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.btn-sofia {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--surface-soft);
+  color: var(--card-fg);
+  border: 1px solid var(--card-border);
+  flex: 1 1 150px;
+  transition: border-color 0.14s ease, transform 0.1s ease;
+}
+.btn-sofia:hover {
+  border-color: var(--primary);
+  transform: translateY(-1px);
+}
+
+/* Alternates filter bar & hour-H forecast row (2.2) */
+.alt-card-head {
+  align-items: center;
+  gap: 8px;
+}
+.alt-filter-bar {
+  display: inline-flex;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+.alt-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.alt-card-fcst {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--card-fg);
+  padding: 3px 6px;
+  border-radius: 8px;
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Compact 4-column MVM validation table on mobile (1.E) */
+.mvm-table {
+  width: 100%;
+  table-layout: fixed;
+  font-size: 11px;
+}
+.mvm-table th,
+.mvm-table td {
+  padding: 5px 5px;
+  white-space: normal;
+  word-break: break-word;
+  vertical-align: middle;
+}
+.mvm-table th:nth-child(1) { width: 29%; }
+.mvm-table th:nth-child(2) { width: 22%; }
+.mvm-table th:nth-child(3) { width: 22%; }
+.mvm-table th:nth-child(4) { width: 27%; }
+.mvm-delta-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+/* Détails tab stepper + 48h ribbon (1.D) */
+.det-stepper-row {
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.det-toolbar-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.det-timeline-ribbon {
+  padding: 2px 0 6px;
+}
+
+/* Technical diagnostics collapsed inside 3.6 (1.A) */
+.tech-details {
+  margin-top: 10px;
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+  background: var(--surface-soft);
+  padding: 6px 10px;
+}
+.tech-details summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+  list-style: none;
+  padding: 2px 0;
+}
+.tech-details summary::-webkit-details-marker { display: none; }
+.tech-details[open] summary { margin-bottom: 8px; }
+
+@media (max-width: 640px) {
+  .frosted-tz { padding: 4px 8px; font-size: 10.5px; min-width: 40px; }
+  .slot-ess-actions { gap: 6px; }
+  .btn-share-fi { padding: 0 11px; font-size: 11.5px; }
+  .mvm-table { font-size: 10px; }
+  .mvm-table th, .mvm-table td { padding: 4px 3px; }
+  .alt-card-head h2 { font-size: 14px; }
+  .mini-rwy-wrap { flex: 0 0 38px; width: 38px; height: 38px; }
+}

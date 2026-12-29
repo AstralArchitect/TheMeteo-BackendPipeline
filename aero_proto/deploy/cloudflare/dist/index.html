@@ -23,8 +23,9 @@
       </button>
 
       <div class="tm-topbar-right">
+        <button id="btn-tz-toggle" class="frosted-pill frosted-tz mono" type="button" title="Basculer l’affichage entre Heure Locale et UTC">Loc.</button>
         <a class="frosted-pill frosted-official" href="https://aviation.meteo.fr/" target="_blank" rel="noopener noreferrer" title="Ouvrir Météo-France AéroWeb (officiel)">AéroWeb ↗</a>
-        <span id="live-clock" class="frosted-pill mono desktop-only" title="Heure UTC / Locale">--:--Z</span>
+        <span id="live-clock" class="frosted-pill mono desktop-only" title="Heure UTC / Locale">--:--</span>
         <button id="btn-limits" class="frosted-icon-btn" type="button" title="Paramètres, profil pilote & thème" aria-label="Paramètres">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94 0,-0.32 -0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94L14.4,2.81c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41L9.25,5.35C8.66,5.59 8.12,5.92 7.63,6.29L5.24,5.33c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87C2.62,9.08 2.66,9.34 2.86,9.48l2.03,1.58C4.84,11.36 4.8,11.69 4.8,12s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.56 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61l-2.01,-1.58zM12,15.6c-1.98,0 -3.6,-1.62 -3.6,-3.6s1.62,-3.6 3.6,-3.6 3.6,1.62 3.6,3.6 -1.62,3.6 -3.6,3.6z"/></svg>
         </button>
@@ -76,11 +77,30 @@
               <button id="btn-hour-prev" class="slot-step-btn" type="button" aria-label="Heure précédente">
                 <svg class="ico ico-sm" viewBox="0 0 24 24"><path fill="currentColor" d="M15.41,7.41L14,6l-6,6 6,6 1.41,-1.41L10.83,12z"/></svg>
               </button>
-              <span class="slot-step-lbl mono">H+<span id="sel-step-h">—</span> · <span id="verdict-time">—</span></span>
+              <span class="slot-step-lbl mono"><span id="sel-step-h" class="hidden">—</span><span id="verdict-time">—</span></span>
               <button id="btn-hour-next" class="slot-step-btn" type="button" aria-label="Heure suivante">
                 <svg class="ico ico-sm" viewBox="0 0 24 24"><path fill="currentColor" d="M10,6L8.59,7.41 13.17,12l-4.58,4.59L10,18l6,-6z"/></svg>
               </button>
             </div>
+          </div>
+
+          <div id="sandbox-bar" class="sandbox-bar">
+            <div class="quick-chip-row" id="quick-preset-chips" role="group" aria-label="Profil machine rapide">
+              <button class="sb-chip active" data-preset="ulm_multiaxe" type="button">ULM Multiaxe</button>
+              <button class="sb-chip" data-preset="avion_ecole" type="button">Avion école</button>
+              <button class="sb-chip" data-preset="avion_voyage" type="button">Voyage</button>
+              <button class="sb-chip" data-preset="vfr_nuit" type="button">VFR Nuit</button>
+            </div>
+            <div class="quick-chip-row" id="quick-alt-chips" role="group" aria-label="Hauteur de vol prévue">
+              <button class="sb-chip sb-chip-alt" data-band="tpd" type="button">TdP 1 500 ft</button>
+              <button class="sb-chip sb-chip-alt" data-band="local" type="button">Local 3 000 ft</button>
+              <button class="sb-chip sb-chip-alt active" data-band="nav" type="button">Nav 5 500+ ft</button>
+            </div>
+          </div>
+
+          <div id="night-jump-banner" class="night-jump-banner hidden">
+            <span id="night-jump-text">Nuit aéronautique en cours — 1er créneau de jour sélectionné.</span>
+            <button id="btn-jump-now" class="night-jump-btn" type="button">Voir maintenant</button>
           </div>
 
           <div id="windows-strip" class="windows-strip"></div>
@@ -98,7 +118,11 @@
               <div id="verdict-reasons" class="reasons-list"></div>
             </div>
             <div id="slot-essential-grid" class="essential-grid"></div>
-            <button id="btn-open-slot-detail" class="btn-slot-detail" type="button">Voir le briefing détaillé de cette heure →</button>
+            <div id="pilot-insights-strip" class="pilot-insights-strip hidden"></div>
+            <div class="slot-ess-actions">
+              <button id="btn-open-slot-detail" class="btn-slot-detail" type="button">Voir le détail complet →</button>
+              <button id="btn-share-briefing" class="btn-share-fi" type="button" title="Copier un résumé prêt à envoyer par SMS / WhatsApp">Partager FI</button>
+            </div>
           </div>
 
           <div class="canvas-wrap spark-wrap">
@@ -113,39 +137,44 @@
           </div>
         </div>
 
-        <!-- 2. Officiel & Observé (Prioritaire : METAR / TAF / SIGMET + AéroWeb & SIA) -->
+        <!-- 2. Officiel & Observé (Prioritaire : METAR / TAF / SIGMET + AéroWeb, SIA, SOFIA) -->
         <div class="bento-card official-card" id="card-official">
           <div class="card-head">
             <h2>Officiel &amp; Observé</h2>
             <span class="badge badge-official">OFFICIEL</span>
           </div>
-          <div class="official-links-bar">
-            <a class="btn-aeroweb" href="https://aviation.meteo.fr/" target="_blank" rel="noopener noreferrer">Météo-France AéroWeb ↗</a>
-            <a class="btn-sia" href="https://www.sia.aviation-civile.gouv.fr/" target="_blank" rel="noopener noreferrer">SIA · VAC &amp; NOTAM ↗</a>
+          <div id="official-links-bar" class="official-links-bar">
+            <a class="btn-aeroweb" href="https://aviation.meteo.fr/" target="_blank" rel="noopener noreferrer">AéroWeb · TEMSI / WINTEM ↗</a>
+            <a class="btn-sia" href="https://www.sia.aviation-civile.gouv.fr/" target="_blank" rel="noopener noreferrer">SIA · VAC &amp; AIP ↗</a>
+            <a class="btn-sofia" href="https://sofia-briefing.aviation-civile.gouv.fr/" target="_blank" rel="noopener noreferrer">SOFIA · NOTAM / SUP AIP ↗</a>
           </div>
           <div id="obs-container" class="obs-container"></div>
         </div>
 
         <!-- 4. Dégagements proches (cartes visuelles) -->
         <div class="bento-card">
-          <div class="card-head">
+          <div class="card-head alt-card-head">
             <h2>Dégagements (&lt; 50 NM)</h2>
-            <span class="badge badge-neutral">OurAirports + METAR</span>
+            <div class="alt-filter-bar" role="group" aria-label="Filtrer les dégagements">
+              <button class="mini-btn alt-filter-chip active" data-alt-filter="all" type="button">Tous</button>
+              <button class="mini-btn alt-filter-chip" data-alt-filter="go" type="button">GO</button>
+              <button class="mini-btn alt-filter-chip" data-alt-filter="paved" type="button">Piste dure</button>
+            </div>
           </div>
           <div id="alternates-grid" class="alt-grid"></div>
         </div>
 
-        <!-- 5. AdditionalInfos footer (mirrors TheMeteo) -->
-        <div class="bento-card footer-card">
+        <!-- 5. Pilot footer (clean, no developer jargon) -->
+        <div class="bento-card footer-card" id="pilot-footer-card">
           <div class="card-head">
             <div class="card-title-row">
               <svg class="ico ico-sm" viewBox="0 0 24 24"><path fill="currentColor" d="M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM13,17h-2v-6h2v6zM13,9h-2V7h2v2z"/></svg>
-              <h2>Source &amp; O(1)</h2>
+              <h2>Sources &amp; validité</h2>
             </div>
-            <span id="o1-badge" class="badge badge-o1 mono">— B</span>
+            <span id="pilot-footer-status" class="badge badge-neutral mono">AROME</span>
           </div>
           <p class="legal-note">
-            Aide complémentaire — ne remplace pas <a class="inline-official-link" href="https://aviation.meteo.fr/" target="_blank" rel="noopener noreferrer"><strong>Météo-France AéroWeb ↗</strong></a> ni le <a class="inline-official-link" href="https://www.sia.aviation-civile.gouv.fr/" target="_blank" rel="noopener noreferrer"><strong>SIA ↗</strong></a>.
+            Aide complémentaire de préparation du vol — ne remplace pas <a class="inline-official-link" href="https://aviation.meteo.fr/" target="_blank" rel="noopener noreferrer"><strong>Météo-France AéroWeb ↗</strong></a>, le <a class="inline-official-link" href="https://www.sia.aviation-civile.gouv.fr/" target="_blank" rel="noopener noreferrer"><strong>SIA ↗</strong></a> ni <a class="inline-official-link" href="https://sofia-briefing.aviation-civile.gouv.fr/" target="_blank" rel="noopener noreferrer"><strong>SOFIA-Briefing ↗</strong></a>.
           </p>
         </div>
       </section>
@@ -160,19 +189,27 @@
         </div>
 
         <div class="bento-card details-toolbar-card">
-          <div class="details-toolbar">
-            <label class="det-hour-picker">
-              Échéance analysée
-              <select id="det-hour-select" class="mono"></select>
-            </label>
+          <div class="details-toolbar det-stepper-row">
+            <span class="det-toolbar-label">Échéance analysée</span>
+            <div class="slot-stepper">
+              <button id="btn-det-hour-prev" class="slot-step-btn" type="button" aria-label="Heure précédente">
+                <svg class="ico ico-sm" viewBox="0 0 24 24"><path fill="currentColor" d="M15.41,7.41L14,6l-6,6 6,6 1.41,-1.41L10.83,12z"/></svg>
+              </button>
+              <span id="det-step-lbl" class="slot-step-lbl mono">—</span>
+              <button id="btn-det-hour-next" class="slot-step-btn" type="button" aria-label="Heure suivante">
+                <svg class="ico ico-sm" viewBox="0 0 24 24"><path fill="currentColor" d="M10,6L8.59,7.41 13.17,12l-4.58,4.59L10,18l6,-6z"/></svg>
+              </button>
+            </div>
+            <select id="det-hour-select" class="hidden" aria-hidden="true"></select>
           </div>
+          <div id="det-timeline-ribbon" class="timeline-ribbon det-timeline-ribbon"></div>
           <nav class="anchor-rail" aria-label="Sections détaillées">
             <a href="#sec-mvm">Modèle vs METAR</a>
             <a href="#sec-sounding">Sondage vertical</a>
             <a href="#sec-clouds">Nuages &amp; convection</a>
             <a href="#sec-carb">Carbu &amp; pistes</a>
             <a href="#sec-table48">Tableau 48 h</a>
-            <a href="#sec-tech">Technique &amp; SERA</a>
+            <a href="#sec-tech">SERA &amp; Sources</a>
           </nav>
         </div>
 
@@ -270,7 +307,7 @@
             <table class="data-table mono">
               <thead>
                 <tr>
-                  <th>Heure UTC</th>
+                  <th id="table48-tz-hdr">Heure</th>
                   <th>Statut</th>
                   <th>Plafond AGL</th>
                   <th>Couche 2</th>
@@ -296,8 +333,8 @@
 
         <div class="bento-card" id="sec-tech">
           <div class="card-head">
-            <h2>3.6 · Transparence technique, état des flux &amp; rappels SERA</h2>
-            <span class="badge badge-o1">PROTOBUF O(1)</span>
+            <h2>3.6 · Rappels SERA &amp; Sources</h2>
+            <span class="badge badge-neutral">SERA / VFR</span>
           </div>
           <div id="det-tech-content"></div>
         </div>

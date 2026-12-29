@@ -1022,6 +1022,10 @@ def runway_sun_glare(
     return alerts
 
 
+_FR_DAYS = ("Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim")
+FLIGHT_BANDS: Dict[str, Optional[int]] = {"tpd": 1500, "local": 3000, "nav": None}
+
+
 def solar_ephemeris_multi_days(
     lat: float,
     lon: float,
@@ -1040,7 +1044,7 @@ def solar_ephemeris_multi_days(
         out.append({
             "day_offset": d,
             "date_iso": dt.strftime("%Y-%m-%d"),
-            "label": "Aujourd’hui" if d == 0 else ("Demain" if d == 1 else dt.strftime("%a %d/%m")),
+            "label": "Aujourd’hui" if d == 0 else ("Demain" if d == 1 else f"{_FR_DAYS[dt.weekday()]} {dt.strftime('%d/%m')}"),
             "date_short": dt.strftime("%d/%m"),
             **eph,
         })
@@ -1224,15 +1228,31 @@ def compute_flyable_windows(
             ceils = [h.get("ceiling_low_ft") for _, h in run if h.get("ceiling_low_ft") is not None]
             winds = [h.get("gust_kt") or h.get("wind_kt") or 0.0 for _, h in run]
             statuses = {h["verdict"] for _, h in run}
+            start_ts = h0.get("valid_ts_utc")
+            end_ts_raw = h1.get("valid_ts_utc")
+            if start_ts is not None and end_ts_raw is not None:
+                end_ts = int(end_ts_raw) + 3600
+                end_dt = datetime.fromtimestamp(end_ts, tz=timezone.utc)
+                end_iso = end_dt.strftime("%Y-%m-%dT%H:%MZ")
+                end_hhmm = end_dt.strftime("%H:%MZ")
+                start_ts_out = int(start_ts)
+                end_ts_out = end_ts
+            else:
+                end_iso = h1["valid_iso_utc"]
+                end_hhmm = h1["valid_hhmm_utc"]
+                start_ts_out = None
+                end_ts_out = None
             wins.append({
                 "status": "GO" if statuses == {"GO"} else "CAUTION",
                 "start_idx": i0,
                 "end_idx": i1,
                 "duration_h": len(run),
                 "start_iso": h0["valid_iso_utc"],
-                "end_iso": h1["valid_iso_utc"],
+                "end_iso": end_iso,
                 "start_hhmm": h0["valid_hhmm_utc"],
-                "end_hhmm": h1["valid_hhmm_utc"],
+                "end_hhmm": end_hhmm,
+                "start_ts_utc": start_ts_out,
+                "end_ts_utc": end_ts_out,
                 "day_label": h0["day_label"],
                 "min_ceil_ft": min(ceils) if ceils else None,
                 "max_wind_kt": round(max(winds), 1) if winds else None,
@@ -1252,4 +1272,221 @@ def compute_flyable_windows(
     if go_wins:
         return go_wins
     return _group(("GO", "CAUTION"))
+
+
+def _round50(val: float) -> int:
+    return int(round(val / 50.0) * 50)
+
+
+def recommend_flight_altitude(
+    step: Dict[str, Any],
+    profile_levels: List[Dict[str, Any]],
+    max_flight_alt_ft: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Recommend the smoothest, clearest, ice-free AGL altitude band within the chosen flight cap."""
+    cap_ft = max_flight_alt_ft if max_flight_alt_ft is not None else 8500
+    c_low = step.get("ceiling_low_ft")
+    if c_low is not None and c_low < 1500:
+        safe_cap = _round50(max(0, c_low))
+        return {
+            "recommended_agl_ft": None,
+            "status": "LOW_CEIL",
+            "label": f"Plafond bas — rester sous {safe_cap} ft AGL (si VMC)",
+            "wind_kt": step.get("wind_kt"),
+            "wind_dir_mag": None,
+            "tke_m2s2": None,
+        }
+
+    min_alt = 1000 if cap_ft >= 2000 else 500
+    max_alt = cap_ft if c_low is None else min(cap_ft, max(500, c_low - 500))
+
+    cands = [
+        lv for lv in (profile_levels or [])
+        if lv.get("alt_agl_ft") is not None and min_alt <= lv["alt_agl_ft"] <= max_alt
+    ]
+    if not cands:
+        cands = [
+            lv for lv in (profile_levels or [])
+            if lv.get("alt_agl_ft") is not None and 500 <= lv["alt_agl_ft"] <= max(500, max_alt)
+        ]
+    if not cands:
+        return {
+            "recommended_agl_ft": None,
+            "status": "UNAVAILABLE",
+            "label": "Tranche conseillée indisponible",
+            "wind_kt": step.get("wind_kt"),
+            "wind_dir_mag": None,
+            "tke_m2s2": None,
+        }
+
+    target_pref = min(cap_ft, 2500 if cap_ft <= 3500 else 4500)
+
+    def _score(lv: Dict[str, Any]) -> float:
+        ice = lv.get("icing_level_sev") or 0
+        cc = lv.get("cc_pct") or 0
+        tke = lv.get("tke_m2s2") or 0.0
+        wkt = lv.get("wind_kt") or 0.0
+        alt = lv.get("alt_agl_ft") or 0
+        pen = 0.0
+        if ice > 0:
+            pen += 100.0 * ice
+        if cc >= 50:
+            pen += 40.0 + (cc - 50) * 0.4
+        pen += tke * 18.0
+        pen += wkt * 0.35
+        pen += abs(alt - target_pref) / 1000.0 * 1.5
+        return pen
+
+    best = min(cands, key=_score)
+    best_ft = _round50(float(best.get("alt_agl_ft") or 0))
+    tke_b = float(best.get("tke_m2s2") or 0.0)
+    cc_b = int(best.get("cc_pct") or 0)
+    ice_b = int(best.get("icing_level_sev") or 0)
+    wkt_b = best.get("wind_kt")
+    wdir_m = best.get("wind_dir_mag")
+
+    if ice_b > 0 or cc_b >= 60 or tke_b >= 1.5:
+        status = "CAUTION"
+    else:
+        status = "OK"
+
+    if tke_b < 0.5:
+        air_txt = "air calme"
+    elif tke_b < 1.5:
+        air_txt = "léger brassage"
+    else:
+        air_txt = "turbulence"
+    if cc_b >= 50:
+        air_txt += f", nuages {cc_b}%"
+
+    wind_part = ""
+    if wkt_b is not None and wdir_m is not None:
+        wind_part = f" · {int(round(wdir_m)) % 360:03d}°M / {int(round(wkt_b))} kt"
+    elif wkt_b is not None:
+        wind_part = f" · {int(round(wkt_b))} kt"
+
+    return {
+        "recommended_agl_ft": best_ft,
+        "status": status,
+        "label": f"Tranche conseillée : {best_ft} ft AGL ({air_txt}{wind_part})",
+        "wind_kt": wkt_b,
+        "wind_dir_mag": wdir_m,
+        "tke_m2s2": round(tke_b, 2),
+    }
+
+
+def compute_comfort_info(
+    step: Dict[str, Any],
+    profile_levels: List[Dict[str, Any]],
+    eph: Dict[str, Any],
+    max_flight_alt_ft: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Summarize passenger comfort & daytime thermal activity in clear French."""
+    alt_cap = min(3500, max_flight_alt_ft) if max_flight_alt_ft else 3500
+    low_tkes = [
+        float(lv["tke_m2s2"])
+        for lv in (profile_levels or [])
+        if lv.get("tke_m2s2") is not None and (lv.get("alt_agl_ft") or 0) <= alt_cap + 500
+    ]
+    tke_low = max(low_tkes) if low_tkes else 0.0
+    w_kt = float(step.get("wind_kt") or 0.0)
+    g_kt = float(step.get("gust_kt") or w_kt)
+    gust_delta = max(0.0, g_kt - w_kt)
+    blh_ft = step.get("blh_ft")
+    cape = float(step.get("cape_jkg") or 0.0)
+    shear_sev = int(step.get("shear_sev") or 0)
+    is_day = (not bool(eph.get("is_aero_night"))) and float(eph.get("sun_elevation_deg") or 0.0) > 10.0
+
+    blh_50 = _round50(float(blh_ft)) if blh_ft is not None else None
+    above_50 = _round50(float(blh_ft) + 500.0) if blh_ft is not None else None
+
+    if tke_low >= 1.5 or gust_delta >= 12.0 or shear_sev >= 2:
+        code = 2
+        level = "AGITÉ"
+        if is_day and blh_50 is not None and blh_50 >= 2000:
+            summary = f"Air agité sous {blh_50} ft (rafales/cisaillement) — inconfortable pour un passager novice."
+        else:
+            summary = f"Turbulence marquée en basse couche (TKE {tke_low:.1f}, Δraf +{gust_delta:.0f} kt)."
+    elif tke_low >= 0.5 or gust_delta >= 6.0 or (is_day and blh_ft is not None and blh_ft >= 2500 and (cape >= 120 or tke_low >= 0.35)):
+        code = 1
+        level = "BRASSÉ"
+        if is_day and blh_50 is not None and blh_50 >= 2000:
+            summary = f"Brassage thermique sous {blh_50} ft — plus calme au-dessus de {above_50} ft."
+        else:
+            summary = f"Légères secousses en basse couche (TKE {tke_low:.1f}, Δraf +{gust_delta:.0f} kt)."
+    else:
+        code = 0
+        level = "CALME"
+        summary = "Air calme attendu pour un vol confortable."
+
+    return {
+        "code": code,
+        "level": level,
+        "tke_low": round(tke_low, 2),
+        "gust_delta_kt": round(gust_delta, 1),
+        "blh_ft": blh_ft,
+        "summary": summary,
+    }
+
+
+def compute_fog_and_trend_insight(
+    enriched_hours: List[Dict[str, Any]],
+    start_idx: int = 0,
+) -> Optional[Dict[str, Any]]:
+    """Detect expected fog/low-stratus clearing or upcoming degradation from start_idx."""
+    if not enriched_hours:
+        return None
+    s_i = max(0, min(len(enriched_hours) - 1, int(start_idx)))
+
+    def _is_low_imc(h: Dict[str, Any]) -> bool:
+        if h.get("fog_10m"):
+            return True
+        vis = h.get("vis_est_m")
+        if vis is not None and vis < 5000:
+            return True
+        c_hi = h.get("ceiling_high_ft")
+        if c_hi is not None and c_hi < 1500:
+            return True
+        return False
+
+    cur = enriched_hours[s_i]
+    end_scan = min(len(enriched_hours), s_i + 19)
+    if _is_low_imc(cur):
+        has_fog = bool(cur.get("fog_10m") or (cur.get("vis_est_m") is not None and cur["vis_est_m"] < 3000))
+        for j in range(s_i + 1, end_scan):
+            if not _is_low_imc(enriched_hours[j]):
+                return {
+                    "kind": "CLEARING",
+                    "ts_utc": enriched_hours[j].get("valid_ts_utc"),
+                    "hour_idx": j,
+                    "has_fog": has_fog,
+                }
+        return {
+            "kind": "PERSISTENT",
+            "ts_utc": None,
+            "hour_idx": None,
+            "has_fog": has_fog,
+        }
+
+    for j in range(s_i + 1, end_scan):
+        hj = enriched_hours[j]
+        if _is_low_imc(hj):
+            has_fog = bool(hj.get("fog_10m") or (hj.get("vis_est_m") is not None and hj["vis_est_m"] < 3000))
+            end_idx = None
+            end_ts = None
+            for k in range(j + 1, min(len(enriched_hours), j + 15)):
+                if not _is_low_imc(enriched_hours[k]):
+                    end_idx = k
+                    end_ts = enriched_hours[k].get("valid_ts_utc")
+                    break
+            return {
+                "kind": "DEGRADING",
+                "start_ts_utc": hj.get("valid_ts_utc"),
+                "start_idx": j,
+                "end_ts_utc": end_ts,
+                "end_idx": end_idx,
+                "has_fog": has_fog,
+            }
+    return None
+
 
