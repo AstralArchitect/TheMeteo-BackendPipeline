@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-BUSY_LOCK_PATH = Path("/tmp/themeteo_busy.lock")
+BUSY_LOCK_PATH = Path(os.environ.get("THEMETEO_BUSY_LOCK_PATH", "/tmp/themeteo_busy.lock"))
 CONTAINER_SEQUENCE: Tuple[str, ...] = ("short", "long")
 LONG_TERM_RAM_TMPFS_THRESHOLD_GB: float = 22.0
 
@@ -56,19 +56,24 @@ def _handle_signal(signum: int, _frame: Any) -> None:
 
 
 def _write_busy_lock(stage: str) -> None:
-    """Écrit /tmp/themeteo_busy.lock au format attendu par rtcwake/telemetry."""
+    """Écrit le fichier verrou partagé au format attendu par rtcwake/telemetry."""
     pid = os.getpid()
     payload = {"pid": pid, "stage": stage, "ts": time.time()}
     try:
-        tmp = BUSY_LOCK_PATH.with_suffix(".lock.tmp")
+        BUSY_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = BUSY_LOCK_PATH.with_name(f".{BUSY_LOCK_PATH.name}.tmp.{pid}")
         tmp.write_text(f"{pid}\n{json.dumps(payload)}\n", encoding="utf-8")
         os.replace(tmp, BUSY_LOCK_PATH)
+        try:
+            os.chmod(BUSY_LOCK_PATH, 0o640)
+        except OSError:
+            pass
     except OSError as exc:
         _log(f"⚠️ Impossible d'écrire {BUSY_LOCK_PATH} : {exc}")
 
 
 def _remove_busy_lock() -> None:
-    """Supprime /tmp/themeteo_busy.lock uniquement s'il appartient à ce PID."""
+    """Supprime le fichier verrou uniquement s'il appartient à ce PID."""
     if not BUSY_LOCK_PATH.exists():
         return
     try:
@@ -100,12 +105,15 @@ def resolve_path(base_dir: Path, raw_path: str, portable: bool) -> Path:
 def resolve_runtime_paths(config: Dict[str, Any], base_dir: Path) -> Dict[str, Path]:
     portable = bool(config.get("portable", False))
     paths_cfg = config.get("paths", {})
+    raw_busy = os.environ.get("THEMETEO_BUSY_LOCK_PATH", "").strip() or paths_cfg.get("busy_lock_path", "")
+    busy_path = Path(raw_busy) if raw_busy else BUSY_LOCK_PATH
     return {
         "base_dir": base_dir,
         "state_dir": resolve_path(base_dir, paths_cfg.get("state_dir", "state"), portable),
         "numba_cache_dir": resolve_path(base_dir, paths_cfg.get("numba_cache_dir", "numba_cache"), portable),
         "ram_disk_dir": resolve_path(base_dir, paths_cfg.get("ram_disk_dir", "ram_disk"), portable),
         "env_file": resolve_path(base_dir, paths_cfg.get("env_file", ".env"), portable),
+        "busy_lock_path": busy_path,
     }
 
 
@@ -603,6 +611,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    global BUSY_LOCK_PATH
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
@@ -612,6 +621,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         config, base_dir = load_config(Path(args.config) if args.config else None)
         paths = resolve_runtime_paths(config, base_dir)
+        BUSY_LOCK_PATH = paths["busy_lock_path"]
         roles = _select_roles(args.only, config)
         roles, role_models = _resolve_role_models(config, roles, args.models)
     except Exception as exc:

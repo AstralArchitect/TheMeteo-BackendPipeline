@@ -1,14 +1,52 @@
 [Unit]
-Description=TheMeteo RTCWake — Gestionnaire de Veille et Réveil Prédictif (Mode Bureautique & Chambre)
-After=network-online.target
+Description=TheMeteo RTCWake Daemon (veille/réveil prédictif — isolé sans root ni réseau)
+After=multi-user.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/matth/Documents/TheMeteo/extensions/themeteo-rtcwake
-ExecStart=/usr/bin/python3 /home/matth/Documents/TheMeteo/extensions/themeteo-rtcwake/rtcwake_daemon.py
+User=themeteo-rtcwake
+Group=themeteo-rtcwake
+SupplementaryGroups=themeteo
+UMask=0027
+WorkingDirectory=/run/themeteo/rtcwake
+Environment="PYTHONUNBUFFERED=1"
+Environment="THEMETEO_ISOLATED=1"
+Environment="THEMETEO_SYSTEM_SERVICE=1"
+Environment="THEMETEO_RTCWAKE_CONFIG=/etc/themeteo/rtcwake.conf"
+Environment="THEMETEO_RTCWAKE_STATUS_PATH=/run/themeteo/rtcwake/status.json"
+Environment="THEMETEO_STATE_PATH=/var/lib/themeteo/core/state/.pipeline_state.json"
+Environment="THEMETEO_FREQ_CONFIG=/etc/themeteo/freq.conf"
+Environment="THEMETEO_FREQ_STATUS_PATH=/run/themeteo/freq/status.json"
+Environment="THEMETEO_BUSY_LOCK_PATHS=/run/themeteo/core/busy.lock:/run/themeteo/telemetry/busy.lock:/run/themeteo/updater/busy.lock"
+Environment="THEMETEO_TELEMETRY_SOCKET=/run/themeteo/telemetry-ipc/events.sock"
+Environment="THEMETEO_DESKTOP_IDLE_PATH=/run/themeteo/desktop/idle.json"
+ExecStartPre=+/usr/bin/python3 /usr/local/lib/themeteo/helpers/prepare_rtcwake_sysfs.py
+ExecStart=/usr/bin/python3 /usr/local/lib/themeteo/extensions/themeteo-rtcwake/rtcwake_daemon.py
 Restart=always
 RestartSec=10
-Environment="PYTHONUNBUFFERED=1"
+
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=no
+ReadOnlyPaths=/sys
+ReadWritePaths=/run/themeteo/rtcwake /run/themeteo/telemetry-ipc -/sys/class/rtc/rtc0/wakealarm -/sys/power/state
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

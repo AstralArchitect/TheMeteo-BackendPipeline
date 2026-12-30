@@ -23,8 +23,8 @@ pre_sleep_timeout_sec = 4
 # Interface réseau principale à surveiller (repli automatique si absente)
 net_interface = eno1
 
-# Chemins locaux des composants TheMeteo
-themeteo_data_dir = /home/matth/Documents/TheMeteo/core/data
-rtcwake_status_path = /home/matth/Documents/TheMeteo/extensions/themeteo-rtcwake/status.json
-frequencyconf_status_path = /home/matth/Documents/TheMeteo/extensions/frequencyconf/status.json
-busy_lock_path = /tmp/themeteo_busy.lock
+# Chemins locaux des composants TheMeteo (mode isolé FHS par défaut)
+themeteo_data_dir = /var/lib/themeteo/core/state
+rtcwake_status_path = /run/themeteo/rtcwake/status.json
+frequencyconf_status_path = /run/themeteo/freq/status.json
+busy_lock_path = /run/themeteo/telemetry/busy.lock

@@ -14,6 +14,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -24,6 +25,29 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 BUSY_LOCK_PATH = Path("/tmp/themeteo_busy.lock")
+ISO_ETC_DIR = Path("/etc/themeteo")
+ISO_VAR_DIR = Path("/var/lib/themeteo")
+ISO_RUN_DIR = Path("/run/themeteo")
+ISO_LIB_DIR = Path("/usr/local/lib/themeteo")
+ISO_CONFIG_PATH = ISO_ETC_DIR / "config.json"
+ISO_CORE_ENV_PATH = ISO_ETC_DIR / "core.env"
+ISO_FREQ_STATUS_PATH = ISO_RUN_DIR / "freq" / "status.json"
+ISO_FREQ_OVERRIDE_PATH = ISO_RUN_DIR / "freq-override" / "override.json"
+ISO_FREQ_CONFIG_PATH = ISO_ETC_DIR / "freq.conf"
+ISO_RTCWAKE_STATUS_PATH = ISO_RUN_DIR / "rtcwake" / "status.json"
+ISO_TELEMETRY_STATUS_PATH = ISO_RUN_DIR / "telemetry" / "status.json"
+ISO_TELEMETRY_PUBLIC_PATH = ISO_ETC_DIR / "telemetry.public.json"
+ISO_TELEMETRY_SOCKET_PATH = ISO_RUN_DIR / "telemetry-ipc" / "events.sock"
+ISO_CORE_BUSY_LOCK_PATH = ISO_RUN_DIR / "core" / "busy.lock"
+ISO_TELEMETRY_BUSY_LOCK_PATH = ISO_RUN_DIR / "telemetry" / "busy.lock"
+ISO_UPDATER_BUSY_LOCK_PATH = ISO_RUN_DIR / "updater" / "busy.lock"
+ISO_SYSTEMD_DIR = Path("/etc/systemd/system")
+ISO_POLKIT_PATH = Path("/etc/polkit-1/rules.d/50-themeteo.rules")
+ISO_TMPFILES_PATH = Path("/etc/tmpfiles.d/themeteo.conf")
+ISO_UDEV_PATH = Path("/etc/udev/rules.d/90-themeteo-power.rules")
+ISO_CTL_LINK = Path("/usr/local/bin/themeteoctl")
+ISO_TEL_CLI_LINK = Path("/usr/local/bin/themeteo-telemetry")
+
 CRON_BEGIN_MARKER = "# BEGIN THEMETEO MANAGED"
 CRON_END_MARKER = "# END THEMETEO MANAGED"
 VALID_UPLOAD_PROVIDERS: Tuple[str, ...] = ("cloudflare", "gcp", "aws", "azure", "none")
@@ -31,6 +55,10 @@ VALID_ENGINES: Tuple[str, ...] = ("auto", "podman", "docker")
 VALID_ARCHES: Tuple[str, ...] = ("native", "portable")
 ALL_EXTENSIONS: Tuple[str, ...] = ("frequencyconf", "themeteo-rtcwake", "themeteo-telemetry")
 DEFAULT_CTL_LINK = Path.home() / ".local" / "bin" / "themeteoctl"
+
+
+def _is_isolated(cfg: Dict[str, Any]) -> bool:
+    return bool(cfg.get("system_isolated", False))
 
 
 def _resolve_install_paths(config_override: Optional[Path] = None) -> Tuple[Path, Path]:
@@ -42,7 +70,10 @@ def _resolve_install_paths(config_override: Optional[Path] = None) -> Tuple[Path
         cfg_path = Path(env_cfg).expanduser().resolve()
         return cfg_path.parent, cfg_path
     base_dir = Path(__file__).resolve().parent
-    return base_dir, base_dir / "config.json"
+    local_cfg = base_dir / "config.json"
+    if (str(base_dir).startswith(str(ISO_LIB_DIR)) or not local_cfg.is_file()) and ISO_CONFIG_PATH.is_file():
+        return ISO_ETC_DIR, ISO_CONFIG_PATH
+    return base_dir, local_cfg
 
 
 def _load_config(config_override: Optional[Path] = None) -> Tuple[Dict[str, Any], Path, Path]:
@@ -60,11 +91,32 @@ def _load_config(config_override: Optional[Path] = None) -> Tuple[Dict[str, Any]
 
 
 def _save_config_atomic(cfg_path: Path, cfg: Dict[str, Any]) -> None:
+    payload = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+    if _is_isolated(cfg) and cfg_path == ISO_CONFIG_PATH and os.geteuid() != 0:
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp")
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            res = subprocess.run(
+                ["sudo", "install", "-m", "0640", "-o", "root", "-g", "themeteo", tmp_name, str(cfg_path)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"Échec sauvegarde {cfg_path} : {(res.stderr or res.stdout).strip()}")
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        return
+
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(cfg_path.parent))
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
-        os.chmod(tmp_name, 0o644)
+            fh.write(payload)
+        os.chmod(tmp_name, 0o640 if _is_isolated(cfg) else 0o644)
         os.replace(tmp_name, cfg_path)
     finally:
         if os.path.exists(tmp_name):
@@ -80,12 +132,16 @@ def _resolve_runtime_paths(cfg: Dict[str, Any], install_dir: Path) -> Dict[str, 
         raw = p.get(key, default)
         path = Path(raw).expanduser()
         return path.resolve() if path.is_absolute() else (install_dir / path).resolve()
+    is_iso = _is_isolated(cfg)
+    daemon_path = (ISO_LIB_DIR / "core" / "themeteo_daemon.py") if is_iso else (install_dir / "themeteo_daemon.py")
+    busy_default = str(ISO_CORE_BUSY_LOCK_PATH) if is_iso else str(BUSY_LOCK_PATH)
     return {
         "install_dir": install_dir,
-        "state_dir": _p("state_dir", "state"),
-        "numba_cache_dir": _p("numba_cache_dir", "numba_cache"),
-        "env_file": _p("env_file", ".env"),
-        "daemon": install_dir / "themeteo_daemon.py",
+        "state_dir": _p("state_dir", str(ISO_VAR_DIR / "core" / "state") if is_iso else "state"),
+        "numba_cache_dir": _p("numba_cache_dir", str(ISO_VAR_DIR / "core" / "numba_cache") if is_iso else "numba_cache"),
+        "env_file": _p("env_file", str(ISO_CORE_ENV_PATH) if is_iso else ".env"),
+        "busy_lock_path": _p("busy_lock_path", busy_default),
+        "daemon": daemon_path,
     }
 
 
@@ -191,6 +247,65 @@ def _write_env_atomic(env_path: Path, values: Dict[str, str]) -> None:
                 os.unlink(tmp_name)
             except OSError:
                 pass
+
+
+def _read_env_file_for_cfg(cfg: Dict[str, Any], env_path: Path) -> Dict[str, str]:
+    if _is_isolated(cfg) and env_path == ISO_CORE_ENV_PATH and os.geteuid() != 0:
+        res = subprocess.run(["sudo", "cat", str(env_path)], capture_output=True, text=True)
+        if res.returncode != 0:
+            return {}
+        values: Dict[str, str] = {}
+        for raw in res.stdout.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            if k:
+                values[k] = v
+        return values
+    return _parse_env_file(env_path)
+
+
+def _write_env_for_cfg(cfg: Dict[str, Any], env_path: Path, values: Dict[str, str]) -> None:
+    if _is_isolated(cfg) and env_path == ISO_CORE_ENV_PATH:
+        lines = [
+            "# Configuration TheMeteo (.env — permissions 0600 themeteo-core:themeteo-core)",
+            "# Modifiable via 'themeteoctl config env'",
+        ]
+        if "UPLOAD_PROVIDER" in values:
+            lines.append(f"UPLOAD_PROVIDER={_escape_env_value(values['UPLOAD_PROVIDER'])}")
+        for k in sorted(values.keys()):
+            if k == "UPLOAD_PROVIDER":
+                continue
+            if values[k] != "":
+                lines.append(f"{k}={_escape_env_value(values[k])}")
+        content = "\n".join(lines) + "\n"
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".core.env.", suffix=".tmp")
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.chmod(tmp_name, 0o600)
+            cmd = ["install", "-m", "0600", "-o", "themeteo-core", "-g", "themeteo-core", tmp_name, str(env_path)]
+            if os.geteuid() != 0:
+                cmd = ["sudo"] + cmd
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"Échec sauvegarde {env_path} : {(res.stderr or res.stdout).strip()}")
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        return
+    _write_env_atomic(env_path, values)
 
 
 def _parse_bool(raw: str) -> bool:
@@ -492,16 +607,27 @@ def _resolve_extension_dir(cfg: Dict[str, Any], ext: str) -> Optional[Path]:
 
 def _detect_extension_presence(cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     configured_set = set(cfg.get("extensions") or [])
+    is_iso = _is_isolated(cfg)
     result: Dict[str, Dict[str, Any]] = {}
     for ext in ALL_EXTENSIONS:
         ext_dir = _resolve_extension_dir(cfg, ext)
-        status_exists = bool(ext_dir and (ext_dir / "status.json").is_file())
-        unit_name, is_system = _EXTENSION_UNITS[ext]
-        unit_path = (
-            Path("/etc/systemd/system") / unit_name
-            if is_system
-            else Path.home() / ".config" / "systemd" / "user" / unit_name
-        )
+        unit_name, is_system_legacy = _EXTENSION_UNITS[ext]
+        is_system = True if is_iso else is_system_legacy
+        if is_iso:
+            status_path = (
+                ISO_FREQ_STATUS_PATH
+                if ext == "frequencyconf"
+                else (ISO_RTCWAKE_STATUS_PATH if ext == "themeteo-rtcwake" else ISO_TELEMETRY_STATUS_PATH)
+            )
+            status_exists = status_path.is_file()
+            unit_path = ISO_SYSTEMD_DIR / unit_name
+        else:
+            status_exists = bool(ext_dir and (ext_dir / "status.json").is_file())
+            unit_path = (
+                Path("/etc/systemd/system") / unit_name
+                if is_system
+                else Path.home() / ".config" / "systemd" / "user" / unit_name
+            )
         unit_installed = unit_path.is_file()
         configured = ext in configured_set
         present = bool(configured or status_exists or unit_installed)
@@ -569,12 +695,12 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-def _read_busy_lock_details() -> Dict[str, Any]:
-    res: Dict[str, Any] = {"active": False, "pid": None, "stage": None, "age_sec": None}
-    if not BUSY_LOCK_PATH.exists():
+def _read_single_busy_lock(lock_path: Path) -> Dict[str, Any]:
+    res: Dict[str, Any] = {"active": False, "pid": None, "stage": None, "age_sec": None, "path": str(lock_path)}
+    if not lock_path.exists():
         return res
     try:
-        lines = BUSY_LOCK_PATH.read_text(encoding="utf-8").splitlines()
+        lines = lock_path.read_text(encoding="utf-8").splitlines()
         if not lines:
             return res
         pid = int(lines[0].strip())
@@ -588,8 +714,18 @@ def _read_busy_lock_details() -> Dict[str, Any]:
         if isinstance(ts, (int, float)):
             res["age_sec"] = max(0, int(time.time() - ts))
     except Exception:
-        res["active"] = True
+        pass
     return res
+
+
+def _read_busy_lock_details(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if cfg and _is_isolated(cfg):
+        for lp in (ISO_CORE_BUSY_LOCK_PATH, ISO_UPDATER_BUSY_LOCK_PATH, ISO_TELEMETRY_BUSY_LOCK_PATH):
+            info = _read_single_busy_lock(lp)
+            if info["active"]:
+                return info
+        return {"active": False, "pid": None, "stage": None, "age_sec": None}
+    return _read_single_busy_lock(BUSY_LOCK_PATH)
 
 
 def _next_expected_run(
@@ -698,16 +834,20 @@ def _read_live_scaling_max_ghz() -> float:
     return 0.0
 
 
-def _collect_frequencyconf_dashboard(ext_meta: Dict[str, Any]) -> Dict[str, Any]:
+def _collect_frequencyconf_dashboard(ext_meta: Dict[str, Any], is_isolated: bool = False) -> Dict[str, Any]:
     ext_dir = Path(ext_meta["dir"]) if ext_meta.get("dir") else None
-    sdata = _read_json_safe(ext_dir / "status.json") if ext_dir else None
-    override = _read_json_safe(ext_dir / "override.json") if ext_dir else None
+    status_path = ISO_FREQ_STATUS_PATH if is_isolated else (ext_dir / "status.json" if ext_dir else None)
+    override_path = ISO_FREQ_OVERRIDE_PATH if is_isolated else (ext_dir / "override.json" if ext_dir else None)
+    conf_path = ISO_FREQ_CONFIG_PATH if is_isolated else (ext_dir / "freq.conf" if ext_dir else None)
+
+    sdata = _read_json_safe(status_path) if status_path else None
+    override = _read_json_safe(override_path) if override_path else None
     unit = _check_systemd_unit("cpu-frequency.service", system=True)
 
     schedule_lines: List[str] = []
-    if ext_dir and (ext_dir / "freq.conf").is_file():
+    if conf_path and conf_path.is_file():
         try:
-            for ln in (ext_dir / "freq.conf").read_text(encoding="utf-8").splitlines():
+            for ln in conf_path.read_text(encoding="utf-8").splitlines():
                 st = ln.strip()
                 if st and not st.startswith("#"):
                     schedule_lines.append(st)
@@ -744,10 +884,11 @@ def _collect_frequencyconf_dashboard(ext_meta: Dict[str, Any]) -> Dict[str, Any]
     }
 
 
-def _collect_rtcwake_dashboard(ext_meta: Dict[str, Any]) -> Dict[str, Any]:
+def _collect_rtcwake_dashboard(ext_meta: Dict[str, Any], is_isolated: bool = False) -> Dict[str, Any]:
     ext_dir = Path(ext_meta["dir"]) if ext_meta.get("dir") else None
-    sdata = _read_json_safe(ext_dir / "status.json") if ext_dir else None
-    unit = _check_systemd_unit("themeteo-rtcwake.service", system=False)
+    status_path = ISO_RTCWAKE_STATUS_PATH if is_isolated else (ext_dir / "status.json" if ext_dir else None)
+    sdata = _read_json_safe(status_path) if status_path else None
+    unit = _check_systemd_unit("themeteo-rtcwake.service", system=bool(is_isolated or ext_meta.get("is_system_unit")))
     return {
         "dir": str(ext_dir) if ext_dir else None,
         "unit": unit,
@@ -756,14 +897,19 @@ def _collect_rtcwake_dashboard(ext_meta: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _collect_telemetry_dashboard(ext_meta: Dict[str, Any]) -> Dict[str, Any]:
+def _collect_telemetry_dashboard(ext_meta: Dict[str, Any], is_isolated: bool = False) -> Dict[str, Any]:
     ext_dir = Path(ext_meta["dir"]) if ext_meta.get("dir") else None
-    sdata = _read_json_safe(ext_dir / "status.json") if ext_dir else None
-    unit = _check_systemd_unit("themeteo-telemetry.service", system=False)
-    api_url = _read_telemetry_api_url(ext_dir / "telemetry.conf") if ext_dir else ""
+    status_path = ISO_TELEMETRY_STATUS_PATH if is_isolated else (ext_dir / "status.json" if ext_dir else None)
+    sdata = _read_json_safe(status_path) if status_path else None
+    unit = _check_systemd_unit("themeteo-telemetry.service", system=bool(is_isolated or ext_meta.get("is_system_unit")))
+    if is_isolated:
+        pub_meta = _read_json_safe(ISO_TELEMETRY_PUBLIC_PATH) or {}
+        api_url = str(pub_meta.get("api_url") or "")
+    else:
+        api_url = _read_telemetry_api_url(ext_dir / "telemetry.conf") if ext_dir else ""
 
     outbox_count = 0
-    if ext_dir and (ext_dir / "outbox.json").is_file():
+    if not is_isolated and ext_dir and (ext_dir / "outbox.json").is_file():
         try:
             ob = json.loads((ext_dir / "outbox.json").read_text(encoding="utf-8"))
             if isinstance(ob, list):
@@ -975,6 +1121,7 @@ def _print_telemetry_section(tl: Dict[str, Any]) -> None:
 def cmd_status(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -> int:
     paths = _resolve_runtime_paths(cfg, install_dir)
     exec_mode = cfg.get("execution_mode", "manual")
+    is_iso = _is_isolated(cfg)
     engine = _detect_engine(cfg.get("engine", "auto"))
 
     # Conteneurs
@@ -982,38 +1129,43 @@ def cmd_status(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace)
     for role in ("short", "long"):
         cinfo = cfg.get("containers", {}).get(role, {})
         tag = cinfo.get("image_tag", f"themeteo-{role}:latest")
-        if engine:
+        if engine and not is_iso:
             ready = _image_exists(engine, tag)
             label = "prête" if ready else "absente (lancer 'themeteoctl rebuild')"
+        elif is_iso:
+            ready = None
+            label = f"gérée par themeteo-core ({engine or 'inconnu'})"
         else:
             ready = None
             label = "inconnu (moteur OCI absent)"
         containers_state[role] = {"image_tag": tag, "ready": ready, "status": label}
 
     # Planification
-    scheduling: Dict[str, Any] = {"mode": exec_mode}
+    scheduling: Dict[str, Any] = {"mode": exec_mode, "system_isolated": is_iso}
     if exec_mode == "systemd":
-        scheduling["timer"] = _check_systemd_unit("themeteo.timer", system=False)
-        scheduling["service"] = _check_systemd_unit("themeteo.service", system=False)
+        scheduling["timer"] = _check_systemd_unit("themeteo.timer", system=is_iso)
+        scheduling["service"] = _check_systemd_unit("themeteo.service", system=is_iso)
     elif exec_mode == "cron":
         scheduling["cron_active"] = _cron_block_active()
 
-    busy_lock = _read_busy_lock_details()
+    busy_lock = _read_busy_lock_details(cfg)
     runs = _collect_runs_dashboard(paths["state_dir"])
 
     ext_presence = _detect_extension_presence(cfg)
     ext_sections: Dict[str, Any] = {}
     if ext_presence["frequencyconf"]["present"]:
-        ext_sections["frequencyconf"] = _collect_frequencyconf_dashboard(ext_presence["frequencyconf"])
+        ext_sections["frequencyconf"] = _collect_frequencyconf_dashboard(ext_presence["frequencyconf"], is_isolated=is_iso)
     if ext_presence["themeteo-rtcwake"]["present"]:
-        ext_sections["themeteo-rtcwake"] = _collect_rtcwake_dashboard(ext_presence["themeteo-rtcwake"])
+        ext_sections["themeteo-rtcwake"] = _collect_rtcwake_dashboard(ext_presence["themeteo-rtcwake"], is_isolated=is_iso)
     if ext_presence["themeteo-telemetry"]["present"]:
-        ext_sections["themeteo-telemetry"] = _collect_telemetry_dashboard(ext_presence["themeteo-telemetry"])
+        ext_sections["themeteo-telemetry"] = _collect_telemetry_dashboard(ext_presence["themeteo-telemetry"], is_isolated=is_iso)
 
     dashboard: Dict[str, Any] = {
         "service": {
             "install_dir": str(install_dir),
             "execution_mode": exec_mode,
+            "system_isolated": is_iso,
+            "installer_user": cfg.get("installer_user"),
             "enable_linger": bool(cfg.get("enable_linger")),
             "upload_provider": cfg.get("upload_provider", "cloudflare"),
             "dedicated_server": bool(cfg.get("dedicated_server")),
@@ -1035,7 +1187,9 @@ def cmd_status(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace)
     print("=" * 72)
     print("🌤️  ÉTAT DU SERVICE & CONTENEURS THEMETEO :")
     print(f"  • Dossier          : {install_dir}")
-    print(f"  • Exécution        : {exec_mode}" + (" (linger)" if cfg.get("enable_linger") else ""))
+    if is_iso:
+        print(f"  • Isolation        : ACTIVE (user=themeteo-core | contrôle: root & {cfg.get('installer_user', '?')})")
+    print(f"  • Exécution        : {exec_mode}" + (" (système)" if is_iso else (" (linger)" if cfg.get("enable_linger") else "")))
     print(f"  • Upload / Serveur : {cfg.get('upload_provider', 'cloudflare')} | {'dédié' if cfg.get('dedicated_server') else 'partagé'}")
     print(f"  • Moteur OCI       : {engine or 'INTROUVABLE'}")
 
@@ -1043,7 +1197,7 @@ def cmd_status(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace)
         tmr = scheduling["timer"]
         svc = scheduling["service"]
         if tmr.get("bus_unavailable") or svc.get("bus_unavailable"):
-            print("  • systemd --user   : bus D-Bus indisponible dans cette session")
+            print(f"  • systemd          : bus D-Bus indisponible dans cette session")
         elif tmr.get("available"):
             nx = f" | prochain: {tmr['next_elapse']}" if tmr.get("next_elapse") else ""
             print(f"  • themeteo.timer   : enabled={tmr['enabled']} | active={tmr['active']}{nx}")
@@ -1089,8 +1243,9 @@ def cmd_status(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace)
 
 def cmd_info(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -> int:
     paths = _resolve_runtime_paths(cfg, install_dir)
+    is_iso = _is_isolated(cfg)
     daemon_info: Dict[str, Any] = {}
-    if paths["daemon"].is_file():
+    if paths["daemon"].is_file() and not is_iso:
         res = subprocess.run(
             [sys.executable, str(paths["daemon"]), "--info", "--json"],
             capture_output=True,
@@ -1103,11 +1258,13 @@ def cmd_info(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
                 daemon_info = {}
 
     ext_detected = _detect_extension_presence(cfg)
-    env_keys = sorted(_parse_env_file(paths["env_file"]).keys())
+    env_keys = sorted(_parse_env_file(paths["env_file"]).keys()) if (paths["env_file"].is_file() and os.access(paths["env_file"], os.R_OK)) else []
 
     payload: Dict[str, Any] = {
         "mode": cfg.get("mode", "fixed"),
         "execution_mode": cfg.get("execution_mode", "manual"),
+        "system_isolated": is_iso,
+        "installer_user": cfg.get("installer_user"),
         "enable_linger": bool(cfg.get("enable_linger")),
         "dedicated_server": bool(cfg.get("dedicated_server")),
         "upload_provider": cfg.get("upload_provider", "cloudflare"),
@@ -1120,6 +1277,7 @@ def cmd_info(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
             "state_dir": str(paths["state_dir"]),
             "numba_cache_dir": str(paths["numba_cache_dir"]),
             "env_file": str(paths["env_file"]),
+            "busy_lock_path": str(paths["busy_lock_path"]),
             "repo_root": cfg.get("repo_root"),
             "ctl_link": cfg.get("ctl_link"),
         },
@@ -1140,7 +1298,10 @@ def cmd_info(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
     print("=" * 72)
     print("ℹ️  THEMETEO — PARAMÈTRES & CONFIGURATION (themeteoctl info)")
     print("=" * 72)
-    print(f"  Mode install      : {payload['mode']} ({payload['execution_mode']})" + (" [linger]" if payload["enable_linger"] else ""))
+    print(f"  Mode install      : {payload['mode']} ({payload['execution_mode']})" + (" [isolé système]" if is_iso else (" [linger]" if payload["enable_linger"] else "")))
+    if is_iso:
+        print(f"  Contrôle Polkit   : root & {payload['installer_user'] or '?'} (aucun sudo NOPASSWD)")
+        print(f"  Users dédiés      : themeteo-core, themeteo-freq, themeteo-rtcwake, themeteo-telemetry, themeteo-updater")
     print(f"  Serveur dédié     : {'oui' if payload['dedicated_server'] else 'non (ressources limitées)'}")
     print(f"  Upload provider   : {payload['upload_provider']}")
     print(f"  Moteur OCI        : {payload['engine']} (config: {payload['engine_configured']})")
@@ -1159,13 +1320,16 @@ def cmd_info(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
             else ""
         )
         print(f"  Hôte              : {payload['host_cpus']} CPU / {payload['host_ram_gb']} Go RAM{avail_txt}")
-    print(f"  Dossier install   : {payload['paths']['install_dir']}")
+    print(f"  Dossier config    : {payload['paths']['install_dir']}")
     print(f"  Dossier état      : {payload['paths']['state_dir']}")
     print(f"  Cache Numba       : {payload['paths']['numba_cache_dir']}")
     print(f"  Dépôt source      : {payload['paths']['repo_root'] or '(inconnu)'}")
     print(f"  Lien CLI          : {payload['paths']['ctl_link'] or '(non défini)'}")
-    env_lbl = f"présent, clés: {', '.join(env_keys)}" if (payload["env_file_exists"] and env_keys) else ("présent, vide" if payload["env_file_exists"] else "absent")
-    print(f"  Fichier .env      : {payload['paths']['env_file']} ({env_lbl})")
+    if is_iso and not env_keys:
+        env_lbl = "protégé (0600 themeteo-core)"
+    else:
+        env_lbl = f"présent, clés: {', '.join(env_keys)}" if (payload["env_file_exists"] and env_keys) else ("présent, vide" if payload["env_file_exists"] else "absent")
+    print(f"  Fichier env       : {payload['paths']['env_file']} ({env_lbl})")
 
     print("\n  Conteneurs :")
     for role, info in (payload["containers"] or {}).items():
@@ -1201,15 +1365,17 @@ def cmd_info(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
 def cmd_logs(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -> int:
     paths = _resolve_runtime_paths(cfg, install_dir)
     exec_mode = cfg.get("execution_mode", "manual")
+    is_iso = _is_isolated(cfg)
     source = args.source
     if source == "auto":
         source = "systemd" if exec_mode == "systemd" else ("cron" if exec_mode == "cron" else "state")
 
-    if source == "frequencyconf":
+    if source in ("frequencyconf", "updater"):
         if not shutil.which("journalctl"):
             print("❌ Commande 'journalctl' introuvable.", file=sys.stderr)
             return 1
-        jcmd = ["journalctl", "-u", "cpu-frequency.service", "-n", str(args.lines)]
+        unit = "cpu-frequency.service" if source == "frequencyconf" else "themeteo-updater.service"
+        jcmd = ["journalctl", "-u", unit, "-n", str(args.lines)]
         if args.since:
             jcmd.extend(["--since", args.since])
         if args.follow:
@@ -1221,6 +1387,13 @@ def cmd_logs(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
             print("❌ Commande 'journalctl' introuvable.", file=sys.stderr)
             return 1
         unit_name = "themeteo-rtcwake.service" if source == "rtcwake" else "themeteo-telemetry.service"
+        if is_iso:
+            jcmd = ["journalctl", "-u", unit_name, "-n", str(args.lines)]
+            if args.since:
+                jcmd.extend(["--since", args.since])
+            if args.follow:
+                jcmd.append("-f")
+            return subprocess.run(jcmd).returncode
         probe = _run_systemctl(["is-active", unit_name])
         if _is_bus_unavailable(probe.stderr):
             print(f"⚠️  Bus systemd --user indisponible pour lire les logs de {unit_name}.", file=sys.stderr)
@@ -1233,6 +1406,21 @@ def cmd_logs(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
         return subprocess.run(jcmd, env=_systemd_user_env()).returncode
 
     if source == "all" and shutil.which("journalctl"):
+        if is_iso:
+            jcmd = [
+                "journalctl",
+                "-u", "themeteo.service",
+                "-u", "cpu-frequency.service",
+                "-u", "themeteo-rtcwake.service",
+                "-u", "themeteo-telemetry.service",
+                "-u", "themeteo-updater.service",
+                "-n", str(args.lines),
+            ]
+            if args.since:
+                jcmd.extend(["--since", args.since])
+            if args.follow:
+                jcmd.append("-f")
+            return subprocess.run(jcmd).returncode
         probe = _run_systemctl(["is-active", "themeteo.timer"])
         if not _is_bus_unavailable(probe.stderr):
             jcmd = [
@@ -1251,6 +1439,13 @@ def cmd_logs(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
         source = "state"
 
     if source == "systemd" and shutil.which("journalctl"):
+        if is_iso:
+            jcmd = ["journalctl", "-u", "themeteo.service", "-n", str(args.lines)]
+            if args.since:
+                jcmd.extend(["--since", args.since])
+            if args.follow:
+                jcmd.append("-f")
+            return subprocess.run(jcmd).returncode
         jcmd = ["journalctl", "--user", "-u", "themeteo.service", "-n", str(args.lines)]
         if args.since:
             jcmd.extend(["--since", args.since])
@@ -1282,39 +1477,78 @@ def cmd_logs(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -
     return 0
 
 
+def _core_daemon_cmd(cfg: Dict[str, Any], paths: Dict[str, Path], extra: Sequence[str]) -> List[str]:
+    if _is_isolated(cfg):
+        return [
+            "sudo",
+            "-u",
+            "themeteo-core",
+            "env",
+            f"HOME={ISO_VAR_DIR / 'core'}",
+            "XDG_RUNTIME_DIR=/run/themeteo-core-runtime",
+            "THEMETEO_ISOLATED=1",
+            f"THEMETEO_BUSY_LOCK_PATH={ISO_CORE_BUSY_LOCK_PATH}",
+            sys.executable,
+            str(paths["daemon"]),
+            "--config",
+            str(ISO_CONFIG_PATH),
+        ] + list(extra)
+    return [sys.executable, str(paths["daemon"])] + list(extra)
+
+
 def cmd_run(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -> int:
     paths = _resolve_runtime_paths(cfg, install_dir)
-    cmd = [sys.executable, str(paths["daemon"])]
-    cmd.append("--watch-until-run" if args.watch else "--run-now")
-    cmd.extend(["--only", args.only])
+    extra = ["--watch-until-run" if args.watch else "--run-now", "--only", args.only]
     if args.models:
-        cmd.extend(["--models", args.models])
+        extra.extend(["--models", args.models])
     if args.force:
-        cmd.append("--force")
+        extra.append("--force")
     if args.no_upload:
-        cmd.append("--no-upload")
+        extra.append("--no-upload")
     if args.dry_run_upload:
-        cmd.append("--dry-run-upload")
+        extra.append("--dry-run-upload")
     if args.debug:
-        cmd.append("--debug")
-    return subprocess.run(cmd).returncode
+        extra.append("--debug")
+    return subprocess.run(_core_daemon_cmd(cfg, paths, extra)).returncode
 
 
 def cmd_probe(cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -> int:
     paths = _resolve_runtime_paths(cfg, install_dir)
-    cmd = [sys.executable, str(paths["daemon"]), "--probe-only", "--only", args.only]
+    extra = ["--probe-only", "--only", args.only]
     if args.models:
-        cmd.extend(["--models", args.models])
+        extra.extend(["--models", args.models])
     if args.fail_if_no_new:
-        cmd.append("--fail-if-no-new")
-    return subprocess.run(cmd).returncode
+        extra.append("--fail-if-no-new")
+    return subprocess.run(_core_daemon_cmd(cfg, paths, extra)).returncode
 
 
-def _run_single_extension_unit_action(action: str, ext: str) -> int:
+def _run_system_unit_action_isolated(action: str, unit_name: str, no_block: bool = False) -> int:
+    sd_args = [action]
+    if action in ("enable", "disable"):
+        sd_args.append("--now")
+        cmd = ["sudo", "systemctl"] + sd_args + [unit_name]
+    else:
+        if no_block and action in ("start", "restart"):
+            sd_args.append("--no-block")
+        # start/stop/restart autorisés via Polkit pour l'utilisateur installateur (zéro sudo)
+        cmd = ["systemctl"] + sd_args + [unit_name]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        print(f"❌ Échec {' '.join(cmd)} : {err}", file=sys.stderr)
+        return res.returncode
+    print(f"✓ {' '.join(cmd)} effectué.")
+    return 0
+
+
+def _run_single_extension_unit_action(action: str, ext: str, is_isolated: bool = False) -> int:
     unit_name, is_system = _EXTENSION_UNITS[ext]
     if not shutil.which("systemctl"):
         print("❌ Commande 'systemctl' introuvable.", file=sys.stderr)
         return 1
+    if is_isolated:
+        return _run_system_unit_action_isolated(action, unit_name, no_block=False)
+
     sd_args = [action]
     if action in ("enable", "disable"):
         sd_args.append("--now")
@@ -1399,6 +1633,9 @@ def _run_themeteo_unit_action(action: str, cfg: Dict[str, Any], install_dir: Pat
         print("❌ Commande 'systemctl' introuvable.", file=sys.stderr)
         return 1
     target = "themeteo.timer" if (timer_flag or action in ("enable", "disable")) else "themeteo.service"
+    if _is_isolated(cfg):
+        return _run_system_unit_action_isolated(action, target, no_block=(target == "themeteo.service"))
+
     sd_args = [action]
     if action in ("enable", "disable"):
         sd_args.append("--now")
@@ -1423,6 +1660,7 @@ def _run_themeteo_unit_action(action: str, cfg: Dict[str, Any], install_dir: Pat
 
 def cmd_unit_action(action: str, cfg: Dict[str, Any], install_dir: Path, args: argparse.Namespace) -> int:
     target = getattr(args, "target", "themeteo")
+    is_iso = _is_isolated(cfg)
     if target == "themeteo":
         return _run_themeteo_unit_action(action, cfg, install_dir, timer_flag=args.timer)
 
@@ -1431,7 +1669,7 @@ def cmd_unit_action(action: str, cfg: Dict[str, Any], install_dir: Path, args: a
         presence = _detect_extension_presence(cfg)
         for ext in ALL_EXTENSIONS:
             if presence[ext]["present"]:
-                ext_rc = _run_single_extension_unit_action(action, ext)
+                ext_rc = _run_single_extension_unit_action(action, ext, is_isolated=is_iso)
                 if rc == 0 and ext_rc != 0:
                     rc = ext_rc
         return rc
@@ -1442,15 +1680,23 @@ def cmd_unit_action(action: str, cfg: Dict[str, Any], install_dir: Path, args: a
         "telemetry": "themeteo-telemetry",
     }
     ext_name = ext_map[target]
-    return _run_single_extension_unit_action(action, ext_name)
+    return _run_single_extension_unit_action(action, ext_name, is_isolated=is_iso)
 
 
 def _apply_power_override(cfg: Dict[str, Any], target_power: str, duration_str: str) -> int:
+    is_iso = _is_isolated(cfg)
     presence = _detect_extension_presence(cfg)["frequencyconf"]
     ext_dir_raw = presence.get("dir")
-    if not ext_dir_raw or not Path(ext_dir_raw).is_dir():
-        print("❌ Dossier 'frequencyconf' introuvable.", file=sys.stderr)
-        return 2
+    if is_iso:
+        ov_path = ISO_FREQ_OVERRIDE_PATH
+        status_path = ISO_FREQ_STATUS_PATH
+    else:
+        if not ext_dir_raw or not Path(ext_dir_raw).is_dir():
+            print("❌ Dossier 'frequencyconf' introuvable.", file=sys.stderr)
+            return 2
+        ov_path = Path(ext_dir_raw) / "override.json"
+        status_path = Path(ext_dir_raw) / "status.json"
+
     if not presence["present"]:
         print("⚠️  'frequencyconf' ne semble pas installée/active sur cette machine (écriture de override.json quand même).")
 
@@ -1466,10 +1712,9 @@ def _apply_power_override(cfg: Dict[str, Any], target_power: str, duration_str: 
         "created_at": time.time(),
         "created_at_iso": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    ov_path = Path(ext_dir_raw) / "override.json"
-    _write_json_atomic(ov_path, override_data, mode=0o644)
+    _write_json_atomic(ov_path, override_data, mode=0o660 if is_iso else 0o644)
 
-    status_data = _read_json_safe(Path(ext_dir_raw) / "status.json") or {}
+    status_data = _read_json_safe(status_path) or {}
     hw_max_w = status_data.get("hw_max_power_w")
     target_disp = (
         f"max ({float(hw_max_w):.0f} W)" if (target_power == "max" and hw_max_w is not None) else target_power
@@ -1484,12 +1729,17 @@ def _apply_power_override(cfg: Dict[str, Any], target_power: str, duration_str: 
 
 
 def _restore_power_override(cfg: Dict[str, Any]) -> int:
-    presence = _detect_extension_presence(cfg)["frequencyconf"]
-    ext_dir_raw = presence.get("dir")
-    if not ext_dir_raw or not Path(ext_dir_raw).is_dir():
-        print("❌ Dossier 'frequencyconf' introuvable.", file=sys.stderr)
-        return 2
-    ov_path = Path(ext_dir_raw) / "override.json"
+    is_iso = _is_isolated(cfg)
+    if is_iso:
+        ov_path = ISO_FREQ_OVERRIDE_PATH
+    else:
+        presence = _detect_extension_presence(cfg)["frequencyconf"]
+        ext_dir_raw = presence.get("dir")
+        if not ext_dir_raw or not Path(ext_dir_raw).is_dir():
+            print("❌ Dossier 'frequencyconf' introuvable.", file=sys.stderr)
+            return 2
+        ov_path = Path(ext_dir_raw) / "override.json"
+
     if ov_path.exists():
         ov_path.unlink()
         print("✓ Dérogation CPU annulée : retour au mode automatique et réautorisation de la veille.")
@@ -1511,13 +1761,38 @@ def cmd_power(cfg: Dict[str, Any], _install_dir: Path, args: argparse.Namespace)
 
 
 def cmd_telemetry(cfg: Dict[str, Any], _install_dir: Path, args: argparse.Namespace) -> int:
-    presence = _detect_extension_presence(cfg)["themeteo-telemetry"]
-    ext_dir_raw = presence.get("dir")
-    if not ext_dir_raw or not (Path(ext_dir_raw) / "telemetry_daemon.py").is_file():
-        print("❌ Extension 'themeteo-telemetry' introuvable.", file=sys.stderr)
-        return 2
-    ext_dir = Path(ext_dir_raw)
     if args.telemetry_action == "push":
+        if _is_isolated(cfg) or ISO_TELEMETRY_SOCKET_PATH.exists():
+            print(f"📡 Envoi d'un snapshot manuel via IPC ({ISO_TELEMETRY_SOCKET_PATH}) ...")
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(12.0)
+                sock.connect(str(ISO_TELEMETRY_SOCKET_PATH))
+                sock.sendall((json.dumps({"cmd": "push_event", "event_type": "manual", "timeout_sec": 10.0}) + "\n").encode("utf-8"))
+                raw = sock.recv(8192).decode("utf-8", errors="replace").strip()
+                resp = json.loads(raw) if raw else {}
+                if resp.get("ok"):
+                    print(f"✅ Succès : {resp.get('msg', 'OK')}")
+                    return 0
+                print(f"❌ Échec : {resp.get('msg', resp)}", file=sys.stderr)
+                return 1
+            except Exception as exc:
+                print(f"❌ Échec IPC : {exc}", file=sys.stderr)
+                return 1
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+        presence = _detect_extension_presence(cfg)["themeteo-telemetry"]
+        ext_dir_raw = presence.get("dir")
+        if not ext_dir_raw or not (Path(ext_dir_raw) / "telemetry_daemon.py").is_file():
+            print("❌ Extension 'themeteo-telemetry' introuvable.", file=sys.stderr)
+            return 2
+        ext_dir = Path(ext_dir_raw)
         if str(ext_dir) not in sys.path:
             sys.path.insert(0, str(ext_dir))
         from telemetry_daemon import load_config as load_tel_config, push_event
@@ -1551,12 +1826,14 @@ def _get_config_key(cfg: Dict[str, Any], key: str) -> Any:
         "execution_mode",
         "enable_linger",
         "extensions",
+        "system_isolated",
+        "installer_user",
     ):
         return cfg.get(key)
     raise KeyError(
         f"Clé inconnue ou non exposée : {key!r}. "
         "Clés valides : dedicated_server, engine, arch, upload_provider, execution_mode, "
-        "enable_linger, poll_interval_sec, max_wait_sec, extensions"
+        "enable_linger, poll_interval_sec, max_wait_sec, extensions, system_isolated, installer_user"
     )
 
 
@@ -1567,6 +1844,30 @@ def _sync_systemd_service(cfg: Dict[str, Any], install_dir: Path) -> List[str]:
     repo_root_raw = cfg.get("repo_root")
     if repo_root_raw and Path(repo_root_raw).is_dir():
         _, _, installer = _import_repo_builder(Path(repo_root_raw))
+        if _is_isolated(cfg):
+            from buildconfig import security as sec
+            python_bin = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+            svc_text = sec.render_core_service(
+                bool(cfg.get("dedicated_server")),
+                engine=str(cfg.get("engine") or "podman"),
+                python_bin=python_bin,
+            )
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix=".themeteo.", suffix=".service")
+            try:
+                with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                    fh.write(svc_text)
+                res = subprocess.run(["sudo", "install", "-m", "0644", tmp_name, str(ISO_SYSTEMD_DIR / "themeteo.service")], capture_output=True, text=True)
+                if res.returncode == 0:
+                    subprocess.run(["sudo", "systemctl", "daemon-reload"], capture_output=True)
+                else:
+                    warnings.append(f"Impossible de mettre à jour themeteo.service : {(res.stderr or res.stdout).strip()}")
+            finally:
+                if os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            return warnings
         svc_text = installer.render_systemd_service(install_dir, bool(cfg.get("dedicated_server")))
         sd_dir = install_dir / "systemd"
         sd_dir.mkdir(parents=True, exist_ok=True)
@@ -1591,7 +1892,7 @@ def cmd_config(cfg: Dict[str, Any], install_dir: Path, cfg_path: Path, args: arg
 
     if sub in (None, "show"):
         safe_cfg = dict(cfg)
-        env_keys = sorted(_parse_env_file(paths["env_file"]).keys())
+        env_keys = sorted(_read_env_file_for_cfg(cfg, paths["env_file"]).keys())
         print(json.dumps(safe_cfg, indent=2, ensure_ascii=False))
         print(f"\nVariables définies dans {paths['env_file']} (valeurs masquées) : {', '.join(env_keys) if env_keys else '(aucune)'}")
         return 0
@@ -1641,9 +1942,9 @@ def cmd_config(cfg: Dict[str, Any], install_dir: Path, cfg_path: Path, args: arg
                             "Retirez d'abord 'themeteo-telemetry' des extensions avant de quitter 'cloudflare'."
                         )
                     cfg["upload_provider"] = raw_val
-                    env_vals = _parse_env_file(paths["env_file"])
+                    env_vals = _read_env_file_for_cfg(cfg, paths["env_file"])
                     env_vals["UPLOAD_PROVIDER"] = raw_val
-                    _write_env_atomic(paths["env_file"], env_vals)
+                    _write_env_for_cfg(cfg, paths["env_file"], env_vals)
                     if old_prov != raw_val and (old_prov == "azure" or raw_val == "azure"):
                         need_rebuild = True
                 elif key == "enable_linger":
@@ -1689,17 +1990,49 @@ def cmd_config(cfg: Dict[str, Any], install_dir: Path, cfg_path: Path, args: arg
 
     if sub == "env":
         env_path = paths["env_file"]
+        is_iso_env = _is_isolated(cfg) and env_path == ISO_CORE_ENV_PATH
         if args.edit:
             editor = os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vi")
             if not editor:
                 print("❌ Aucun éditeur trouvé ($EDITOR, nano, vi).", file=sys.stderr)
                 return 1
+            if is_iso_env and os.geteuid() != 0:
+                raw_res = subprocess.run(["sudo", "cat", str(env_path)], capture_output=True, text=True)
+                tmp_fd, tmp_name = tempfile.mkstemp(prefix=".core.env.edit.", suffix=".tmp")
+                try:
+                    with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                        if raw_res.returncode == 0:
+                            fh.write(raw_res.stdout)
+                    os.chmod(tmp_name, 0o600)
+                    rc = subprocess.run(shlex.split(editor) + [tmp_name]).returncode
+                    if rc == 0:
+                        inst = subprocess.run(
+                            ["sudo", "install", "-m", "0600", "-o", "themeteo-core", "-g", "themeteo-core", tmp_name, str(env_path)],
+                            capture_output=True,
+                            text=True,
+                        )
+                        if inst.returncode != 0:
+                            print(f"❌ Échec sauvegarde {env_path} : {(inst.stderr or inst.stdout).strip()}", file=sys.stderr)
+                            return 1
+                        print(f"✓ Fichier {env_path} mis à jour (0600 themeteo-core:themeteo-core).")
+                    return rc
+                finally:
+                    if os.path.exists(tmp_name):
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
             rc = subprocess.run(shlex.split(editor) + [str(env_path)]).returncode
             if env_path.is_file():
                 os.chmod(env_path, stat.S_IRUSR | stat.S_IWUSR)
+                if is_iso_env:
+                    try:
+                        shutil.chown(str(env_path), user="themeteo-core", group="themeteo-core")
+                    except (LookupError, OSError):
+                        pass
             return rc
 
-        vals = _parse_env_file(env_path)
+        vals = _read_env_file_for_cfg(cfg, env_path)
         changed = False
         for item in args.set_items or []:
             if "=" in item:
@@ -1725,8 +2058,9 @@ def cmd_config(cfg: Dict[str, Any], install_dir: Path, cfg_path: Path, args: arg
                 print(f"ℹ️  Variable '{k}' absente.")
 
         if changed:
-            _write_env_atomic(env_path, vals)
-            print(f"✓ Fichier {env_path} mis à jour (permissions 0600).")
+            _write_env_for_cfg(cfg, env_path, vals)
+            perm_note = "0600 themeteo-core:themeteo-core" if is_iso_env else "0600"
+            print(f"✓ Fichier {env_path} mis à jour (permissions {perm_note}).")
         elif not args.set_items and not args.unset_items:
             keys = sorted(vals.keys())
             print(f"Clés définies dans {env_path} (valeurs masquées) :")
@@ -1745,7 +2079,10 @@ def _do_rebuild(
     run_smoke_test: bool,
     base_image: Optional[str],
 ) -> int:
+    is_iso = _is_isolated(cfg)
     repo_root_raw = cfg.get("repo_root")
+    if not repo_root_raw and is_iso and (ISO_VAR_DIR / "updater" / "repo").is_dir():
+        repo_root_raw = str(ISO_VAR_DIR / "updater" / "repo")
     if not repo_root_raw:
         print("❌ 'repo_root' absent de config.json — impossible de reconstruire les images.", file=sys.stderr)
         return 1
@@ -1757,6 +2094,93 @@ def _do_rebuild(
     arch = cfg.get("arch", "native")
     upload_provider = cfg.get("upload_provider", "cloudflare")
     img_base = base_image or generator.DEFAULT_BASE_IMAGE
+    sudo_prefix: List[str] = [] if os.geteuid() == 0 else ["sudo"]
+
+    if is_iso:
+        core_containers_root = ISO_VAR_DIR / "core" / "containers"
+        core_ram_disk_root = ISO_VAR_DIR / "core" / "ram_disk"
+        subprocess.run(
+            sudo_prefix + ["install", "-d", "-m", "0700", "-o", "themeteo-core", "-g", "themeteo-core", "/run/themeteo-core-runtime"],
+            capture_output=True,
+        )
+        with tempfile.TemporaryDirectory(prefix="themeteo-rebuild-") as stage_tmp:
+            stage_root = Path(stage_tmp)
+            for role in roles:
+                stage_bundle_dir = stage_root / role
+                core_bundle_dir = core_containers_root / role
+                tag = cfg.get("containers", {}).get(role, {}).get("image_tag", f"themeteo-{role}:latest")
+                print(f"📦 Régénération du bundle '{role}' ({tag})...", flush=True)
+                bundle = generator.generate_bundle(
+                    repo_root=repo_root,
+                    models=list(catalog.PRESETS[role]),
+                    name=role,
+                    image_tag=tag,
+                    arch=arch,
+                    base_image=img_base,
+                    output_dir=stage_bundle_dir,
+                    upload_provider=upload_provider,
+                )
+                subprocess.run(
+                    sudo_prefix + ["install", "-d", "-m", "0750", "-o", "themeteo-core", "-g", "themeteo-core", str(core_bundle_dir)],
+                    check=True,
+                )
+                subprocess.run(
+                    sudo_prefix + ["cp", "-r", f"{stage_bundle_dir}/.", str(core_bundle_dir)],
+                    check=True,
+                )
+                subprocess.run(
+                    sudo_prefix + ["chown", "-R", "themeteo-core:themeteo-core", str(core_bundle_dir)],
+                    check=True,
+                )
+                cfg.setdefault("paths", {}).setdefault("ram_disk_dir", str(core_ram_disk_root))
+                cfg.setdefault("containers", {})[role] = {
+                    "image_tag": tag,
+                    "models": list(catalog.PRESETS[role]),
+                    "has_numba": "numba" in bundle["manifest"]["python_packages"],
+                    "sizing": bundle["manifest"]["sizing"],
+                    "local_sizing": bundle["manifest"]["local_sizing"],
+                    "ram_mode": bundle["manifest"]["local_sizing"]["ram_mode"],
+                    "bundle_dir": str(core_bundle_dir),
+                }
+                if bundle["manifest"]["local_sizing"]["ram_mode"] == "disk":
+                    subprocess.run(
+                        sudo_prefix + ["install", "-d", "-m", "0750", "-o", "themeteo-core", "-g", "themeteo-core", str(core_ram_disk_root / role)],
+                        check=True,
+                    )
+                containerfile_path = core_bundle_dir / Path(bundle["files_written"]["containerfile"]).name
+                print(f"🔨 Build OCI '{tag}' sous l'utilisateur dédié 'themeteo-core'...", flush=True)
+                build_code = (
+                    "import sys\n"
+                    "from pathlib import Path\n"
+                    f"sys.path.insert(0, {str(repo_root)!r})\n"
+                    "from buildconfig.generator import build_image\n"
+                    "build_image(\n"
+                    f"    repo_root=Path({str(repo_root)!r}),\n"
+                    f"    containerfile=Path({str(containerfile_path)!r}),\n"
+                    f"    image_tag={tag!r},\n"
+                    f"    engine={engine_pref!r},\n"
+                    f"    run_smoke_test={bool(run_smoke_test)!r},\n"
+                    ")\n"
+                )
+                res = subprocess.run(
+                    sudo_prefix
+                    + [
+                        "env",
+                        f"HOME={ISO_VAR_DIR / 'core'}",
+                        "XDG_RUNTIME_DIR=/run/themeteo-core-runtime",
+                        "runuser",
+                        "-u",
+                        "themeteo-core",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        build_code,
+                    ]
+                )
+                if res.returncode != 0:
+                    print(f"❌ Échec du build OCI '{tag}' sous 'themeteo-core'.", file=sys.stderr)
+                    return res.returncode
+        return 0
 
     for role in roles:
         bundle_dir = install_dir / "containers" / role
@@ -1809,7 +2233,77 @@ def cmd_rebuild(cfg: Dict[str, Any], install_dir: Path, cfg_path: Path, args: ar
 
 
 def cmd_update(cfg: Dict[str, Any], install_dir: Path, cfg_path: Path, args: argparse.Namespace) -> int:
+    is_iso = _is_isolated(cfg)
+    updater_script = ISO_LIB_DIR / "updater" / "themeteo_updater.py"
+    updater_apply = ISO_LIB_DIR / "updater" / "themeteo_updater_apply.py"
+    updater_conf = ISO_ETC_DIR / "updater.conf"
+    updater_repo = ISO_VAR_DIR / "updater" / "repo"
+    sudo_prefix: List[str] = [] if os.geteuid() == 0 else ["sudo"]
+
+    if is_iso and not args.check and updater_script.is_file() and updater_apply.is_file() and updater_conf.is_file():
+        cmd_id = f"ctl-{int(time.time())}"
+        print("🔄 Déclenchement de la mise à jour isolée (phase 1 : themeteo-updater)...", flush=True)
+        phase1 = subprocess.run(
+            sudo_prefix
+            + [
+                "runuser",
+                "-u",
+                "themeteo-updater",
+                "--",
+                "/usr/bin/python3",
+                str(updater_script),
+                "--action",
+                "GIT_PULL",
+                "--cmd-id",
+                cmd_id,
+            ]
+        )
+        if phase1.returncode != 0:
+            print("❌ Phase 1 (fetch/validation) échouée — aucune modification appliquée.", file=sys.stderr)
+            return phase1.returncode
+        print("🚀 Application de la mise à jour isolée (phase 2 : build OCI + déploiement RO)...", flush=True)
+        phase2 = subprocess.run(sudo_prefix + ["/usr/bin/python3", str(updater_apply)])
+        res_path = ISO_RUN_DIR / "updater" / "result.json"
+        if res_path.is_file():
+            try:
+                res_data = json.loads(res_path.read_text(encoding="utf-8"))
+                print(f"ℹ️  Statut : {res_data.get('status')} — {res_data.get('message')}")
+            except Exception:
+                pass
+        if phase2.returncode != 0:
+            return phase2.returncode
+        print("🎉 Mise à jour isolée TheMeteo terminée.")
+        return 0
+
     repo_root_raw = cfg.get("repo_root")
+    if is_iso and args.check and updater_repo.is_dir():
+        branch = args.branch
+        fetch_cmd = sudo_prefix + ["runuser", "-u", "themeteo-updater", "--", "git", "-C", str(updater_repo), "fetch", "--tags", "origin"]
+        if branch:
+            fetch_cmd.append(branch)
+        print(f"🔄 Vérification des mises à jour dans {updater_repo}...", flush=True)
+        fres = subprocess.run(fetch_cmd, capture_output=True, text=True)
+        if fres.returncode != 0:
+            print(f"❌ Échec git fetch : {fres.stderr.strip()}", file=sys.stderr)
+            return 1
+        target_ref = f"origin/{branch}" if branch else "@{u}"
+        log_res = subprocess.run(
+            sudo_prefix + ["runuser", "-u", "themeteo-updater", "--", "git", "-C", str(updater_repo), "log", "--oneline", f"HEAD..{target_ref}"],
+            capture_output=True,
+            text=True,
+        )
+        if log_res.returncode != 0:
+            print(f"❌ Impossible de comparer HEAD avec {target_ref} : {log_res.stderr.strip()}", file=sys.stderr)
+            return 1
+        pending = [ln for ln in log_res.stdout.splitlines() if ln.strip()]
+        if not pending:
+            print("✓ Déjà à jour.")
+        else:
+            print(f"ℹ️  {len(pending)} nouveau(x) commit(s) disponible(s) :")
+            for ln in pending:
+                print(f"  • {ln}")
+        return 0
+
     if not repo_root_raw:
         print("❌ 'repo_root' absent de config.json — impossible de mettre à jour depuis GitHub.", file=sys.stderr)
         return 1
@@ -1871,15 +2365,30 @@ def cmd_update(cfg: Dict[str, Any], install_dir: Path, cfg_path: Path, args: arg
     else:
         print("✓ Dépôt déjà au dernier commit.")
 
-    # Mise à jour atomique du démon et de themeteoctl
-    daemon_src = repo_root / "daemon" / "host_daemon.py"
-    ctl_src = repo_root / "daemon" / "themeteoctl.py"
-    if daemon_src.is_file():
-        _copy_exec_atomic(daemon_src, install_dir / "themeteo_daemon.py")
-        print("✓ themeteo_daemon.py mis à jour.")
-    if ctl_src.is_file():
-        _copy_exec_atomic(ctl_src, install_dir / "themeteoctl")
-        print("✓ themeteoctl mis à jour.")
+    if is_iso:
+        if updater_apply.is_file():
+            py_code = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(ISO_LIB_DIR / 'updater')!r})\n"
+                "from themeteo_updater_apply import deploy_readonly_tree\n"
+                f"deploy_readonly_tree(Path({str(repo_root)!r}))\n"
+            )
+            res = subprocess.run(sudo_prefix + ["/usr/bin/python3", "-c", py_code], capture_output=True, text=True)
+            if res.returncode != 0:
+                print(f"❌ Échec déploiement lecture seule : {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+                return 1
+            print(f"✓ Arborescence lecture seule {ISO_LIB_DIR} mise à jour.")
+    else:
+        # Mise à jour atomique du démon et de themeteoctl
+        daemon_src = repo_root / "daemon" / "host_daemon.py"
+        ctl_src = repo_root / "daemon" / "themeteoctl.py"
+        if daemon_src.is_file():
+            _copy_exec_atomic(daemon_src, install_dir / "themeteo_daemon.py")
+            print("✓ themeteo_daemon.py mis à jour.")
+        if ctl_src.is_file():
+            _copy_exec_atomic(ctl_src, install_dir / "themeteoctl")
+            print("✓ themeteoctl mis à jour.")
 
     if not args.no_rebuild:
         rc = _do_rebuild(cfg, install_dir, only="all", run_smoke_test=True, base_image=None)
@@ -1903,6 +2412,7 @@ def cmd_update(cfg: Dict[str, Any], install_dir: Path, cfg_path: Path, args: arg
                     ext=ext,
                     state_dir=paths["state_dir"],
                     enable_linger=bool(cfg.get("enable_linger")),
+                    system_isolated=is_iso,
                 )
                 for w in ext_warnings:
                     print(f"⚠️  {w}")
@@ -1912,18 +2422,84 @@ def cmd_update(cfg: Dict[str, Any], install_dir: Path, cfg_path: Path, args: arg
 
 
 def cmd_uninstall(cfg: Dict[str, Any], install_dir: Path, _cfg_path: Path, args: argparse.Namespace) -> int:
+    is_iso = _is_isolated(cfg)
     exec_mode = cfg.get("execution_mode", "manual")
     ctl_link = _ctl_link_path(cfg)
     presence = _detect_extension_presence(cfg)
     present_exts = [ext for ext in ALL_EXTENSIONS if presence[ext]["present"]]
+    sudo_prefix: List[str] = [] if os.geteuid() == 0 else ["sudo"]
 
     if not args.yes and sys.stdin.isatty():
-        msg = f"Désinstaller TheMeteo ({install_dir})"
+        target_label = str(ISO_LIB_DIR) if is_iso else str(install_dir)
+        msg = f"Désinstaller TheMeteo ({target_label})"
         if args.purge:
-            msg += " ET supprimer tout le dossier (données/état/.env inclus)"
+            msg += " ET supprimer les données/configurations/état (.env inclus)"
         if not _confirm(msg + " ?", default=False):
             print("Annulé.")
             return 0
+
+    if is_iso:
+        units = (
+            "themeteo.timer",
+            "themeteo.service",
+            "cpu-frequency.service",
+            "themeteo-rtcwake.service",
+            "themeteo-telemetry.service",
+            "themeteo-updater.service",
+        )
+        if shutil.which("systemctl"):
+            subprocess.run(sudo_prefix + ["systemctl", "disable", "--now"] + list(units), capture_output=True)
+        for unit in units:
+            subprocess.run(sudo_prefix + ["rm", "-f", str(ISO_SYSTEMD_DIR / unit)], capture_output=True)
+        for fpath in (
+            ISO_POLKIT_PATH,
+            ISO_TMPFILES_PATH,
+            ISO_UDEV_PATH,
+            ISO_CTL_LINK,
+            ISO_TEL_CLI_LINK,
+            Path("/etc/sudoers.d/themeteo-rtcwake"),
+            Path("/etc/sudoers.d/themeteo-telemetry"),
+        ):
+            subprocess.run(sudo_prefix + ["rm", "-f", str(fpath)], capture_output=True)
+        subprocess.run(sudo_prefix + ["rm", "-rf", str(ISO_LIB_DIR)], capture_output=True)
+        if shutil.which("systemctl"):
+            subprocess.run(sudo_prefix + ["systemctl", "daemon-reload"], capture_output=True)
+            subprocess.run(sudo_prefix + ["systemctl", "reset-failed"], capture_output=True)
+        if shutil.which("udevadm"):
+            subprocess.run(sudo_prefix + ["udevadm", "control", "--reload-rules"], capture_output=True)
+        print("✓ Unités système, règles Polkit/udev/tmpfiles, binaires et code lecture seule supprimés.")
+
+        # Désinstaller également le bridge idle utilisateur si présent
+        bridge_unit = Path.home() / ".config" / "systemd" / "user" / "themeteo-desktop-idle.service"
+        if bridge_unit.is_file():
+            if shutil.which("systemctl"):
+                _run_systemctl(["disable", "--now", "themeteo-desktop-idle.service"])
+            bridge_unit.unlink(missing_ok=True)
+            if shutil.which("systemctl"):
+                _run_systemctl(["daemon-reload"])
+            print("✓ Bridge de veille bureau (systemd --user) supprimé.")
+
+        if args.purge:
+            for dpath in (ISO_ETC_DIR, ISO_VAR_DIR, ISO_RUN_DIR):
+                subprocess.run(sudo_prefix + ["rm", "-rf", str(dpath)], capture_output=True)
+            print(f"✓ Données et configurations supprimées : {ISO_ETC_DIR}, {ISO_VAR_DIR}, {ISO_RUN_DIR}")
+            remove_accounts = False
+            if not args.yes and sys.stdin.isatty():
+                remove_accounts = _confirm(
+                    "Supprimer aussi les comptes système dédiés (themeteo-core, themeteo-freq, themeteo-rtcwake, themeteo-telemetry, themeteo-updater) et les groupes (themeteo, themeteo-power, themeteo-rapl) ?",
+                    default=False,
+                )
+            if remove_accounts:
+                for u in ("themeteo-core", "themeteo-freq", "themeteo-rtcwake", "themeteo-telemetry", "themeteo-updater"):
+                    subprocess.run(sudo_prefix + ["userdel", u], capture_output=True)
+                for g in ("themeteo-power", "themeteo-rapl", "themeteo"):
+                    subprocess.run(sudo_prefix + ["groupdel", g], capture_output=True)
+                print("✓ Comptes système et groupes dédiés supprimés.")
+            else:
+                print("ℹ️  Comptes système et groupes conservés (supprimables via userdel/groupdel si nécessaire).")
+        else:
+            print(f"ℹ️  Configurations et données conservées : {ISO_ETC_DIR}, {ISO_VAR_DIR} (utilisez --purge pour tout supprimer).")
+        return 0
 
     remove_exts = bool(getattr(args, "with_extensions", False))
     if not remove_exts and present_exts and not args.yes and sys.stdin.isatty():
@@ -2005,7 +2581,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--since", type=str, default=None, help="Filtre temporel journalctl (ex: '1 hour ago').")
     p_logs.add_argument(
         "--source",
-        choices=("auto", "systemd", "cron", "state", "frequencyconf", "rtcwake", "telemetry", "all"),
+        choices=("auto", "systemd", "cron", "state", "frequencyconf", "rtcwake", "telemetry", "updater", "all"),
         default="auto",
         help="Source des logs.",
     )

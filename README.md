@@ -240,26 +240,45 @@ python3 buildconfig/create_container.py --list
 python3 buildconfig/create_container.py -m arpege,arome --arch portable
 ```
 
+### Isolation multi-utilisateurs et moindre privilège (mode par défaut)
+En installation fixe avec `systemd`, [`install.py`](install.py) active automatiquement l'isolation stricte par compte système dédié (désactivable via `--no-system-isolation`) :
+
+| Compte / Groupe | Rôle | Droits RW principaux |
+| --- | --- | --- |
+| `themeteo-core` | Démon principal (`themeteo.service` / `host_daemon.py`) et conteneurs OCI rootless | `/var/lib/themeteo/core`, `/run/themeteo/core`, `/run/themeteo-core-runtime` |
+| `themeteo-freq` | Extension `cpu-frequency.service` (régulation CPUFreq/RAPL/ACPI) | `/run/themeteo/freq` + nœuds sysfs autorisés (`themeteo-power`) |
+| `themeteo-rtcwake` | Extension `themeteo-rtcwake.service` (veille S3/S0ix & réveil RTC) | `/run/themeteo/rtcwake`, `/sys/class/rtc/rtc0/wakealarm`, `/sys/power/state` |
+| `themeteo-telemetry` | Extension `themeteo-telemetry.service` (agent distant internet-facing) | `/var/lib/themeteo/telemetry`, `/run/themeteo/telemetry`, `/run/themeteo/telemetry-ipc` |
+| `themeteo-updater` | Service `oneshot` découplé `themeteo-updater.service` (`GIT_PULL` / `GIT_ROLLBACK`) | `/var/lib/themeteo/updater`, `/run/themeteo/updater` |
+
+- **Groupes** : `themeteo` (lecture partagée + l'utilisateur installateur), `themeteo-power` (écriture ciblée sysfs CPUFreq/RAPL) et `themeteo-rapl` (lecture ciblée `energy_uj`).
+- **Arborescence FHS** : code immuable en lecture seule `root:root` dans `/usr/local/lib/themeteo/`, configurations dans `/etc/themeteo/` (`core.env` en `0600 themeteo-core:themeteo-core`), données persistantes dans `/var/lib/themeteo/`, fichiers d'exécution/verrous/sockets dans `/run/themeteo/` (`tmpfiles.d`).
+- **Contrôle sans `sudo NOPASSWD`** : règle Polkit `/etc/polkit-1/rules.d/50-themeteo.rules` limitant le pilotage du démon principal et des extensions à `root` et à l'utilisateur installateur uniquement. Les extensions disposent de `NoNewPrivileges=yes`, `CapabilityBoundingSet=`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes` et `NoExecPaths=/` + `ExecPaths=` (systemd ≥ 248).
+- **Mises à jour à distance sécurisées** : `themeteo-telemetry` n'a ni `git`, ni `sudo`, ni accès en écriture au code. Il écrit un JSON minimal `/run/themeteo/telemetry/update-request.json` puis déclenche `themeteo-updater.service` via Polkit. La phase 1 (`themeteo-updater`) récupère uniquement l'URL figée dans `/etc/themeteo/updater.conf`, vérifie la signature SSH/GPG si `--require-signed-commits` est activé, et contrôle `py_compile` ; la phase 2 (`ExecStartPost=+themeteo_updater_apply.py`) reconstruit les images OCI sous `themeteo-core`, met à jour `/usr/local/lib/themeteo/` en lecture seule et redémarre les services sans interrompre l'acquittement télémétrie (rollback automatique en cas d'échec).
+
+> [!TIP]
+> Après une installation isolée, reconnectez votre session shell (ou exécutez `newgrp themeteo`) pour que votre appartenance au groupe `themeteo` soit immédiatement prise en compte.
+
 ### Désinstallation
 ```bash
 themeteoctl uninstall --with-extensions --purge
 # ou (mode portable) :
 ./uninstall.sh --purge
-# ou (ancienne configuration) :
+# ou (ancienne configuration / nettoyage complet) :
 ./uninstall.sh
 ```
 
 ### Commandes utiles au quotidien (`themeteoctl`, installation fixe)
 - `themeteoctl status [--json]` : tableau de bord complet (service, conteneurs, runs météo, extensions présentes)
 - `themeteoctl info [--json]` : paramètres, ressources effectives et extensions installées
-- `themeteoctl logs -f [--source all|systemd|rtcwake|frequencyconf|telemetry]` : suivre les journaux
+- `themeteoctl logs -f [--source all|systemd|rtcwake|frequencyconf|telemetry|updater]` : suivre les journaux
 - `themeteoctl run --force [--only short|long] [--models arome|arpege,arome,...] [--no-upload]` : lancer manuellement un cycle complet, partiel ou ciblé sur un modèle
 - `themeteoctl probe [--only short|long] [--models arome|...]` : sonder l'amont pour vérifier la disponibilité de nouveaux runs
 - `themeteoctl boost [durée]` / `themeteoctl power set <W> [durée]` / `themeteoctl power restore` : piloter la puissance CPU et l'interdiction de veille (`frequencyconf`)
 - `themeteoctl telemetry push` : envoyer un snapshot immédiat vers Cloudflare (`themeteo-telemetry`)
 - `themeteoctl config show|get|set|env` : consulter et modifier `config.json` et `.env` (valeurs secrètes masquées)
 - `themeteoctl rebuild` : régénérer les bundles et reconstruire les images OCI
-- `themeteoctl update [--check]` : mettre à jour depuis GitHub (fast-forward) et reconstruire
+- `themeteoctl update [--check]` : mettre à jour depuis GitHub (via `themeteo-updater` en mode isolé ou fast-forward en mode legacy) et reconstruire
 - `themeteoctl uninstall [--with-extensions] [--purge]` : désinstaller proprement
 
 ## Contrat binaire

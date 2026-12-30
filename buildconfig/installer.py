@@ -36,6 +36,7 @@ from .generator import (
     detect_engine,
     generate_bundle,
 )
+from . import security as sec
 
 ALL_EXTENSIONS: Tuple[str, ...] = (
     "frequencyconf",
@@ -44,9 +45,9 @@ ALL_EXTENSIONS: Tuple[str, ...] = (
 )
 
 EXTENSION_LABELS: Dict[str, str] = {
-    "frequencyconf": "Ajustement dynamique des fréquences CPU",
-    "themeteo-rtcwake": "Mise en veille / réveil automatique (rtcwake)",
-    "themeteo-telemetry": "Télémétrie vers Cloudflare (Cloudflare uniquement)",
+    "frequencyconf": "Ajustement dynamique des fréquences CPU (user: themeteo-freq, sans réseau)",
+    "themeteo-rtcwake": "Mise en veille / réveil automatique (user: themeteo-rtcwake, sans réseau, zéro sudo)",
+    "themeteo-telemetry": "Télémétrie Cloudflare + updater découplé (user: themeteo-telemetry + themeteo-updater)",
 }
 
 # 16 fenêtres UTC (légèrement avant publication amont ARPEGE/AROME/IFS/AIFS)
@@ -102,6 +103,7 @@ REQUIRED_STDLIB_MODULES: Tuple[str, ...] = (
     "fcntl",
     "getpass",
     "glob",
+    "grp",
     "hashlib",
     "importlib",
     "json",
@@ -118,6 +120,7 @@ REQUIRED_STDLIB_MODULES: Tuple[str, ...] = (
     "subprocess",
     "sys",
     "tempfile",
+    "threading",
     "time",
     "typing",
     "urllib.error",
@@ -142,6 +145,15 @@ SHARED_MODE_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("chrt", "ordonnancement SCHED_IDLE en mode machine partagée"),
 )
 
+ISOLATION_COMMANDS: Tuple[Tuple[str, str], ...] = (
+    ("sudo", "provisionnement des comptes système, dossiers FHS et règles Polkit"),
+    ("install", "copie des fichiers système avec propriétaires et permissions strictes"),
+    ("useradd", "création des comptes système dédiés sans login"),
+    ("groupadd", "création des groupes de moindre privilège (themeteo, themeteo-power, themeteo-rapl)"),
+    ("usermod", "assignation des groupes et plages subuid/subgid Podman"),
+    ("runuser", "exécution des builds OCI sous l'utilisateur dédié themeteo-core"),
+)
+
 EXTENSION_COMMANDS: Dict[str, Tuple[Tuple[str, str], ...]] = {
     "frequencyconf": (
         ("sudo", "installation et contrôle du service système cpu-frequency.service"),
@@ -149,38 +161,45 @@ EXTENSION_COMMANDS: Dict[str, Tuple[Tuple[str, str], ...]] = {
         ("systemctl", "activation et gestion de cpu-frequency.service"),
     ),
     "themeteo-rtcwake": (
-        ("sudo", "configuration sudoers et appel à rtcwake"),
-        ("visudo", "validation de /etc/sudoers.d/themeteo-rtcwake"),
-        ("install", "installation de la règle sudoers (0440)"),
+        ("sudo", "installation du service système themeteo-rtcwake.service"),
+        ("install", "copie de l'unité systemd et du helper sysfs"),
         ("systemctl", "gestion de themeteo-rtcwake.service"),
-        ("rtcwake", "programmation de la veille / réveil RTC matériel"),
-        ("pgrep", "détection des processus du pipeline actifs"),
     ),
     "themeteo-telemetry": (
-        ("sudo", "configuration sudoers et lien /usr/local/bin/themeteo-telemetry"),
-        ("visudo", "validation de /etc/sudoers.d/themeteo-telemetry"),
-        ("install", "installation de la règle sudoers (0440)"),
+        ("sudo", "installation du service système themeteo-telemetry.service"),
+        ("install", "copie des unités systemd et de telemetry.conf (0600)"),
         ("ln", "création du lien /usr/local/bin/themeteo-telemetry"),
-        ("systemctl", "gestion de themeteo-telemetry.service"),
+        ("systemctl", "gestion de themeteo-telemetry.service et themeteo-updater.service"),
         ("journalctl", "collecte des journaux pour la télémétrie"),
-        ("sh", "redémarrage différé du service de télémétrie"),
     ),
 }
 
 EXTENSION_SOURCE_FILES: Dict[str, Tuple[str, ...]] = {
-    "frequencyconf": ("extensions/frequencyconf/cpu_freq_daemon.py",),
-    "themeteo-rtcwake": ("extensions/themeteo-rtcwake/rtcwake_daemon.py",),
+    "frequencyconf": (
+        "extensions/frequencyconf/cpu_freq_daemon.py",
+        "extensions/helpers/prepare_cpu_power_sysfs.py",
+    ),
+    "themeteo-rtcwake": (
+        "extensions/themeteo-rtcwake/rtcwake_daemon.py",
+        "extensions/helpers/prepare_rtcwake_sysfs.py",
+    ),
     "themeteo-telemetry": (
         "extensions/themeteo-telemetry/telemetry_daemon.py",
         "extensions/themeteo-telemetry/command_executor.py",
         "extensions/themeteo-telemetry/themeteo-telemetry",
         "extensions/themeteo-telemetry/telemetry.conf.example",
+        "daemon/themeteo_updater.py",
+        "daemon/themeteo_updater_apply.py",
     ),
 }
 
 COMMAND_EXTRA_PATHS: Dict[str, Tuple[str, ...]] = {
     "visudo": ("/usr/sbin/visudo", "/sbin/visudo"),
     "rtcwake": ("/usr/sbin/rtcwake", "/usr/bin/rtcwake", "/sbin/rtcwake"),
+    "useradd": ("/usr/sbin/useradd", "/sbin/useradd"),
+    "groupadd": ("/usr/sbin/groupadd", "/sbin/groupadd"),
+    "usermod": ("/usr/sbin/usermod", "/sbin/usermod"),
+    "runuser": ("/usr/sbin/runuser", "/sbin/runuser"),
 }
 
 _CMD_PACKAGES_APT: Dict[str, str] = {
@@ -198,6 +217,10 @@ _CMD_PACKAGES_APT: Dict[str, str] = {
     "ionice": "util-linux",
     "chrt": "util-linux",
     "rtcwake": "util-linux",
+    "runuser": "util-linux",
+    "useradd": "passwd",
+    "groupadd": "passwd",
+    "usermod": "passwd",
     "systemctl": "systemd",
     "loginctl": "systemd",
     "journalctl": "systemd",
@@ -225,6 +248,10 @@ _CMD_PACKAGES_DNF: Dict[str, str] = {
     "ionice": "util-linux",
     "chrt": "util-linux",
     "rtcwake": "util-linux",
+    "runuser": "util-linux",
+    "useradd": "shadow-utils",
+    "groupadd": "shadow-utils",
+    "usermod": "shadow-utils",
     "systemctl": "systemd",
     "loginctl": "systemd",
     "journalctl": "systemd",
@@ -252,6 +279,10 @@ _CMD_PACKAGES_PACMAN: Dict[str, str] = {
     "ionice": "util-linux",
     "chrt": "util-linux",
     "rtcwake": "util-linux",
+    "runuser": "util-linux",
+    "useradd": "shadow",
+    "groupadd": "shadow",
+    "usermod": "shadow",
     "systemctl": "systemd",
     "loginctl": "systemd",
     "journalctl": "systemd",
@@ -441,6 +472,7 @@ def check_prerequisites(
     dedicated_server: Optional[bool] = None,
     enable_linger: Optional[bool] = None,
     do_build: bool = True,
+    system_isolated: bool = False,
 ) -> Dict[str, Any]:
     """Garde-fou vérifiant TOUS les programmes, modules Python et sources requis."""
     missing: List[str] = []
@@ -516,12 +548,21 @@ def check_prerequisites(
         for cmd, reason in SHARED_MODE_COMMANDS:
             _record_missing_cmd(cmd, f"{reason} — requis si machine non dédiée", blocking=False)
 
+    # 6b. Utilitaires d'isolation multi-utilisateurs (mode système isolé)
+    if system_isolated:
+        for cmd, reason in ISOLATION_COMMANDS:
+            _record_missing_cmd(cmd, reason, blocking=True)
+
     # 7. Dépendances liées au mode d'exécution et à linger
     if execution_mode == "systemd":
-        _record_missing_cmd("systemctl", "planification systemd --user (.service + .timer)", blocking=True)
-        if enable_linger:
+        _record_missing_cmd(
+            "systemctl",
+            "planification systemd système (/etc/systemd/system/)" if system_isolated else "planification systemd --user (.service + .timer)",
+            blocking=True,
+        )
+        if enable_linger and not system_isolated:
             _record_missing_cmd("loginctl", "activation de 'loginctl enable-linger'", blocking=True)
-        elif enable_linger is None:
+        elif enable_linger is None and not system_isolated:
             _record_missing_cmd("loginctl", "activation optionnelle de linger", blocking=False)
     elif execution_mode == "cron":
         _record_missing_cmd("crontab", "planification cron utilisateur", blocking=True)
@@ -924,6 +965,9 @@ def _render_install_readme(
     extensions: Sequence[str],
     dedicated_server: bool,
     engine: str,
+    system_isolated: bool = False,
+    installer_user: str = "",
+    require_signed_commits: bool = False,
 ) -> str:
     ext_txt = ", ".join(extensions) if extensions else "aucune"
     ded_txt = "oui (priorité normale)" if dedicated_server else "non (nice 19, ionice idle, SCHED_IDLE ; toute la machine reste accessible)"
@@ -937,18 +981,19 @@ themeteoctl status --json
 themeteoctl info
 themeteoctl info --json
 
-# Logs (TheMeteo et/ou extensions)
+# Logs (TheMeteo, extensions et updater)
 themeteoctl logs -f
 themeteoctl logs -f --source all
 themeteoctl logs --source frequencyconf
 themeteoctl logs --source rtcwake
 themeteoctl logs --source telemetry
+themeteoctl logs --source updater
 
 # Lancement forcé / immédiat (short -> long)
 themeteoctl run --force
 themeteoctl run --only short --no-upload
 
-# Contrôle des services (TheMeteo et extensions)
+# Contrôle des services (autorisé via Polkit sans sudo pour l'utilisateur installateur)
 themeteoctl restart --target themeteo
 themeteoctl restart --target all
 
@@ -957,7 +1002,7 @@ themeteoctl boost 2h
 themeteoctl power set 65W 30m
 themeteoctl power restore
 
-# Configuration & secrets (.env en 0600, valeurs masquées)
+# Configuration & secrets (core.env en 0600, valeurs masquées)
 themeteoctl config show
 themeteoctl config set dedicated_server=true
 themeteoctl config env --set R2_BUCKET_NAME=mon-bucket
@@ -993,11 +1038,36 @@ themeteoctl uninstall --with-extensions --purge
 # Désinstallation
 ./uninstall.sh --purge
 ```"""
+
+    if system_isolated:
+        signed_txt = "oui (vérification SSH/GPG exigée)" if require_signed_commits else "non (désactivée)"
+        security_section = f"""## Architecture de sécurité & isolation multi-utilisateurs
+
+Aucun service TheMeteo ne tourne en `root`. Chaque composant dispose de son propre compte système sans login (`nologin`) et de droits RW strictement limités (`ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoExecPaths=/` sur les extensions) :
+
+| Service | Utilisateur | Réseau | Accès RW strict |
+|---|---|---|---|
+| `themeteo.service` / `.timer` | `themeteo-core` | Sortant (ECMWF/MF/R2) | `/var/lib/themeteo/core`, `/run/themeteo/core` |
+| `cpu-frequency.service` | `themeteo-freq` | Aucun (`PrivateNetwork=yes`) | `/run/themeteo/freq`, `/run/themeteo/freq-override`, sysfs CPU/RAPL |
+| `themeteo-rtcwake.service` | `themeteo-rtcwake` | Aucun (`PrivateNetwork=yes`) | `/run/themeteo/rtcwake`, socket IPC telemetry, `wakealarm`/`power/state` |
+| `themeteo-telemetry.service` | `themeteo-telemetry` | Sortant (Cloudflare) | `/run/themeteo/telemetry`, `/run/themeteo/telemetry-ipc`, `/var/lib/themeteo/telemetry` |
+| `themeteo-updater.service` | `themeteo-updater` | Sortant (GitHub) | `/var/lib/themeteo/updater`, `/run/themeteo/updater` (build sous `themeteo-core`) |
+
+- **Contrôle Polkit (`/etc/polkit-1/rules.d/50-themeteo.rules`)** : seuls `root` et `{installer_user or "<installer_user>"}` peuvent piloter `themeteo.service`, `themeteo.timer` et les extensions.
+- **Mises à jour distantes sécurisées** : `themeteo-telemetry` ne possède ni `git`, ni écriture sur le code. Il transmet un ordre minimal validé à `themeteo-updater.service`. Commits signés obligatoires : **{signed_txt}**.
+- **Arborescence FHS** : code RO dans `/usr/local/lib/themeteo/`, configurations dans `/etc/themeteo/` (`core.env` et `telemetry.conf` en `0600`), état volatile cloisonné dans `/run/themeteo/`, données persistantes dans `/var/lib/themeteo/`.
+- **Zéro règle `sudo NOPASSWD`** : les anciennes règles `/etc/sudoers.d/themeteo-*` ne sont plus utilisées et sont nettoyées automatiquement."""
+    else:
+        security_section = """## Sécurité
+
+Le fichier `.env` est créé en permissions `0600` et contient vos identifiants d'upload."""
+
     return f"""# Installation TheMeteo
 
 - **Dossier** : `{install_dir}`
 - **Mode** : `{mode}` (`{'chemins relatifs' if mode == 'portable' else 'chemins absolus'}`)
 - **Exécution** : `{execution_mode}`
+- **Isolation système** : `{'oui (1 user dédié par service + Polkit)' if system_isolated else 'non (mode legacy/portable)'}`
 - **Fournisseur d'upload** : `{upload_provider}` ({UPLOAD_PROVIDER_LABELS[upload_provider]})
 - **Moteur OCI** : `{engine}`
 - **Serveur dédié** : {ded_txt}
@@ -1016,9 +1086,7 @@ themeteoctl uninstall --with-extensions --purge
 
 `{", ".join(SCHEDULE_UTC_SLOTS)}`
 
-## Sécurité
-
-Le fichier `.env` est créé en permissions `0600` et contient vos identifiants d'upload.
+{security_section}
 """
 
 
@@ -1364,24 +1432,313 @@ def _restart_user_service(unit_name: str, enable_linger: bool = False) -> List[s
     return warnings
 
 
+def _detect_repo_url(repo_root: Path) -> str:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def _install_ro_script(src: Path, dst: Path, executable: bool, warnings: List[str]) -> None:
+    if not src.is_file():
+        return
+    data = src.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(tmp_fd, "wb") as fh:
+            fh.write(data)
+        mode = "0755" if executable else "0644"
+        ok, err = _run_sudo(["install", "-m", mode, "-o", "root", "-g", "root", tmp_name, str(dst)])
+        if not ok:
+            warnings.append(f"Impossible d'installer {dst} ({err}).")
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def _sync_readonly_lib_tree(repo_root: Path, warnings: List[str]) -> None:
+    """Copie tous les scripts de pilotage et extensions en lecture seule (root:root) dans /usr/local/lib/themeteo."""
+    # Core daemon & CLI
+    _install_ro_script(repo_root / "daemon" / "host_daemon.py", sec.LIB_DIR / "core" / "themeteo_daemon.py", True, warnings)
+    _install_ro_script(repo_root / "daemon" / "themeteoctl.py", sec.LIB_DIR / "core" / "themeteoctl", True, warnings)
+    # Updater scripts
+    _install_ro_script(repo_root / "daemon" / "themeteo_updater.py", sec.LIB_DIR / "updater" / "themeteo_updater.py", True, warnings)
+    _install_ro_script(repo_root / "daemon" / "themeteo_updater_apply.py", sec.LIB_DIR / "updater" / "themeteo_updater_apply.py", True, warnings)
+    # buildconfig modules
+    for py_file in sorted((repo_root / "buildconfig").glob("*.py")):
+        _install_ro_script(py_file, sec.LIB_DIR / "buildconfig" / py_file.name, False, warnings)
+    # Helpers
+    helpers_dir = repo_root / "extensions" / "helpers"
+    if helpers_dir.is_dir():
+        for py_file in sorted(helpers_dir.glob("*.py")):
+            _install_ro_script(py_file, sec.LIB_DIR / "helpers" / py_file.name, True, warnings)
+    # Extensions
+    for ext, specs in (
+        ("frequencyconf", [("cpu_freq_daemon.py", True)]),
+        ("themeteo-rtcwake", [("rtcwake_daemon.py", True)]),
+        ("themeteo-telemetry", [("telemetry_daemon.py", True), ("command_executor.py", False), ("themeteo-telemetry", True)]),
+    ):
+        for fname, is_exec in specs:
+            _install_ro_script(repo_root / "extensions" / ext / fname, sec.LIB_DIR / "extensions" / ext / fname, is_exec, warnings)
+
+
+def _enable_and_restart_system_unit(unit_name: str, warnings: List[str], start_now: bool = True) -> None:
+    if not shutil.which("systemctl"):
+        warnings.append(f"Commande 'systemctl' introuvable : activez {unit_name} manuellement.")
+        return
+    cmds = [["systemctl", "daemon-reload"], ["systemctl", "enable", unit_name]]
+    if start_now:
+        cmds.append(["systemctl", "restart", unit_name])
+    for sd_cmd in cmds:
+        ok, err = _run_sudo(sd_cmd)
+        if not ok:
+            warnings.append(f"Échec de 'sudo {' '.join(sd_cmd)}' ({err}).")
+            break
+
+
+def _extract_telemetry_public_meta(conf_text: str) -> Dict[str, Any]:
+    api_url = ""
+    server_id = ""
+    for raw in conf_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        val = v.strip().strip('"').strip("'")
+        if key == "api_url":
+            api_url = val
+        elif key == "server_id":
+            server_id = val
+    return {"api_url": api_url, "server_id": server_id}
+
+
+def _rewrite_telemetry_conf_for_isolated(conf_text: str) -> str:
+    replacements = [
+        ("/home/matth/Documents/TheMeteo/TheMeteoBackend/data", str(sec.VAR_CORE_STATE_DIR)),
+        ("/home/matth/Documents/TheMeteo/core/data", str(sec.VAR_CORE_STATE_DIR)),
+        ("/home/matth/Documents/TheMeteo/extensions/themeteo-rtcwake/status.json", str(sec.RTCWAKE_STATUS_PATH)),
+        ("/home/matth/Documents/TheMeteo/themeteo-rtcwake/status.json", str(sec.RTCWAKE_STATUS_PATH)),
+        ("/home/matth/Documents/TheMeteo/extensions/frequencyconf/status.json", str(sec.FREQ_STATUS_PATH)),
+        ("/home/matth/Documents/TheMeteo/frequencyconf/status.json", str(sec.FREQ_STATUS_PATH)),
+        ("/tmp/themeteo_busy.lock", str(sec.TELEMETRY_BUSY_LOCK_PATH)),
+    ]
+    for old, new in replacements:
+        conf_text = conf_text.replace(old, new)
+    return conf_text
+
+
+def _sync_updater_repo(
+    repo_root: Path,
+    repo_url: str,
+    warnings: List[str],
+) -> None:
+    """Initialise /var/lib/themeteo/updater/repo (appartenant à themeteo-updater) et exporte git_info.json."""
+    if not shutil.which("git"):
+        warnings.append("Commande 'git' introuvable : dépôt updater non initialisé.")
+        return
+    if not (sec.VAR_UPDATER_REPO_DIR / ".git").exists():
+        src = str(repo_root) if (repo_root / ".git").exists() else repo_url
+        if src:
+            ok, err = _run_sudo(["git", "clone", src, str(sec.VAR_UPDATER_REPO_DIR)])
+            if not ok:
+                warnings.append(f"Impossible de cloner {src} vers {sec.VAR_UPDATER_REPO_DIR} ({err}).")
+                return
+            if repo_url and src != repo_url:
+                _run_sudo(["git", "-C", str(sec.VAR_UPDATER_REPO_DIR), "remote", "set-url", "origin", repo_url])
+            _run_sudo(["chown", "-R", f"{sec.USER_UPDATER}:{sec.USER_UPDATER}", str(sec.VAR_UPDATER_REPO_DIR)])
+    # Exporte git_info.json lisible par le groupe themeteo (aucun besoin de git dans telemetry)
+    if (sec.VAR_UPDATER_REPO_DIR / ".git").exists():
+        export_code = (
+            f"import sys; sys.path.insert(0, {str(sec.LIB_DIR / 'updater')!r}); "
+            "from themeteo_updater import export_git_info; "
+            "from pathlib import Path; "
+            f"export_git_info(Path({str(sec.VAR_UPDATER_REPO_DIR)!r}), Path({str(sec.GIT_INFO_PATH)!r}), mode=0o640)"
+        )
+        ok_exp, err_exp = _run_sudo(["runuser", "-u", sec.USER_UPDATER, "--", sys.executable, "-c", export_code])
+        if ok_exp:
+            _run_sudo(["chown", f"{sec.USER_UPDATER}:{sec.GROUP_SHARED}", str(sec.GIT_INFO_PATH)])
+        else:
+            warnings.append(f"Impossible d'exporter {sec.GIT_INFO_PATH} ({err_exp}).")
+
+
+def _install_desktop_idle_bridge_if_gui(python_bin: str, warnings: List[str]) -> None:
+    """Installe le pont optionnel GNOME Mutter (systemd --user) si une session graphique est détectée."""
+    if not shutil.which("gdbus") or not shutil.which("systemctl"):
+        return
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return
+    user_sd = Path.home() / ".config" / "systemd" / "user"
+    try:
+        user_sd.mkdir(parents=True, exist_ok=True)
+        (user_sd / "themeteo-desktop-idle.service").write_text(
+            sec.render_desktop_idle_user_service(python_bin=python_bin),
+            encoding="utf-8",
+        )
+        warnings.extend(_restart_user_service("themeteo-desktop-idle.service", enable_linger=False))
+    except OSError as exc:
+        warnings.append(f"Pont Desktop GNOME non installé ({exc}).")
+
+
 def deploy_extension(
     repo_root: Path,
     ext: str,
     state_dir: Optional[Path] = None,
     enable_linger: bool = False,
+    system_isolated: bool = True,
+    installer_user: Optional[str] = None,
+    repo_url: Optional[str] = None,
+    require_signed_commits: bool = False,
+    allowed_signers_file: Optional[str] = None,
+    engine: str = "podman",
+    arch: str = "native",
+    upload_provider: str = "cloudflare",
+    extensions_all: Optional[Sequence[str]] = None,
 ) -> List[str]:
-    """Déploie nativement une extension TheMeteo (100% Python stdlib)."""
+    """Déploie nativement une extension TheMeteo (mode isolé non-root par défaut)."""
     repo_root = Path(repo_root).resolve()
     ext_dir = repo_root / "extensions" / ext
     if not ext_dir.is_dir():
         raise FileNotFoundError(f"Dossier d'extension introuvable : {ext_dir}")
 
     warnings: List[str] = []
-    user_name = os.environ.get("USER") or getpass.getuser()
+    user_name = installer_user or os.environ.get("USER") or getpass.getuser()
     user_systemd_dir = Path.home() / ".config" / "systemd" / "user"
     python_bin = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
-    print(f"🧩 Déploiement de l'extension '{ext}' ({ext_dir})...", flush=True)
+    print(f"🧩 Déploiement de l'extension '{ext}' ({'isolé sans root' if system_isolated else 'legacy'})...", flush=True)
 
+    if system_isolated:
+        enable_noexec = sec.supports_noexec_paths()
+        exts_list = list(extensions_all) if extensions_all is not None else [ext]
+        sec.provision_users_and_groups(_run_sudo, user_name, engine, exts_list, warnings)
+        sec.provision_directories(_run_sudo, user_name, warnings)
+        _sync_readonly_lib_tree(repo_root, warnings)
+
+        if ext == "frequencyconf":
+            legacy_cli = Path("/usr/local/bin/frequencyconf")
+            if legacy_cli.is_symlink():
+                _run_sudo(["rm", "-f", str(legacy_cli)])
+            if not sec.FREQ_CONFIG_PATH.exists():
+                src_conf = ext_dir / "freq.conf"
+                content = src_conf.read_text(encoding="utf-8") if src_conf.is_file() else "idle_threshold_sec = 900\n07:00-21:00 = 45W\n21:00-07:00 = 45W\n"
+                sec.write_root_file(_run_sudo, sec.FREQ_CONFIG_PATH, content, mode="0640", owner="root", group=sec.GROUP_SHARED, warnings=warnings)
+            unit_content = sec.render_freq_service(python_bin=python_bin, enable_noexec=enable_noexec)
+            sec.write_root_file(_run_sudo, sec.SYSTEMD_SYSTEM_DIR / "cpu-frequency.service", unit_content, mode="0644", warnings=warnings)
+            _enable_and_restart_system_unit("cpu-frequency.service", warnings)
+            _install_desktop_idle_bridge_if_gui(python_bin, warnings)
+            return warnings
+
+        if ext == "themeteo-rtcwake":
+            legacy_cli = Path("/usr/local/bin/themeteo-rtcwake")
+            if legacy_cli.is_symlink():
+                _run_sudo(["rm", "-f", str(legacy_cli)])
+            if not sec.RTCWAKE_CONFIG_PATH.exists():
+                src_conf = ext_dir / "rtcwake.conf"
+                content = src_conf.read_text(encoding="utf-8") if src_conf.is_file() else ""
+                content = content.replace("/tmp/themeteo_busy.lock", str(sec.CORE_BUSY_LOCK_PATH))
+                content = content.replace("/home/matth/Documents/TheMeteo/core/data/.pipeline_state.json", str(sec.PIPELINE_STATE_PATH))
+                sec.write_root_file(_run_sudo, sec.RTCWAKE_CONFIG_PATH, content, mode="0640", owner="root", group=sec.GROUP_SHARED, warnings=warnings)
+            unit_content = sec.render_rtcwake_service(python_bin=python_bin, enable_noexec=enable_noexec)
+            sec.write_root_file(_run_sudo, sec.SYSTEMD_SYSTEM_DIR / "themeteo-rtcwake.service", unit_content, mode="0644", warnings=warnings)
+            sec.cleanup_legacy_sudoers(_run_sudo, warnings)
+            _enable_and_restart_system_unit("themeteo-rtcwake.service", warnings)
+            _install_desktop_idle_bridge_if_gui(python_bin, warnings)
+            return warnings
+
+        if ext == "themeteo-telemetry":
+            conf_example = ext_dir / "telemetry.conf.example"
+            legacy_conf = ext_dir / "telemetry.conf"
+            if not sec.TELEMETRY_CONFIG_PATH.exists():
+                src_file = legacy_conf if legacy_conf.is_file() else conf_example
+                conf_text = src_file.read_text(encoding="utf-8") if src_file.is_file() else ""
+                conf_text = _rewrite_telemetry_conf_for_isolated(conf_text)
+                sec.write_root_file(
+                    _run_sudo,
+                    sec.TELEMETRY_CONFIG_PATH,
+                    conf_text,
+                    mode="0600",
+                    owner=sec.USER_TELEMETRY,
+                    group=sec.USER_TELEMETRY,
+                    warnings=warnings,
+                )
+                pub_meta = _extract_telemetry_public_meta(conf_text)
+                sec.write_root_file(
+                    _run_sudo,
+                    sec.TELEMETRY_PUBLIC_PATH,
+                    json.dumps(pub_meta, indent=2, ensure_ascii=False) + "\n",
+                    mode="0640",
+                    owner="root",
+                    group=sec.GROUP_SHARED,
+                    warnings=warnings,
+                )
+
+            # Configuration de l'updater découplé (URL GitHub figée + option commits signés)
+            eff_repo_url = (repo_url or _detect_repo_url(repo_root) or "").strip()
+            if allowed_signers_file and Path(allowed_signers_file).is_file():
+                signers_content = Path(allowed_signers_file).read_text(encoding="utf-8")
+                sec.write_root_file(
+                    _run_sudo,
+                    sec.ALLOWED_SIGNERS_PATH,
+                    signers_content,
+                    mode="0644",
+                    owner="root",
+                    group=sec.GROUP_SHARED,
+                    warnings=warnings,
+                )
+            updater_cfg = {
+                "repo_url": eff_repo_url,
+                "branch": "main",
+                "repo_dir": str(sec.VAR_UPDATER_REPO_DIR),
+                "require_signed_commits": bool(require_signed_commits),
+                "allowed_signers_file": str(sec.ALLOWED_SIGNERS_PATH),
+                "engine": engine,
+                "arch": arch,
+                "upload_provider": upload_provider,
+                "extensions": exts_list,
+            }
+            if not sec.UPDATER_CONFIG_PATH.exists() or require_signed_commits or eff_repo_url:
+                sec.write_root_file(
+                    _run_sudo,
+                    sec.UPDATER_CONFIG_PATH,
+                    json.dumps(updater_cfg, indent=2, ensure_ascii=False) + "\n",
+                    mode="0640",
+                    owner="root",
+                    group=sec.GROUP_SHARED,
+                    warnings=warnings,
+                )
+
+            _sync_updater_repo(repo_root, eff_repo_url, warnings)
+
+            tel_unit = sec.render_telemetry_service(python_bin=python_bin, enable_noexec=enable_noexec)
+            upd_unit = sec.render_updater_service(python_bin=python_bin)
+            sec.write_root_file(_run_sudo, sec.SYSTEMD_SYSTEM_DIR / "themeteo-telemetry.service", tel_unit, mode="0644", warnings=warnings)
+            sec.write_root_file(_run_sudo, sec.SYSTEMD_SYSTEM_DIR / "themeteo-updater.service", upd_unit, mode="0644", warnings=warnings)
+
+            cli_dst = sec.LIB_DIR / "extensions" / "themeteo-telemetry" / "themeteo-telemetry"
+            if Path("/usr/local/bin").is_dir():
+                ok_ln, err_ln = _run_sudo(["ln", "-sf", str(cli_dst), str(sec.TELEMETRY_CLI_LINK)])
+                if not ok_ln:
+                    warnings.append(f"Impossible de créer {sec.TELEMETRY_CLI_LINK} ({err_ln}).")
+
+            sec.cleanup_legacy_sudoers(_run_sudo, warnings)
+            _enable_and_restart_system_unit("themeteo-telemetry.service", warnings)
+            return warnings
+
+        raise ValueError(f"Extension inconnue : {ext!r}")
+
+    # ------------------------------------------------------------------
+    # Mode legacy (uniquement si --no-system-isolation est demandé)
+    # ------------------------------------------------------------------
     if ext == "frequencyconf":
         daemon_py = ext_dir / "cpu_freq_daemon.py"
         if daemon_py.is_file():
@@ -1419,15 +1776,7 @@ def deploy_extension(
                     f"Installez-le manuellement avec sudo puis activez cpu-frequency.service."
                 )
             else:
-                for sd_cmd in (
-                    ["systemctl", "daemon-reload"],
-                    ["systemctl", "enable", "cpu-frequency.service"],
-                    ["systemctl", "restart", "cpu-frequency.service"],
-                ):
-                    ok_sd, err_sd = _run_sudo(sd_cmd)
-                    if not ok_sd:
-                        warnings.append(f"Échec de 'sudo {' '.join(sd_cmd)}' ({err_sd}).")
-                        break
+                _enable_and_restart_system_unit("cpu-frequency.service", warnings)
         finally:
             try:
                 os.unlink(tmp_name)
@@ -1560,6 +1909,14 @@ def _run_extensions(
     extensions: Sequence[str],
     state_dir: Optional[Path] = None,
     enable_linger: bool = False,
+    system_isolated: bool = True,
+    installer_user: Optional[str] = None,
+    repo_url: Optional[str] = None,
+    require_signed_commits: bool = False,
+    allowed_signers_file: Optional[str] = None,
+    engine: str = "podman",
+    arch: str = "native",
+    upload_provider: str = "cloudflare",
 ) -> List[str]:
     all_warnings: List[str] = []
     for ext in extensions:
@@ -1569,6 +1926,15 @@ def _run_extensions(
                 ext=ext,
                 state_dir=state_dir,
                 enable_linger=enable_linger,
+                system_isolated=system_isolated,
+                installer_user=installer_user,
+                repo_url=repo_url,
+                require_signed_commits=require_signed_commits,
+                allowed_signers_file=allowed_signers_file,
+                engine=engine,
+                arch=arch,
+                upload_provider=upload_provider,
+                extensions_all=extensions,
             )
         )
     return all_warnings
@@ -2020,15 +2386,39 @@ def _prompt_interactive_config(
     args: argparse.Namespace,
     preloaded_env: Dict[str, str],
 ) -> Dict[str, Any]:
+    installer_user = os.environ.get("USER") or getpass.getuser()
     print("=" * 72)
-    print("🌤️  TheMeteo — Assistant d'installation (2 conteneurs : short -> long)")
+    print("🌤️  TheMeteo — Assistant d'installation sécurisée (2 conteneurs : short -> long)")
+    print("=" * 72)
+    print(
+        "ℹ️  Architecture de sécurité par défaut (installation fixe + systemd) :\n"
+        "   • AUCUN démon ne tourne en root et aucune règle sudo NOPASSWD n'est ajoutée.\n"
+        "   • Chaque composant dispose de son propre utilisateur système (nologin) :\n"
+        "       - themeteo-core      : orchestrateur principal & conteneurs météo\n"
+        "       - themeteo-freq      : gestion CPU/RAPL (sans réseau, sysfs ciblé)\n"
+        "       - themeteo-rtcwake   : veille/réveil RTC (sans réseau, wakealarm/sysfs)\n"
+        "       - themeteo-telemetry : supervision Cloudflare (zéro écriture code)\n"
+        "       - themeteo-updater   : mises à jour distantes découplées (oneshot)\n"
+        f"   • Seuls 'root' et votre compte '{installer_user}' peuvent piloter les\n"
+        "     services via Polkit (/etc/polkit-1/rules.d/50-themeteo.rules).\n"
+        "   • Cloisonnement strict : ProtectSystem=strict, ProtectHome=yes, PrivateTmp=yes\n"
+        "     et RW limité aux seuls dossiers nécessaires (/var/lib/themeteo, /run/themeteo)."
+    )
     print("=" * 72)
 
     # Q1 : Chemin d'installation
+    print(
+        "\nℹ️  À propos du mode d'installation :\n"
+        "   • 'fixed'    : recommandé sur serveur/PC permanent. Déploie les scripts en\n"
+        "                  lecture seule dans /usr/local/lib/themeteo/, les configs dans\n"
+        "                  /etc/themeteo/ et isole chaque démon dans son propre user.\n"
+        "   • 'portable' : crée un dossier autonome sans droits admin (exécution manuelle\n"
+        "                  uniquement, sans isolation système ni extensions)."
+    )
     mode = args.mode or _prompt_choice(
         "Q1/5 — Où installer TheMeteo ?",
         [
-            ("fixed", "Installation fixe sur la machine (chemins absolus, permet systemd/cron)"),
+            ("fixed", "Installation fixe isolée (utilisateurs dédiés + Polkit, recommandé)"),
             ("portable", "Dossier portable autonome (chemins relatifs, exécution manuelle uniquement)"),
         ],
         default_key="fixed",
@@ -2041,34 +2431,55 @@ def _prompt_interactive_config(
             if mode == "fixed"
             else str(Path.cwd() / "themeteo-portable")
         )
-        raw_dir = input(f"Chemin d'installation [{default_dir}] : ").strip()
+        raw_dir = input(f"Dossier de travail/référence [{default_dir}] : ").strip()
         install_dir = Path(raw_dir or default_dir).expanduser().resolve()
 
     # Q2 : Mode d'exécution
     enable_linger = False
+    system_isolated = False
     if mode == "portable":
         execution_mode = "manual"
         print("\nQ2/5 — Mode d'exécution : 'manual' (imposé en mode portable).")
     else:
+        print(
+            "\nℹ️  À propos de la planification :\n"
+            "   • 'systemd' : installe themeteo.service/.timer au niveau SYSTÈME sous\n"
+            "                 'themeteo-core' (plus besoin de loginctl enable-linger !).\n"
+            "   • 'cron'    : exécute aux 16 fenêtres UTC via crontab utilisateur.\n"
+            "   • 'manual'  : aucun déclenchement automatique."
+        )
         execution_mode = args.exec_mode or _prompt_choice(
             "Q2/5 — Mode d'exécution ?",
             [
-                ("systemd", "Service systemd --user + .timer (recommandé, reste actif jusqu'au run)"),
-                ("cron", "Crontab utilisateur (processus normal aux 16 fenêtres UTC)"),
+                ("systemd", "Services systemd système isolés (themeteo-core + extensions, recommandé)"),
+                ("cron", "Crontab utilisateur (processus aux 16 fenêtres UTC)"),
                 ("manual", "Manuel uniquement (./run.sh)"),
             ],
             default_key="systemd",
         )
-        if execution_mode == "systemd":
+        no_iso_flag = bool(getattr(args, "no_system_isolation", False))
+        if execution_mode == "systemd" and not no_iso_flag:
+            system_isolated = True
+            print(
+                f"   ✓ Isolation multi-utilisateurs activée : le démon principal tournera sous\n"
+                f"     'themeteo-core' et ne pourra être contrôlé que par root et '{installer_user}'."
+            )
+        elif execution_mode == "systemd":
             if args.enable_linger is not None:
                 enable_linger = args.enable_linger
             else:
                 enable_linger = _prompt_yes_no(
-                    "Activer 'loginctl enable-linger' (pour que le timer tourne même déconnecté) ?",
+                    "Activer 'loginctl enable-linger' (mode legacy systemd --user) ?",
                     default=True,
                 )
 
-    # Q3 : Upload & credentials (avec garde-fou et choix ressaisir / no-upload / annuler)
+    # Q3 : Upload & credentials
+    print(
+        "\nℹ️  Note sécurité conteneurs :\n"
+        "   Podman rootless est fortement recommandé avec 'themeteo-core' (namespaces\n"
+        "   non privilégiés via subuid/subgid). Docker donne un accès équivalent à root\n"
+        "   aux membres du groupe 'docker'."
+    )
     upload_provider = args.upload or _prompt_choice(
         "Q3/5 — Où envoyer les fichiers météo générés ?",
         [(p, UPLOAD_PROVIDER_LABELS[p]) for p in UPLOAD_PROVIDERS],
@@ -2084,17 +2495,57 @@ def _prompt_interactive_config(
     # Q4 : Extensions (uniquement si fixe + systemd/cron)
     allowed_exts = get_allowed_extensions(mode, execution_mode, upload_provider)
     selected_exts: List[str] = []
+    require_signed_commits = bool(getattr(args, "require_signed_commits", False))
+    allowed_signers_file = getattr(args, "allowed_signers_file", None)
+    repo_url = getattr(args, "repo_url", None)
+
     if allowed_exts:
-        print("\nQ4/5 — Extensions optionnelles à installer :")
+        print(
+            "\nQ4/5 — Extensions optionnelles (chacune isolée dans son propre compte système) :\n"
+            "   • frequencyconf      -> user 'themeteo-freq', PrivateNetwork=yes, NoExecPaths=/\n"
+            "                           RW : /run/themeteo/freq*, sysfs CPU/RAPL uniquement.\n"
+            "   • themeteo-rtcwake   -> user 'themeteo-rtcwake', PrivateNetwork=yes, NoExecPaths=/\n"
+            "                           RW : /run/themeteo/rtcwake, socket IPC, wakealarm/power/state.\n"
+            "   • themeteo-telemetry -> user 'themeteo-telemetry' (réseau Cloudflare uniquement),\n"
+            "                           zéro accès écriture code, zéro sudo, zéro git.\n"
+            "                           Les MAJ/rollbacks distants passent par 'themeteo-updater.service'."
+        )
         if upload_provider != "cloudflare":
             print("  ℹ️  Note : 'themeteo-telemetry' est masquée car réservée à Cloudflare.")
         for ext in allowed_exts:
             if _prompt_yes_no(f"  Installer '{ext}' ({EXTENSION_LABELS[ext]}) ?", default=False):
                 selected_exts.append(ext)
+
+        if "themeteo-telemetry" in selected_exts and system_isolated:
+            print(
+                "\nℹ️  Sécurité des mises à jour à distance (themeteo-updater.service) :\n"
+                "   • L'URL du dépôt GitHub est figée dans /etc/themeteo/updater.conf.\n"
+                "   • Option recommandée : exiger des commits signés (SSH/GPG) afin que même\n"
+                "     en cas de compromission Cloudflare, aucun commit non signé ne soit appliqué."
+            )
+            if not require_signed_commits:
+                require_signed_commits = _prompt_yes_no(
+                    "  Exiger des commits Git signés pour les mises à jour à distance ?",
+                    default=False,
+                )
+            if require_signed_commits and not allowed_signers_file:
+                entered_signers = input(
+                    "  Chemin du fichier allowed_signers SSH (laisser vide pour GPG) : "
+                ).strip()
+                if entered_signers:
+                    allowed_signers_file = str(Path(entered_signers).expanduser())
     else:
         print("\nQ4/5 — Extensions : non proposées (réservées au mode fixe + exécution automatique).")
 
     # Q5 : Serveur dédié
+    print(
+        "\nℹ️  À propos du profil machine :\n"
+        "   • Serveur dédié : priorité normale pour les calculs météo.\n"
+        "   • Machine partagée (PC bureau/NAS) : nice 19 + ionice idle + SCHED_IDLE.\n"
+        "   Note Desktop GNOME : si une session graphique est détectée, un petit pont\n"
+        "   utilisateur sans privilège (themeteo-desktop-idle.service) publie uniquement\n"
+        "   le temps d'inactivité Mutter dans /run/themeteo/desktop/idle.json."
+    )
     if args.dedicated is not None:
         dedicated_server = args.dedicated
     else:
@@ -2112,17 +2563,39 @@ def _prompt_interactive_config(
         "env_values": env_values,
         "extensions": selected_exts,
         "dedicated_server": dedicated_server,
+        "system_isolated": system_isolated,
+        "installer_user": installer_user,
+        "require_signed_commits": require_signed_commits,
+        "allowed_signers_file": allowed_signers_file,
+        "repo_url": repo_url,
     }
 
 
 def _print_summary(cfg: Dict[str, Any], engine: str, do_build: bool) -> None:
     env_present = [k for k, v in cfg["env_values"].items() if v]
+    is_iso = bool(cfg.get("system_isolated"))
+    inst_user = cfg.get("installer_user") or os.environ.get("USER") or getpass.getuser()
     print("\n" + "=" * 72)
     print("📋 Récapitulatif de l'installation TheMeteo")
     print("=" * 72)
-    print(f"  Dossier cible    : {cfg['install_dir']}")
+    print(f"  Dossier réf.     : {cfg['install_dir']}")
     print(f"  Mode             : {cfg['mode']}")
     print(f"  Exécution        : {cfg['execution_mode']}" + (" (linger activé)" if cfg["enable_linger"] else ""))
+    print(f"  Isolation        : {'OUI — 1 user système dédié par service + Polkit' if is_iso else 'NON (mode legacy/portable)'}")
+    if is_iso:
+        print(f"  Contrôle Polkit  : root et '{inst_user}' uniquement (aucun sudo NOPASSWD)")
+        print(f"  Chemins FHS      : {sec.LIB_DIR} (RO) | {sec.ETC_DIR} | {sec.VAR_DIR} | {sec.RUN_DIR}")
+        users_summary = [sec.USER_CORE]
+        if "frequencyconf" in cfg["extensions"]:
+            users_summary.append(sec.USER_FREQ)
+        if "themeteo-rtcwake" in cfg["extensions"]:
+            users_summary.append(sec.USER_RTCWAKE)
+        if "themeteo-telemetry" in cfg["extensions"]:
+            users_summary.extend([sec.USER_TELEMETRY, sec.USER_UPDATER])
+        print(f"  Comptes dédiés   : {', '.join(users_summary)} (groupe commun: {sec.GROUP_SHARED})")
+        if "themeteo-telemetry" in cfg["extensions"]:
+            sig_lbl = "EXIGÉS (SSH/GPG)" if cfg.get("require_signed_commits") else "non exigés"
+            print(f"  Commits signés   : {sig_lbl} (themeteo-updater.service)")
     print(f"  Upload           : {cfg['upload_provider']} ({UPLOAD_PROVIDER_LABELS[cfg['upload_provider']]})")
     print(f"  Variables .env   : {', '.join(sorted(env_present)) if env_present else '(aucune)'}")
     print(f"  Extensions       : {', '.join(cfg['extensions']) if cfg['extensions'] else 'aucune'}")
@@ -2131,6 +2604,57 @@ def _print_summary(cfg: Dict[str, Any], engine: str, do_build: bool) -> None:
     print(f"  Moteur OCI       : {engine}")
     print(f"  Build images     : {'oui' if do_build else 'non (--no-build)'}")
     print("=" * 72)
+
+
+def _build_image_as_core(
+    repo_root: Path,
+    containerfile: Path,
+    image_tag: str,
+    engine: str,
+    warnings: List[str],
+) -> None:
+    """Construit une image OCI sous l'utilisateur dédié `themeteo-core` (Podman rootless)."""
+    build_code = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(repo_root)!r})
+from buildconfig.generator import build_image
+build_image(
+    repo_root=Path({str(repo_root)!r}),
+    containerfile=Path({str(containerfile)!r}),
+    image_tag={image_tag!r},
+    engine={engine!r},
+    run_smoke_test=True,
+)
+"""
+    _run_sudo(["install", "-d", "-m", "0700", "-o", sec.USER_CORE, "-g", sec.USER_CORE, "/run/themeteo-core-runtime"])
+    cmd = [
+        "env",
+        f"HOME={sec.VAR_CORE_DIR}",
+        "XDG_RUNTIME_DIR=/run/themeteo-core-runtime",
+        "runuser",
+        "-u",
+        sec.USER_CORE,
+        "--",
+        sys.executable,
+        "-c",
+        build_code,
+    ]
+    ok, err = _run_sudo(cmd)
+    if not ok:
+        raise RuntimeError(
+            f"Échec du build OCI '{image_tag}' sous '{sec.USER_CORE}' ({engine}) : {err}"
+        )
+
+
+def _sync_containers_to_core_dir(src_containers: Path, warnings: List[str]) -> None:
+    if not src_containers.is_dir():
+        return
+    ok, err = _run_sudo(["cp", "-r", f"{src_containers}/.", str(sec.VAR_CORE_CONTAINERS_DIR)])
+    if not ok:
+        warnings.append(f"Impossible de copier les bundles vers {sec.VAR_CORE_CONTAINERS_DIR} ({err}).")
+        return
+    _run_sudo(["chown", "-R", f"{sec.USER_CORE}:{sec.USER_CORE}", str(sec.VAR_CORE_CONTAINERS_DIR)])
 
 
 def perform_install(
@@ -2150,8 +2674,13 @@ def perform_install(
     skip_systemd_reload: bool = False,
     skip_cron_install: bool = False,
     skip_extensions_run: bool = False,
+    system_isolated: bool = False,
+    installer_user: Optional[str] = None,
+    repo_url: Optional[str] = None,
+    require_signed_commits: bool = False,
+    allowed_signers_file: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Exécute l'installation complète (génération bundles, config, démon, scripts, scheduling, extensions)."""
+    """Exécute l'installation complète (génération bundles, isolation FHS/Polkit, build, scheduling, extensions)."""
     validated = validate_install_options(
         mode=mode,
         execution_mode=execution_mode,
@@ -2165,12 +2694,16 @@ def perform_install(
     extensions_list: List[str] = validated["extensions"]
     enable_linger = validated["enable_linger"]
     portable = mode == "portable"
+    is_isolated = bool(system_isolated and mode == "fixed")
+    user_name = sec.validate_username(installer_user or os.environ.get("USER") or getpass.getuser())
+    python_bin = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
 
     repo_root = Path(repo_root).resolve()
     install_dir = Path(install_dir).expanduser().resolve()
     install_dir.mkdir(parents=True, exist_ok=True)
-    (install_dir / "state").mkdir(parents=True, exist_ok=True)
-    (install_dir / "numba_cache").mkdir(parents=True, exist_ok=True)
+    if not is_isolated:
+        (install_dir / "state").mkdir(parents=True, exist_ok=True)
+        (install_dir / "numba_cache").mkdir(parents=True, exist_ok=True)
 
     # Détection moteur OCI (si pas de build, on garde une détection best-effort sans bloquer)
     resolved_engine = engine
@@ -2201,6 +2734,11 @@ def perform_install(
         )
         bundles[role] = bundle
         manifest = bundle["manifest"]
+        target_bundle_dir = (
+            f"containers/{role}"
+            if portable
+            else (str(sec.VAR_CORE_CONTAINERS_DIR / role) if is_isolated else str(bundle_dir))
+        )
         containers_meta[role] = {
             "image_tag": image_tag,
             "models": models,
@@ -2208,70 +2746,135 @@ def perform_install(
             "sizing": manifest["sizing"],
             "local_sizing": manifest["local_sizing"],
             "ram_mode": manifest["local_sizing"]["ram_mode"],
-            "bundle_dir": f"containers/{role}" if portable else str(bundle_dir),
+            "bundle_dir": target_bundle_dir,
         }
-        if manifest["local_sizing"]["ram_mode"] == "disk":
+        if not is_isolated and manifest["local_sizing"]["ram_mode"] == "disk":
             (install_dir / "ram_disk" / role).mkdir(parents=True, exist_ok=True)
 
     warnings: List[str] = []
 
-    # 2. Copie du démon hôte standalone (+ themeteoctl uniquement en mode fixe)
+    # 2. Provisionnement du mode système isolé (1 user par service + FHS + Polkit + tmpfiles + udev)
+    if is_isolated:
+        sec.provision_users_and_groups(_run_sudo, user_name, resolved_engine, extensions_list, warnings)
+        sec.provision_directories(_run_sudo, user_name, warnings)
+        sec.write_root_file(
+            _run_sudo,
+            sec.TMPFILES_PATH,
+            sec.render_tmpfiles_conf(user_name),
+            mode="0644",
+            warnings=warnings,
+        )
+        if shutil.which("systemd-tmpfiles"):
+            ok_tf, err_tf = _run_sudo(["systemd-tmpfiles", "--create", str(sec.TMPFILES_PATH)])
+            if not ok_tf:
+                warnings.append(f"Échec 'systemd-tmpfiles --create {sec.TMPFILES_PATH}' ({err_tf}).")
+        sec.write_root_file(
+            _run_sudo,
+            sec.POLKIT_RULES_PATH,
+            sec.render_polkit_rules(user_name),
+            mode="0644",
+            warnings=warnings,
+        )
+        sec.write_root_file(
+            _run_sudo,
+            sec.UDEV_RULES_PATH,
+            sec.render_udev_power_rules(),
+            mode="0644",
+            warnings=warnings,
+        )
+        if shutil.which("udevadm"):
+            _run_sudo(["udevadm", "control", "--reload-rules"])
+
+        _sync_readonly_lib_tree(repo_root, warnings)
+        _sync_containers_to_core_dir(install_dir / "containers", warnings)
+        sec.cleanup_legacy_sudoers(_run_sudo, warnings)
+
+    # 3. Copie du démon hôte standalone (+ themeteoctl uniquement en mode fixe)
     daemon_dir = repo_root / "daemon"
     daemon_src = daemon_dir / "host_daemon.py"
-    daemon_dst = install_dir / "themeteo_daemon.py"
-    _copy_exec_lf(daemon_src, daemon_dst)
+    daemon_dst = (sec.LIB_DIR / "core" / "themeteo_daemon.py") if is_isolated else (install_dir / "themeteo_daemon.py")
+    if not is_isolated:
+        _copy_exec_lf(daemon_src, daemon_dst)
 
     ctl_dst: Optional[Path] = None
     ctl_link: Optional[Path] = None
     if not portable:
-        ctl_src = daemon_dir / "themeteoctl.py"
-        ctl_dst = install_dir / "themeteoctl"
-        _copy_exec_lf(ctl_src, ctl_dst)
+        if is_isolated:
+            ctl_dst = sec.LIB_DIR / "core" / "themeteoctl"
+            if Path("/usr/local/bin").is_dir():
+                ok_ln, err_ln = _run_sudo(["ln", "-sf", str(ctl_dst), str(sec.CTL_SYSTEM_LINK)])
+                if ok_ln:
+                    ctl_link = sec.CTL_SYSTEM_LINK
+                else:
+                    warnings.append(f"Impossible de créer {sec.CTL_SYSTEM_LINK} ({err_ln}).")
+            # Met à jour le lien historique ~/.local/bin/themeteoctl s'il existe déjà
+            local_link = Path.home() / ".local" / "bin" / "themeteoctl"
+            if local_link.is_symlink():
+                try:
+                    local_link.unlink()
+                    local_link.symlink_to(ctl_dst)
+                except OSError:
+                    pass
+        else:
+            ctl_src = daemon_dir / "themeteoctl.py"
+            ctl_dst = install_dir / "themeteoctl"
+            _copy_exec_lf(ctl_src, ctl_dst)
 
-        local_bin = Path.home() / ".local" / "bin"
-        candidate_link = local_bin / "themeteoctl"
-        try:
-            local_bin.mkdir(parents=True, exist_ok=True)
-            if candidate_link.exists() and not candidate_link.is_symlink():
+            local_bin = Path.home() / ".local" / "bin"
+            candidate_link = local_bin / "themeteoctl"
+            try:
+                local_bin.mkdir(parents=True, exist_ok=True)
+                if candidate_link.exists() and not candidate_link.is_symlink():
+                    warnings.append(
+                        f"Impossible de créer le lien {candidate_link} (un fichier régulier existe déjà). "
+                        f"Utilisez directement : {ctl_dst}"
+                    )
+                else:
+                    if candidate_link.is_symlink() or candidate_link.exists():
+                        candidate_link.unlink()
+                    candidate_link.symlink_to(ctl_dst)
+                    ctl_link = candidate_link
+                    path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+                    if str(local_bin) not in path_entries:
+                        warnings.append(
+                            f"{local_bin} n'est pas dans PATH : ajoutez 'export PATH=\"$HOME/.local/bin:$PATH\"' "
+                            f"à votre shell ou appelez {ctl_dst}."
+                        )
+            except OSError as exc:
                 warnings.append(
-                    f"Impossible de créer le lien {candidate_link} (un fichier régulier existe déjà). "
+                    f"Impossible de créer le lien symbolique {candidate_link} ({exc}). "
                     f"Utilisez directement : {ctl_dst}"
                 )
-            else:
-                if candidate_link.is_symlink() or candidate_link.exists():
-                    candidate_link.unlink()
-                candidate_link.symlink_to(ctl_dst)
-                ctl_link = candidate_link
-                path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-                if str(local_bin) not in path_entries:
-                    warnings.append(
-                        f"{local_bin} n'est pas dans PATH : ajoutez 'export PATH=\"$HOME/.local/bin:$PATH\"' "
-                        f"à votre shell ou appelez {ctl_dst}."
-                    )
-        except OSError as exc:
-            warnings.append(
-                f"Impossible de créer le lien symbolique {candidate_link} ({exc}). "
-                f"Utilisez directement : {ctl_dst}"
-            )
 
-    # 3. Écriture de config.json (aucun secret)
+    # 4. Écriture de config.json (aucun secret)
     config_data: Dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2 if is_isolated else 1,
         "portable": portable,
         "mode": mode,
         "execution_mode": execution_mode,
-        "enable_linger": enable_linger,
+        "enable_linger": False if is_isolated else enable_linger,
+        "system_isolated": is_isolated,
         "dedicated_server": bool(dedicated_server),
         "upload_provider": upload_provider,
         "engine": engine if engine in ("auto", "podman", "docker") else "auto",
         "arch": arch,
         "extensions": extensions_list,
-        "paths": {
-            "state_dir": "state" if portable else str(install_dir / "state"),
-            "numba_cache_dir": "numba_cache" if portable else str(install_dir / "numba_cache"),
-            "ram_disk_dir": "ram_disk" if portable else str(install_dir / "ram_disk"),
-            "env_file": ".env" if portable else str(install_dir / ".env"),
-        },
+        "paths": (
+            {
+                "state_dir": str(sec.VAR_CORE_STATE_DIR),
+                "numba_cache_dir": str(sec.VAR_CORE_NUMBA_DIR),
+                "ram_disk_dir": str(sec.VAR_CORE_RAM_DISK_DIR),
+                "env_file": str(sec.CORE_ENV_PATH),
+                "busy_lock_path": str(sec.CORE_BUSY_LOCK_PATH),
+            }
+            if is_isolated
+            else {
+                "state_dir": "state" if portable else str(install_dir / "state"),
+                "numba_cache_dir": "numba_cache" if portable else str(install_dir / "numba_cache"),
+                "ram_disk_dir": "ram_disk" if portable else str(install_dir / "ram_disk"),
+                "env_file": ".env" if portable else str(install_dir / ".env"),
+            }
+        ),
         "schedule": {
             "utc_slots": list(SCHEDULE_UTC_SLOTS),
             "poll_interval_sec": 300,
@@ -2281,24 +2884,43 @@ def perform_install(
     }
     if not portable:
         config_data["repo_root"] = str(repo_root)
-        config_data["ctl_link"] = str(ctl_link or (Path.home() / ".local" / "bin" / "themeteoctl"))
+        config_data["ctl_link"] = str(ctl_link or (sec.CTL_SYSTEM_LINK if is_isolated else (Path.home() / ".local" / "bin" / "themeteoctl")))
+    if is_isolated:
+        config_data["installer_user"] = user_name
+        config_data["require_signed_commits"] = bool(require_signed_commits)
 
-    config_path = install_dir / "config.json"
-    config_path.write_text(json.dumps(config_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    config_json_text = json.dumps(config_data, indent=2, ensure_ascii=False) + "\n"
+    if is_isolated:
+        config_path = sec.CORE_CONFIG_PATH
+        sec.write_root_file(
+            _run_sudo, config_path, config_json_text, mode="0640", owner="root", group=sec.GROUP_SHARED, warnings=warnings
+        )
+        # Copie informative dans install_dir pour rétrocompatibilité
+        (install_dir / "config.json").write_text(config_json_text, encoding="utf-8")
+    else:
+        config_path = install_dir / "config.json"
+        config_path.write_text(config_json_text, encoding="utf-8")
 
-    # 4. Écriture de .env en permissions 0600
-    env_path = install_dir / ".env"
-    env_path.write_text(render_env_file(upload_provider, env_values), encoding="utf-8")
-    _chmod_secret(env_path)
+    # 5. Écriture de .env / core.env en permissions 0600
+    env_text = render_env_file(upload_provider, env_values)
+    if is_isolated:
+        env_path = sec.CORE_ENV_PATH
+        sec.write_root_file(
+            _run_sudo, env_path, env_text, mode="0600", owner=sec.USER_CORE, group=sec.USER_CORE, warnings=warnings
+        )
+    else:
+        env_path = install_dir / ".env"
+        env_path.write_text(env_text, encoding="utf-8")
+        _chmod_secret(env_path)
 
-    # 5. Scripts run.sh, uninstall.sh et README.md
+    # 6. Scripts run.sh, uninstall.sh et README.md
     run_sh_path = install_dir / "run.sh"
     run_sh_path.write_text(_render_run_sh(portable=portable, install_dir=install_dir), encoding="utf-8")
     _chmod_exec(run_sh_path)
 
     uninstall_sh_path = install_dir / "uninstall.sh"
     uninstall_sh_path.write_text(
-        _render_uninstall_sh(install_dir, execution_mode, ctl_link=(Path.home() / ".local" / "bin" / "themeteoctl") if not portable else None),
+        _render_uninstall_sh(install_dir, execution_mode, ctl_link=(sec.CTL_SYSTEM_LINK if is_isolated else (Path.home() / ".local" / "bin" / "themeteoctl")) if not portable else None),
         encoding="utf-8",
     )
     _chmod_exec(uninstall_sh_path)
@@ -2313,6 +2935,9 @@ def perform_install(
             extensions=extensions_list,
             dedicated_server=bool(dedicated_server),
             engine=resolved_engine,
+            system_isolated=is_isolated,
+            installer_user=user_name,
+            require_signed_commits=bool(require_signed_commits),
         ),
         encoding="utf-8",
     )
@@ -2327,24 +2952,39 @@ def perform_install(
         "readme": readme_path,
         "containers": bundles,
     }
+    if is_isolated:
+        written_files["polkit_rules"] = sec.POLKIT_RULES_PATH
+        written_files["tmpfiles"] = sec.TMPFILES_PATH
+        written_files["udev_rules"] = sec.UDEV_RULES_PATH
+        written_files["lib_dir"] = sec.LIB_DIR
     if ctl_dst is not None:
         written_files["themeteoctl"] = ctl_dst
     if ctl_link is not None:
         written_files["themeteoctl_link"] = ctl_link
 
-    # 6. Génération des fichiers systemd ou cron (activation après build des images)
+    # 7. Génération des fichiers systemd ou cron (activation après build des images)
     service_path: Optional[Path] = None
     timer_path: Optional[Path] = None
     cron_block: Optional[str] = None
     if execution_mode == "systemd":
-        sd_dir = install_dir / "systemd"
-        sd_dir.mkdir(parents=True, exist_ok=True)
-        service_path = sd_dir / "themeteo.service"
-        timer_path = sd_dir / "themeteo.timer"
-        service_path.write_text(render_systemd_service(install_dir, bool(dedicated_server)), encoding="utf-8")
-        timer_path.write_text(render_systemd_timer(), encoding="utf-8")
-        written_files["systemd_service"] = service_path
-        written_files["systemd_timer"] = timer_path
+        if is_isolated:
+            svc_text = sec.render_core_service(bool(dedicated_server), engine=resolved_engine, python_bin=python_bin)
+            tmr_text = sec.render_core_timer(SCHEDULE_UTC_SLOTS)
+            service_path = sec.SYSTEMD_SYSTEM_DIR / "themeteo.service"
+            timer_path = sec.SYSTEMD_SYSTEM_DIR / "themeteo.timer"
+            sec.write_root_file(_run_sudo, service_path, svc_text, mode="0644", warnings=warnings)
+            sec.write_root_file(_run_sudo, timer_path, tmr_text, mode="0644", warnings=warnings)
+            written_files["systemd_service"] = service_path
+            written_files["systemd_timer"] = timer_path
+        else:
+            sd_dir = install_dir / "systemd"
+            sd_dir.mkdir(parents=True, exist_ok=True)
+            service_path = sd_dir / "themeteo.service"
+            timer_path = sd_dir / "themeteo.timer"
+            service_path.write_text(render_systemd_service(install_dir, bool(dedicated_server)), encoding="utf-8")
+            timer_path.write_text(render_systemd_timer(), encoding="utf-8")
+            written_files["systemd_service"] = service_path
+            written_files["systemd_timer"] = timer_path
     elif execution_mode == "cron":
         cron_dir = install_dir / "cron"
         cron_dir.mkdir(parents=True, exist_ok=True)
@@ -2353,31 +2993,53 @@ def perform_install(
         cron_path.write_text(cron_block, encoding="utf-8")
         written_files["cron_file"] = cron_path
 
-    # 7. Build des 2 images OCI (short puis long) avant d'activer le planning
+    # 8. Build des 2 images OCI (short puis long) sous themeteo-core si isolé
     if do_build:
         for role in ("short", "long"):
-            build_image(
-                repo_root=repo_root,
-                containerfile=bundles[role]["files_written"]["containerfile"],
-                image_tag=bundles[role]["image_tag"],
-                engine=resolved_engine,
-                run_smoke_test=True,
-            )
+            if is_isolated:
+                core_cf = sec.VAR_CORE_CONTAINERS_DIR / role / "Containerfile"
+                cf_to_build = core_cf if core_cf.is_file() else bundles[role]["files_written"]["containerfile"]
+                _build_image_as_core(
+                    repo_root=repo_root,
+                    containerfile=cf_to_build,
+                    image_tag=bundles[role]["image_tag"],
+                    engine=resolved_engine,
+                    warnings=warnings,
+                )
+            else:
+                build_image(
+                    repo_root=repo_root,
+                    containerfile=bundles[role]["files_written"]["containerfile"],
+                    image_tag=bundles[role]["image_tag"],
+                    engine=resolved_engine,
+                    run_smoke_test=True,
+                )
 
-    # 8. Activation systemd ou cron (sans interrompre l'installation si D-Bus/crontab absent)
+    # 9. Activation systemd ou cron
     if execution_mode == "systemd" and service_path and timer_path and not skip_systemd_reload:
-        warnings.extend(_install_systemd_units(service_path, timer_path, enable_linger=enable_linger))
+        if is_isolated:
+            _enable_and_restart_system_unit("themeteo.timer", warnings)
+        else:
+            warnings.extend(_install_systemd_units(service_path, timer_path, enable_linger=enable_linger))
     elif execution_mode == "cron" and cron_block and not skip_cron_install:
         warnings.extend(_install_cron_block(cron_block))
 
-    # 9. Extensions (déploiement Python natif)
+    # 10. Extensions (déploiement Python natif isolé par défaut)
     if extensions_list and not skip_extensions_run:
         warnings.extend(
             _run_extensions(
                 repo_root,
                 extensions_list,
-                state_dir=install_dir / "state",
+                state_dir=sec.VAR_CORE_STATE_DIR if is_isolated else (install_dir / "state"),
                 enable_linger=enable_linger,
+                system_isolated=is_isolated,
+                installer_user=user_name,
+                repo_url=repo_url,
+                require_signed_commits=bool(require_signed_commits),
+                allowed_signers_file=allowed_signers_file,
+                engine=resolved_engine,
+                arch=arch,
+                upload_provider=upload_provider,
             )
         )
 
@@ -2387,17 +3049,22 @@ def perform_install(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="install.py",
-        description="Installeur TheMeteo pour machine physique persistante (conteneurs short -> long).",
+        description="Installeur TheMeteo pour machine physique persistante (isolation multi-utilisateurs + Polkit).",
     )
     parser.add_argument("--non-interactive", action="store_true", help="Désactive les prompts interactifs.")
     parser.add_argument("-y", "--yes", action="store_true", help="Valide automatiquement le récapitulatif.")
     parser.add_argument("--mode", choices=("fixed", "portable"), default=None, help="Type d'installation (fixed ou portable).")
-    parser.add_argument("--install-dir", type=str, default=None, help="Dossier d'installation cible.")
+    parser.add_argument("--install-dir", type=str, default=None, help="Dossier de référence/installation cible.")
     parser.add_argument("--exec", dest="exec_mode", choices=("manual", "systemd", "cron"), default=None, help="Mode d'exécution.")
 
     linger_grp = parser.add_mutually_exclusive_group()
-    linger_grp.add_argument("--enable-linger", dest="enable_linger", action="store_true", default=None, help="Active loginctl enable-linger (systemd).")
+    linger_grp.add_argument("--enable-linger", dest="enable_linger", action="store_true", default=None, help="Active loginctl enable-linger (mode legacy systemd --user).")
     linger_grp.add_argument("--no-linger", dest="enable_linger", action="store_false", default=None, help="N'active pas loginctl enable-linger.")
+
+    parser.add_argument("--no-system-isolation", action="store_true", help="Désactive l'isolation système multi-utilisateurs (mode legacy/tests).")
+    parser.add_argument("--require-signed-commits", action="store_true", help="Exige des commits Git signés (SSH/GPG) dans themeteo-updater.service.")
+    parser.add_argument("--allowed-signers-file", type=str, default=None, help="Fichier SSH allowed_signers pour vérifier les commits signés.")
+    parser.add_argument("--repo-url", type=str, default=None, help="URL Git officielle figée dans /etc/themeteo/updater.conf.")
 
     parser.add_argument("--upload", choices=UPLOAD_PROVIDERS, default=None, help="Fournisseur de stockage d'upload.")
     parser.add_argument("--env-file", type=str, default=None, help="Fichier .env source pour précharger les identifiants.")
@@ -2437,6 +3104,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         init_exec = "manual" if init_mode == "portable" else "systemd"
     init_dedicated = args.dedicated if args.dedicated is not None else (False if non_interactive else None)
     init_linger = args.enable_linger if args.enable_linger is not None else (False if non_interactive else None)
+    init_isolated = bool(init_mode == "fixed" and init_exec == "systemd" and not args.no_system_isolation)
 
     prereq_initial = check_prerequisites(
         repo_root=repo_root,
@@ -2447,6 +3115,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dedicated_server=init_dedicated,
         enable_linger=init_linger,
         do_build=do_build,
+        system_isolated=init_isolated,
     )
     if not prereq_initial["ok"]:
         print(format_prerequisites_report(prereq_initial, phase="initial"), file=sys.stderr)
@@ -2462,6 +3131,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         preloaded_env = parse_env_file(env_src)
 
     try:
+        installer_user = os.environ.get("USER") or getpass.getuser()
         if non_interactive:
             mode = args.mode or "fixed"
             default_dir = (
@@ -2475,6 +3145,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raw_exts = cli_exts or []
             dedicated_server = bool(args.dedicated) if args.dedicated is not None else False
             enable_linger = bool(args.enable_linger) if args.enable_linger is not None else False
+            system_isolated = bool(mode == "fixed" and execution_mode == "systemd" and not args.no_system_isolation)
             cfg = {
                 "mode": mode,
                 "install_dir": install_dir,
@@ -2484,6 +3155,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "env_values": preloaded_env,
                 "extensions": raw_exts,
                 "dedicated_server": dedicated_server,
+                "system_isolated": system_isolated,
+                "installer_user": installer_user,
+                "require_signed_commits": bool(args.require_signed_commits),
+                "allowed_signers_file": args.allowed_signers_file,
+                "repo_url": args.repo_url,
             }
             # Garde-fou clés d'upload en mode non interactif
             if upload_provider != "none":
@@ -2529,6 +3205,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 dedicated_server=cfg["dedicated_server"],
                 enable_linger=cfg["enable_linger"],
                 do_build=do_build,
+                system_isolated=bool(cfg.get("system_isolated")),
             )
             if not prereq_final["ok"]:
                 print(format_prerequisites_report(prereq_final, phase="final"), file=sys.stderr)
@@ -2563,6 +3240,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             skip_systemd_reload=args.skip_systemd_reload,
             skip_cron_install=args.skip_cron_install,
             skip_extensions_run=args.skip_extensions_run,
+            system_isolated=bool(cfg.get("system_isolated")),
+            installer_user=cfg.get("installer_user"),
+            repo_url=cfg.get("repo_url"),
+            require_signed_commits=bool(cfg.get("require_signed_commits")),
+            allowed_signers_file=cfg.get("allowed_signers_file"),
         )
     except (EOFError, KeyboardInterrupt):
         print("\nAnnulé.", file=sys.stderr)
@@ -2577,6 +3259,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"  • Dossier   : {files['install_dir']}")
     print(f"  • Config    : {files['config']}")
     print(f"  • Démon     : {files['daemon']}")
+    if res["config"].get("system_isolated"):
+        inst_u = res["config"].get("installer_user", installer_user)
+        print(f"  • Isolation : ACTIVE (code RO dans {sec.LIB_DIR}, état dans {sec.VAR_DIR}, runtime dans {sec.RUN_DIR})")
+        print(f"  • Polkit    : {sec.POLKIT_RULES_PATH} (contrôle réservé à root et '{inst_u}')")
+        print(f"  • Remarque  : reconnectez votre session shell pour activer le groupe '{sec.GROUP_SHARED}'.")
     if "themeteoctl" in files:
         link_txt = f" (lien : {files['themeteoctl_link']})" if "themeteoctl_link" in files else ""
         print(f"  • Pilotage  : {files['themeteoctl']}{link_txt}")

@@ -19,6 +19,18 @@ echo "==========================================================================
 echo "🧹 THEMETEO — DÉSINSTALLATION DE THEMETEO-TELEMETRY"
 echo "=============================================================================="
 
+if systemctl is-active --quiet themeteo-telemetry.service 2>/dev/null; then
+    sudo systemctl stop themeteo-telemetry.service || true
+fi
+if systemctl is-enabled --quiet themeteo-telemetry.service 2>/dev/null; then
+    sudo systemctl disable themeteo-telemetry.service || true
+fi
+if [ -f "/etc/systemd/system/themeteo-telemetry.service" ]; then
+    sudo rm -f /etc/systemd/system/themeteo-telemetry.service
+    sudo systemctl daemon-reload 2>/dev/null || true
+    echo "✓ Unité système themeteo-telemetry.service supprimée."
+fi
+
 systemctl --user stop themeteo-telemetry.service 2>/dev/null || true
 systemctl --user disable themeteo-telemetry.service 2>/dev/null || true
 rm -f "$HOME/.config/systemd/user/themeteo-telemetry.service" "$HOME/.config/systemd/user/default.target.wants/themeteo-telemetry.service"
@@ -33,9 +45,11 @@ if [ -f "/etc/sudoers.d/themeteo-telemetry" ]; then
     sudo rm -f /etc/sudoers.d/themeteo-telemetry
 fi
 
-if [ -f "$DIR/status.json" ]; then
-    rm -f "$DIR/status.json" 2>/dev/null || true
-    echo "✓ Fichier d'état status.json nettoyé."
-fi
+for f in "$DIR/status.json" "/run/themeteo/telemetry/status.json" "/run/themeteo/telemetry-ipc/events.sock"; do
+    if [ -e "$f" ]; then
+        sudo rm -f "$f" 2>/dev/null || rm -f "$f" 2>/dev/null || true
+        echo "✓ Fichier nettoyé : $f"
+    fi
+done
 
 echo "✅ Service themeteo-telemetry désinstallé (telemetry.conf conservé)."

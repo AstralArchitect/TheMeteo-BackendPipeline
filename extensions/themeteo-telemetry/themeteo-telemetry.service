@@ -1,16 +1,56 @@
 [Unit]
-Description=TheMeteo Telemetry — Agent de supervision distante (Cloudflare Worker + D1)
+Description=TheMeteo Telemetry Agent (supervision Cloudflare — confiné sans accès code)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/matth/Documents/TheMeteo/extensions/themeteo-telemetry
-ExecStart=/usr/bin/python3 /home/matth/Documents/TheMeteo/extensions/themeteo-telemetry/telemetry_daemon.py
+User=themeteo-telemetry
+Group=themeteo-telemetry
+SupplementaryGroups=themeteo themeteo-rapl systemd-journal
+UMask=0027
+WorkingDirectory=/var/lib/themeteo/telemetry
+Environment="PYTHONUNBUFFERED=1"
+Environment="THEMETEO_ISOLATED=1"
+Environment="THEMETEO_TELEMETRY_CONFIG=/etc/themeteo/telemetry.conf"
+Environment="THEMETEO_TELEMETRY_STATUS_PATH=/run/themeteo/telemetry/status.json"
+Environment="THEMETEO_TELEMETRY_OUTBOX_PATH=/var/lib/themeteo/telemetry/outbox.json"
+Environment="THEMETEO_TELEMETRY_EXECUTED_PATH=/var/lib/themeteo/telemetry/executed_commands.json"
+Environment="THEMETEO_TELEMETRY_SOCKET=/run/themeteo/telemetry-ipc/events.sock"
+Environment="THEMETEO_DATA_DIR=/var/lib/themeteo/core/state"
+Environment="THEMETEO_RTCWAKE_STATUS_PATH=/run/themeteo/rtcwake/status.json"
+Environment="THEMETEO_FREQ_STATUS_PATH=/run/themeteo/freq/status.json"
+Environment="THEMETEO_BUSY_LOCK_PATHS=/run/themeteo/core/busy.lock:/run/themeteo/updater/busy.lock"
+Environment="THEMETEO_TELEMETRY_BUSY_LOCK_PATH=/run/themeteo/telemetry/busy.lock"
+Environment="THEMETEO_UPDATE_REQUEST_PATH=/run/themeteo/telemetry/update-request.json"
+Environment="THEMETEO_UPDATE_RESULT_PATH=/run/themeteo/updater/result.json"
+Environment="THEMETEO_GIT_INFO_PATH=/var/lib/themeteo/updater/git_info.json"
+ExecStart=/usr/bin/python3 /usr/local/lib/themeteo/extensions/themeteo-telemetry/telemetry_daemon.py
 Restart=always
 RestartSec=15
 SuccessExitStatus=0 143 SIGTERM
-Environment="PYTHONUNBUFFERED=1"
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ReadWritePaths=/run/themeteo/telemetry /run/themeteo/telemetry-ipc /var/lib/themeteo/telemetry
+InaccessiblePaths=/etc/themeteo/core.env /var/lib/themeteo/core/numba_cache /var/lib/themeteo/core/ram_disk /var/lib/themeteo/core/.local /run/themeteo/freq-override /boot /mnt /media /srv
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

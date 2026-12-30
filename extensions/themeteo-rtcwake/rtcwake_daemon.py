@@ -7,24 +7,58 @@ et met le PC en veille profonde (S3/suspend-to-RAM) pour maximiser les économie
 """
 
 import os
+import re
 import sys
 import glob
 import time
 import json
 import signal
+import socket
 import logging
 import subprocess
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, List, Tuple, Optional
+
+
+def _resolve_path_env(env_key: str, isolated_default: Path, legacy_default: Path) -> Path:
+    raw = os.environ.get(env_key, "").strip()
+    if raw:
+        return Path(raw)
+    if os.environ.get("THEMETEO_ISOLATED") == "1" or isolated_default.exists():
+        return isolated_default
+    return legacy_default
+
 
 DIR = Path(__file__).resolve().parent
-CONFIG_PATH = DIR / "rtcwake.conf"
-STATUS_PATH = DIR / "status.json"
+IS_ISOLATED = os.environ.get("THEMETEO_ISOLATED") == "1"
+IS_SYSTEM_SERVICE = os.environ.get("THEMETEO_SYSTEM_SERVICE") == "1" or IS_ISOLATED
+CONFIG_PATH = _resolve_path_env("THEMETEO_RTCWAKE_CONFIG", Path("/etc/themeteo/rtcwake.conf"), DIR / "rtcwake.conf")
+STATUS_PATH = _resolve_path_env("THEMETEO_RTCWAKE_STATUS_PATH", Path("/run/themeteo/rtcwake/status.json"), DIR / "status.json")
+FREQ_CONFIG_PATH = _resolve_path_env(
+    "THEMETEO_FREQ_CONFIG", Path("/etc/themeteo/freq.conf"), DIR.parent / "frequencyconf" / "freq.conf"
+)
+FREQ_STATUS_PATH = _resolve_path_env(
+    "THEMETEO_FREQ_STATUS_PATH", Path("/run/themeteo/freq/status.json"), DIR.parent / "frequencyconf" / "status.json"
+)
+FREQ_OVERRIDE_PATH = _resolve_path_env(
+    "THEMETEO_FREQ_OVERRIDE_PATH",
+    Path("/run/themeteo/freq-override/override.json"),
+    DIR.parent / "frequencyconf" / "override.json",
+)
+TELEMETRY_SOCKET_PATH = Path(os.environ.get("THEMETEO_TELEMETRY_SOCKET", "/run/themeteo/telemetry-ipc/events.sock"))
+DESKTOP_IDLE_PATH = Path(os.environ.get("THEMETEO_DESKTOP_IDLE_PATH", "/run/themeteo/desktop/idle.json"))
+RTC_WAKEALARM_PATH = Path(os.environ.get("THEMETEO_RTC_WAKEALARM_PATH", "/sys/class/rtc/rtc0/wakealarm"))
+POWER_STATE_PATH = Path(os.environ.get("THEMETEO_POWER_STATE_PATH", "/sys/power/state"))
 PROC_UPTIME_PATH = Path("/proc/uptime")
 PROC_STAT_PATH = Path("/proc/stat")
 SYS_CLASS_NET = Path("/sys/class/net")
-DEFAULT_BUSY_LOCK_PATH = "/tmp/themeteo_busy.lock"
+DEFAULT_BUSY_LOCK_PATH = (
+    "/run/themeteo/core/busy.lock" if IS_ISOLATED else "/tmp/themeteo_busy.lock"
+)
+PIPELINE_PROC_RE = re.compile(
+    r"src\.pipeline_orchestrator|download_ifs|download_arome|parse_arome|parse_ifs|parse_aifs|final_ifs_0p1|final_ifs_medium_0p1"
+)
 
 MIN_RTCWAKE_SLEEP_SEC = 240       # 4 min min avant tout appel rtcwake
 MIN_PRE_WAKE_MARGIN_SEC = 180     # 3 min min d'avance pour renégociation DHCPv4/DHCPv6/DNS sur eno1
@@ -138,10 +172,9 @@ def load_config() -> Dict[str, Any]:
         logger.warning(f"Erreur de lecture de {CONFIG_PATH} : {e}")
 
     # Synchronisation optionnelle avec le seuil d'inactivité de freq.conf si présent
-    freq_conf = DIR.parent / "frequencyconf" / "freq.conf"
-    if freq_conf.exists():
+    if FREQ_CONFIG_PATH.exists():
         try:
-            with open(freq_conf, "r", encoding="utf-8") as f:
+            with open(FREQ_CONFIG_PATH, "r", encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if line.startswith("#") or not line:
@@ -211,12 +244,31 @@ def detect_sleep_capability(requested_mode: str = "auto") -> Tuple[str, str, boo
         return "freeze", "S0ix (Modern Standby / s2idle)", False
 
 
+def _read_desktop_idle_file(path: Path = DESKTOP_IDLE_PATH, max_age_sec: float = 20.0) -> Optional[float]:
+    """Lit le temps d'inactivité Mutter publié par desktop_idle_bridge.py si récent."""
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        ts = float(data.get("ts", 0.0))
+        if abs(time.time() - ts) > max_age_sec:
+            return None
+        return max(0.0, float(data["idle_seconds"]))
+    except Exception:
+        return None
+
+
 def _get_gnome_mutter_idle_seconds() -> Optional[float]:
     """
-    Interroge GNOME Mutter (Wayland/X11) via D-Bus.
-    Retourne le nombre de secondes d'inactivité si une session GNOME active répond,
-    ou None si Mutter est absent (ex: serveur headless sans interface graphique).
+    Interroge GNOME Mutter (Wayland/X11) via le pont /run/themeteo/desktop/idle.json
+    (mode isolé) ou D-Bus de session (mode legacy non isolé).
     """
+    bridged = _read_desktop_idle_file()
+    if bridged is not None:
+        return bridged
+    if IS_ISOLATED:
+        return None
+
     env = os.environ.copy()
     if "DBUS_SESSION_BUS_ADDRESS" not in env:
         bus_path = f"/run/user/{os.getuid()}/bus"
@@ -385,12 +437,13 @@ def detect_environment_and_idle(fallback_since_ts: float) -> Tuple[float, str, b
 
 
 def is_themeteo_service_active() -> Tuple[bool, str]:
-    """Vérifie si la planification TheMeteo est active (timer systemd, service oneshot ou cron)."""
+    """Vérifie si la planification TheMeteo est active (timer/service système, user ou cron)."""
     timer_st = "inconnu"
     svc_st = "inconnu"
+    base_cmd = ["systemctl"] if IS_SYSTEM_SERVICE else ["systemctl", "--user"]
     try:
         res_t = subprocess.run(
-            ["systemctl", "--user", "is-active", "themeteo.timer"],
+            base_cmd + ["is-active", "themeteo.timer"],
             capture_output=True, text=True, timeout=2.0
         )
         timer_st = (res_t.stdout or res_t.stderr).strip() or "inactive"
@@ -398,7 +451,7 @@ def is_themeteo_service_active() -> Tuple[bool, str]:
             return True, "actif (timer)"
 
         res_s = subprocess.run(
-            ["systemctl", "--user", "is-active", "themeteo.service"],
+            base_cmd + ["is-active", "themeteo.service"],
             capture_output=True, text=True, timeout=2.0
         )
         svc_st = (res_s.stdout or res_s.stderr).strip() or "inactive"
@@ -407,15 +460,16 @@ def is_themeteo_service_active() -> Tuple[bool, str]:
     except Exception as ex:
         return True, f"inconnu ({ex})"
 
-    try:
-        res_c = subprocess.run(
-            ["crontab", "-l"],
-            capture_output=True, text=True, timeout=2.0
-        )
-        if res_c.returncode == 0 and "themeteo_daemon.py" in (res_c.stdout or ""):
-            return True, "actif (cron)"
-    except Exception:
-        pass
+    if not IS_SYSTEM_SERVICE:
+        try:
+            res_c = subprocess.run(
+                ["crontab", "-l"],
+                capture_output=True, text=True, timeout=2.0
+            )
+            if res_c.returncode == 0 and "themeteo_daemon.py" in (res_c.stdout or ""):
+                return True, "actif (cron)"
+        except Exception:
+            pass
 
     return False, f"inactif (timer={timer_st}, service={svc_st})"
 
@@ -543,10 +597,25 @@ def _flush_and_sync_disks() -> None:
         logger.debug(f"Erreur lors de os.sync() : {ex}")
 
 
+def _configured_busy_lock_paths(primary: Path = Path(DEFAULT_BUSY_LOCK_PATH)) -> List[Path]:
+    paths: List[Path] = []
+    raw = os.environ.get("THEMETEO_BUSY_LOCK_PATHS", "").strip()
+    if raw:
+        for item in raw.split(":"):
+            p = item.strip()
+            if p:
+                candidate = Path(p)
+                if candidate not in paths:
+                    paths.append(candidate)
+    if primary not in paths:
+        paths.insert(0, primary)
+    return paths
+
+
 def check_busy_lock(lock_path: Path = Path(DEFAULT_BUSY_LOCK_PATH)) -> Tuple[bool, Optional[int], str]:
     """
-    Vérifie le fichier verrou partagé (/tmp/themeteo_busy.lock).
-    Nettoie automatiquement un verrou orphelin si le PID n'est plus vivant.
+    Vérifie un fichier verrou partagé en lecture seule sûre (sans échouer en cas de PermissionError).
+    Nettoie un verrou orphelin uniquement si le fichier/dossier est inscriptible par ce processus.
     Retourne : (is_locked, owner_pid, message)
     """
     try:
@@ -563,16 +632,27 @@ def check_busy_lock(lock_path: Path = Path(DEFAULT_BUSY_LOCK_PATH)) -> Tuple[boo
         if owner_pid is not None and _is_pid_alive(owner_pid):
             return True, owner_pid, f"verrou inter-processus actif ({lock_path} — PID {owner_pid})"
 
-        # Verrou orphelin (processus mort ou fichier invalide) : nettoyage propre
-        try:
-            lock_path.unlink(missing_ok=True)
-            logger.info(f"🧹 Verrou inter-processus orphelin nettoyé ({lock_path}, PID={owner_pid})")
-        except Exception as ex:
-            logger.debug(f"Impossible de nettoyer le verrou orphelin {lock_path} : {ex}")
+        # Nettoyage opportuniste uniquement si le dossier parent est inscriptible
+        if os.access(lock_path.parent, os.W_OK):
+            try:
+                lock_path.unlink(missing_ok=True)
+                logger.info(f"🧹 Verrou inter-processus orphelin nettoyé ({lock_path}, PID={owner_pid})")
+            except OSError as ex:
+                logger.debug(f"Impossible de nettoyer le verrou orphelin {lock_path} : {ex}")
         return False, None, ""
     except Exception as ex:
         logger.debug(f"Erreur lecture verrou {lock_path} : {ex}")
         return False, None, ""
+
+
+def check_busy_locks(lock_paths: Optional[List[Path]] = None) -> Tuple[bool, Optional[int], str]:
+    """Inspecte l'ensemble des verrous (core, telemetry, updater) en lecture seule."""
+    targets = lock_paths if lock_paths is not None else _configured_busy_lock_paths()
+    for lp in targets:
+        locked, pid, msg = check_busy_lock(lp)
+        if locked:
+            return True, pid, msg
+    return False, None, ""
 
 
 class SystemQuietMonitor:
@@ -684,47 +764,70 @@ class SystemQuietMonitor:
         return is_quiet, quiet_elapsed, msg
 
 
+def _scan_proc_for_pipeline(proc_root: Path = Path("/proc")) -> bool:
+    """Scanne /proc/[0-9]*/cmdline en pur Python (évite d'autoriser /usr/bin/pgrep)."""
+    my_pid = str(os.getpid())
+    try:
+        for entry in proc_root.iterdir():
+            name = entry.name
+            if not name.isdigit() or name == my_pid:
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+                if not raw:
+                    continue
+                cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                if PIPELINE_PROC_RE.search(cmdline):
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
 def is_themeteo_pipeline_active(lock_path: Path = Path(DEFAULT_BUSY_LOCK_PATH)) -> Tuple[bool, str]:
     """
-    Vérifie si le pipeline de calcul/téléchargement TheMeteo est actuellement actif
-    (via le verrou inter-processus /tmp/themeteo_busy.lock et pgrep).
+    Vérifie si le pipeline de calcul/téléchargement/updater TheMeteo est actuellement actif
+    (via les verrous inter-processus et un scan /proc en pur Python).
     """
-    is_locked, _, lock_msg = check_busy_lock(lock_path)
+    is_locked, _, lock_msg = check_busy_locks(_configured_busy_lock_paths(lock_path))
     if is_locked:
         return True, lock_msg
 
-    try:
-        # Vérification des sous-processus orchestrateur, downloaders ou parsers
-        res = subprocess.run([
-            "pgrep", "-f",
-            "src.pipeline_orchestrator|download_ifs|download_arome|parse_arome|parse_ifs|parse_aifs|final_ifs_0p1|final_ifs_medium_0p1"
-        ], capture_output=True, text=True)
-        if res.returncode == 0 and res.stdout.strip():
-            return True, "calculs / téléchargements météo en cours d'exécution"
-    except Exception as ex:
-        logger.debug(f"Erreur vérification processus TheMeteo : {ex}")
+    if _scan_proc_for_pipeline():
+        return True, "calculs / téléchargements météo en cours d'exécution"
 
     return False, "inactif (en attente du prochain run)"
 
 
 def is_frequencyconf_boost_active() -> Tuple[bool, str]:
     """Vérifie si une tâche de fond débridée (frequencyconf boost) est active avec interdiction de veille."""
-    override_path = DIR.parent / "frequencyconf" / "override.json"
-    status_path = DIR.parent / "frequencyconf" / "status.json"
-
     max_pwr_str = ""
-    if status_path.exists():
+    if FREQ_STATUS_PATH.exists():
         try:
-            with open(status_path, "r", encoding="utf-8") as f:
+            with open(FREQ_STATUS_PATH, "r", encoding="utf-8") as f:
                 st_data = json.load(f)
             if "hw_max_power_w" in st_data:
                 max_pwr_str = f"{float(st_data['hw_max_power_w']):.0f}W"
+            # En mode isolé, themeteo-rtcwake n'a pas accès à freq-override/ :
+            # on lit directement l'état publié dans /run/themeteo/freq/status.json.
+            if st_data.get("sleep_inhibited") and isinstance(st_data.get("override"), dict):
+                ov = st_data["override"]
+                expires_at = ov.get("expires_at")
+                now_ts = time.time()
+                if expires_at is None or now_ts < float(expires_at):
+                    rem_sec = max(0, int(float(expires_at) - now_ts)) if expires_at is not None else -1
+                    tval = ov.get("target_str") or ov.get("target_power") or max_pwr_str or "Max"
+                    if tval == "max":
+                        tval = f"{max_pwr_str or 'Max'} (Plein régime)"
+                    return True, f"Tâche de fond débridée en cours ({tval}, encore {rem_sec}s jusqu'à {ov.get('expires_at_iso')}) — Veille interdite"
         except Exception:
             pass
 
-    if override_path.exists():
+    if not IS_ISOLATED and FREQ_OVERRIDE_PATH.exists():
         try:
-            with open(override_path, "r", encoding="utf-8") as f:
+            with open(FREQ_OVERRIDE_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
             expires_at = data.get("expires_at")
             now_ts = time.time()
@@ -1035,6 +1138,7 @@ def write_status(
             "net_cpu_quiet_seconds": round(net_cpu_quiet_seconds, 1),
         }
         tmp_path = STATUS_PATH.with_suffix(".tmp")
+        STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
             f.flush()
@@ -1044,25 +1148,112 @@ def write_status(
                 pass
         tmp_path.replace(STATUS_PATH)
         try:
-            os.chmod(STATUS_PATH, 0o664)
+            os.chmod(STATUS_PATH, 0o640 if IS_ISOLATED else 0o644)
         except Exception:
             pass
     except Exception:
         pass
 
 
-def _notify_telemetry(event_type: str, extra: Optional[Dict[str, Any]] = None, timeout_sec: float = 4.0) -> None:
-    """Notifie l'agent themeteo-telemetry de manière non bloquante avant/après veille."""
+def _notify_telemetry(
+    event_type: str,
+    extra: Optional[Dict[str, Any]] = None,
+    timeout_sec: float = 4.0,
+    socket_path: Optional[Path] = None,
+) -> bool:
+    """Notifie l'agent themeteo-telemetry via socket Unix local (sans lire telemetry.conf)."""
+    sock_target = socket_path if socket_path is not None else TELEMETRY_SOCKET_PATH
+    if sock_target.exists():
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(max(0.5, float(timeout_sec)))
+            sock.connect(str(sock_target))
+            payload = json.dumps({
+                "cmd": "push_event",
+                "event_type": event_type,
+                "extra": extra or {},
+                "timeout_sec": float(timeout_sec),
+            }) + "\n"
+            sock.sendall(payload.encode("utf-8"))
+            resp = sock.recv(4096).decode("utf-8", errors="ignore").strip()
+            if resp:
+                data = json.loads(resp)
+                return bool(data.get("ok"))
+            return True
+        except Exception as ex:
+            logger.debug(f"Notification IPC telemetry échouée ({sock_target}) : {ex}")
+            return False
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    if IS_ISOLATED:
+        return False
+
+    # Repli legacy (uniquement hors mode isolé)
     try:
         telemetry_dir = DIR.parent / "themeteo-telemetry"
         if not telemetry_dir.exists():
-            return
+            return False
         if str(telemetry_dir) not in sys.path:
             sys.path.insert(0, str(telemetry_dir))
         from telemetry_daemon import push_event
-        push_event(event_type=event_type, extra=extra or {}, timeout_sec=timeout_sec, sample_sec=0.15)
+        ok, _ = push_event(event_type=event_type, extra=extra or {}, timeout_sec=timeout_sec, sample_sec=0.15)
+        return bool(ok)
     except Exception:
+        return False
+
+
+def _rtc_uses_local_time(adjtime_path: Path = Path("/etc/adjtime")) -> bool:
+    try:
+        if adjtime_path.is_file():
+            lines = adjtime_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if len(lines) >= 3 and lines[2].strip().upper() == "LOCAL":
+                return True
+    except OSError:
         pass
+    return False
+
+
+def _arm_rtc_wakealarm_sysfs(
+    safe_target_ts: int,
+    wakealarm_path: Optional[Path] = None,
+    adjtime_path: Path = Path("/etc/adjtime"),
+) -> bool:
+    """Programme l'alarme RTC matérielle via /sys/class/rtc/rtc0/wakealarm (zéro sudo)."""
+    target_path = wakealarm_path if wakealarm_path is not None else RTC_WAKEALARM_PATH
+    if not target_path.exists():
+        return False
+    alarm_epoch = int(safe_target_ts)
+    if _rtc_uses_local_time(adjtime_path):
+        # Si l'horloge matérielle est réglée en heure locale, décale selon l'offset courant
+        local_offset = int(datetime.now().astimezone().utcoffset().total_seconds())
+        alarm_epoch += local_offset
+    try:
+        target_path.write_text("0\n", encoding="utf-8")
+        target_path.write_text(f"{alarm_epoch}\n", encoding="utf-8")
+        return True
+    except OSError as ex:
+        logger.debug(f"Échec écriture wakealarm sysfs ({target_path}) : {ex}")
+        return False
+
+
+def _suspend_via_sysfs(eff_mode: str, power_state_path: Optional[Path] = None) -> bool:
+    """Déclenche la veille S0ix (freeze) ou S3 (mem) via /sys/power/state (zéro sudo)."""
+    target_path = power_state_path if power_state_path is not None else POWER_STATE_PATH
+    mode_val = "freeze" if eff_mode == "freeze" else "mem"
+    if not target_path.exists():
+        return False
+    try:
+        target_path.write_text(f"{mode_val}\n", encoding="utf-8")
+        return True
+    except OSError as ex:
+        logger.debug(f"Échec écriture power/state ({target_path}) : {ex}")
+        return False
 
 
 def execute_suspend(
@@ -1075,11 +1266,8 @@ def execute_suspend(
     next_run_utc_str: str = ""
 ) -> Tuple[bool, float, bool]:
     """
-    Arme l'alarme matérielle RTC et suspend le système de manière adaptative :
-    - Applique les garde-fous pré-rtcwake (uptime minimal, durée minimale >= 4 min,
-      verrou inter-processus /tmp/themeteo_busy.lock, flush + os.sync()).
-    - Mesure la durée réelle du sommeil via horloge monotone (CLOCK_MONOTONIC / CLOCK_BOOTTIME).
-    - Retourne (resumed, duree_reelle, alert_30s_triggered).
+    Arme l'alarme matérielle RTC et suspend le système sans root ni sudo en mode isolé
+    (via /sys/class/rtc/rtc0/wakealarm + /sys/power/state ou systemctl suspend Polkit).
     """
     uptime_sec = get_system_uptime_seconds()
     if uptime_sec is not None and uptime_sec < MIN_UPTIME_FLOOR_SEC:
@@ -1113,7 +1301,7 @@ def execute_suspend(
     logger.info("=" * 72)
     logger.info("💤 [THEMETEO-RTCWAKE] DÉCLENCHEMENT DE LA MISE EN VEILLE AUTOMATIQUE")
     logger.info(f"🖥️  Profil machine       : {env_mode.upper()}")
-    logger.info(f"⚡ Mode de veille choisi : {sleep_label} (rtcwake -m {eff_mode})")
+    logger.info(f"⚡ Mode de veille choisi : {sleep_label} (mode={eff_mode})")
     logger.info(f"⏰ Heure de réveil RTC   : {wake_dt_local.strftime('%Y-%m-%d %H:%M:%S')} (dans ~{int(safe_target_ts - time.time()) // 60} min)")
     logger.info("=" * 72)
 
@@ -1135,17 +1323,23 @@ def execute_suspend(
     )
 
     if not is_s3 or eff_mode == "freeze":
-        # Mode S0ix (s2idle / freeze) : appel synchrone direct via rtcwake -m freeze
-        # (systemctl suspend n'est jamais appelé car il ne supporte pas le fallback S0ix sans S3)
+        # Mode S0ix (s2idle / freeze) : sysfs natif sans sudo en priorité
         try:
-            logger.info("⏳ Passage en veille S0ix (s2idle) via 'sudo rtcwake -m freeze'...")
+            logger.info("⏳ Passage en veille S0ix (s2idle)...")
             _flush_and_sync_disks()
-            cmd_freeze = ["sudo", "rtcwake", "-m", "freeze", "-t", str(safe_target_ts)]
-            subprocess.run(cmd_freeze, check=True)
+            if _arm_rtc_wakealarm_sysfs(safe_target_ts) and _suspend_via_sysfs("freeze"):
+                logger.info("✓ Veille S0ix déclenchée via sysfs (wakealarm + /sys/power/state).")
+            elif not IS_ISOLATED:
+                subprocess.run(["sudo", "rtcwake", "-m", "freeze", "-t", str(safe_target_ts)], check=True)
+            else:
+                raise RuntimeError(
+                    f"Droits sysfs insuffisants sur {RTC_WAKEALARM_PATH} ou {POWER_STATE_PATH} "
+                    "(vérifiez ExecStartPre=+prepare_rtcwake_sysfs.py)."
+                )
         except Exception as ex:
             t_fin_mono, t_fin_boot = _monotonic_clock()
             duree_err = max(0.0, max(t_fin_mono - t_debut, t_fin_boot - t_debut_boot))
-            logger.error(f"❌ Échec de la mise en veille S0ix ('rtcwake -m freeze') : {ex}")
+            logger.error(f"❌ Échec de la mise en veille S0ix : {ex}")
             _notify_telemetry("sleep_aborted", {"reason": f"s0ix_error: {ex}"}, timeout_sec=3.0)
             return False, duree_err, False
     else:
@@ -1153,35 +1347,49 @@ def execute_suspend(
         if env_mode == "desktop":
             try:
                 _flush_and_sync_disks()
-                cmd_rtc = ["sudo", "rtcwake", "-m", "no", "-t", str(safe_target_ts)]
-                subprocess.run(cmd_rtc, check=True, timeout=5.0)
-                logger.info("✓ Alarme RTC matérielle programmée avec succès via /usr/sbin/rtcwake.")
+                if _arm_rtc_wakealarm_sysfs(safe_target_ts):
+                    logger.info("✓ Alarme RTC matérielle programmée via sysfs.")
+                elif not IS_ISOLATED:
+                    subprocess.run(["sudo", "rtcwake", "-m", "no", "-t", str(safe_target_ts)], check=True, timeout=5.0)
+                    logger.info("✓ Alarme RTC matérielle programmée avec succès via /usr/sbin/rtcwake.")
+                else:
+                    raise RuntimeError(f"Droits sysfs insuffisants sur {RTC_WAKEALARM_PATH}.")
                 time.sleep(0.5)
                 _flush_and_sync_disks()
                 subprocess.run(["systemctl", "suspend"], check=True)
                 used_async_systemctl = True
             except Exception as ex:
-                logger.warning(f"⚠️ 'systemctl suspend' a échoué ({ex}), bascule directe sur 'sudo rtcwake -m mem'...")
+                logger.warning(f"⚠️ 'systemctl suspend' a échoué ({ex}), bascule directe sur veille S3 sysfs...")
                 try:
                     _flush_and_sync_disks()
-                    subprocess.run(["sudo", "rtcwake", "-m", "mem", "-t", str(safe_target_ts)], check=True)
-                    used_async_systemctl = False
+                    if _arm_rtc_wakealarm_sysfs(safe_target_ts) and _suspend_via_sysfs("mem"):
+                        used_async_systemctl = False
+                    elif not IS_ISOLATED:
+                        subprocess.run(["sudo", "rtcwake", "-m", "mem", "-t", str(safe_target_ts)], check=True)
+                        used_async_systemctl = False
+                    else:
+                        raise RuntimeError(f"Droits sysfs insuffisants sur {RTC_WAKEALARM_PATH} ou {POWER_STATE_PATH}.")
                 except Exception as ex2:
                     t_fin_mono, t_fin_boot = _monotonic_clock()
                     duree_err = max(0.0, max(t_fin_mono - t_debut, t_fin_boot - t_debut_boot))
-                    logger.error(f"❌ Échec de 'rtcwake -m mem' : {ex2}")
+                    logger.error(f"❌ Échec de la veille S3 : {ex2}")
                     _notify_telemetry("sleep_aborted", {"reason": f"s3_error: {ex2}"}, timeout_sec=3.0)
                     return False, duree_err, False
         else:
-            # Serveur dédié avec S3 disponible : appel synchrone direct sans dépendre de polkit desktop
+            # Serveur dédié avec S3 disponible : sysfs natif sans sudo
             try:
-                logger.info("⏳ Passage en veille S3 (Serveur) via 'sudo rtcwake -m mem'...")
+                logger.info("⏳ Passage en veille S3 (Serveur)...")
                 _flush_and_sync_disks()
-                subprocess.run(["sudo", "rtcwake", "-m", "mem", "-t", str(safe_target_ts)], check=True)
+                if _arm_rtc_wakealarm_sysfs(safe_target_ts) and _suspend_via_sysfs("mem"):
+                    logger.info("✓ Veille S3 déclenchée via sysfs (wakealarm + /sys/power/state).")
+                elif not IS_ISOLATED:
+                    subprocess.run(["sudo", "rtcwake", "-m", "mem", "-t", str(safe_target_ts)], check=True)
+                else:
+                    raise RuntimeError(f"Droits sysfs insuffisants sur {RTC_WAKEALARM_PATH} ou {POWER_STATE_PATH}.")
             except Exception as ex:
                 t_fin_mono, t_fin_boot = _monotonic_clock()
                 duree_err = max(0.0, max(t_fin_mono - t_debut, t_fin_boot - t_debut_boot))
-                logger.error(f"❌ Échec de la mise en veille S3 ('rtcwake -m mem') : {ex}")
+                logger.error(f"❌ Échec de la mise en veille S3 : {ex}")
                 _notify_telemetry("sleep_aborted", {"reason": f"s3_server_error: {ex}"}, timeout_sec=3.0)
                 return False, duree_err, False
 

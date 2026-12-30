@@ -20,6 +20,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -39,11 +40,29 @@ from command_executor import (  # noqa: E402
     release_command_busy_lock,
 )
 
+
+def _resolve_path_env(env_key: str, isolated_default: Path, legacy_default: Path) -> Path:
+    raw = os.environ.get(env_key, "").strip()
+    if raw:
+        return Path(raw)
+    if os.environ.get("THEMETEO_ISOLATED") == "1" or isolated_default.exists():
+        return isolated_default
+    return legacy_default
+
+
 DIR = Path(__file__).resolve().parent
-CONFIG_PATH = DIR / "telemetry.conf"
+IS_ISOLATED = os.environ.get("THEMETEO_ISOLATED") == "1"
+CONFIG_PATH = _resolve_path_env("THEMETEO_TELEMETRY_CONFIG", Path("/etc/themeteo/telemetry.conf"), DIR / "telemetry.conf")
 CONFIG_EXAMPLE_PATH = DIR / "telemetry.conf.example"
-STATUS_PATH = DIR / "status.json"
-OUTBOX_PATH = DIR / "outbox.json"
+STATUS_PATH = _resolve_path_env("THEMETEO_TELEMETRY_STATUS_PATH", Path("/run/themeteo/telemetry/status.json"), DIR / "status.json")
+OUTBOX_PATH = _resolve_path_env("THEMETEO_TELEMETRY_OUTBOX_PATH", Path("/var/lib/themeteo/telemetry/outbox.json"), DIR / "outbox.json")
+SOCKET_PATH = Path(os.environ.get("THEMETEO_TELEMETRY_SOCKET", "/run/themeteo/telemetry-ipc/events.sock"))
+DEFAULT_TELEMETRY_BUSY_LOCK = (
+    os.environ.get("THEMETEO_TELEMETRY_BUSY_LOCK_PATH", "/run/themeteo/telemetry/busy.lock")
+    if IS_ISOLATED
+    else "/tmp/themeteo_busy.lock"
+)
+_PUSH_LOCK = threading.Lock()
 
 MIN_HEARTBEAT_SEC = 300
 MAX_HEARTBEAT_SEC = 600
@@ -98,13 +117,13 @@ def load_config() -> Dict[str, Any]:
         "http_timeout_sec": 8.0,
         "pre_sleep_timeout_sec": 4.0,
         "net_interface": "eno1",
-        "themeteo_data_dir": str(DIR.parent.parent / "core" / "data"),
-        "rtcwake_status_path": str(DIR.parent / "themeteo-rtcwake" / "status.json"),
-        "frequencyconf_status_path": str(DIR.parent / "frequencyconf" / "status.json"),
-        "busy_lock_path": "/tmp/themeteo_busy.lock",
+        "themeteo_data_dir": "/var/lib/themeteo/core/state" if IS_ISOLATED else str(DIR.parent.parent / "core" / "data"),
+        "rtcwake_status_path": "/run/themeteo/rtcwake/status.json" if IS_ISOLATED else str(DIR.parent / "themeteo-rtcwake" / "status.json"),
+        "frequencyconf_status_path": "/run/themeteo/freq/status.json" if IS_ISOLATED else str(DIR.parent / "frequencyconf" / "status.json"),
+        "busy_lock_path": DEFAULT_TELEMETRY_BUSY_LOCK,
     }
 
-    src_path = CONFIG_PATH if CONFIG_PATH.exists() else CONFIG_EXAMPLE_PATH
+    src_path = CONFIG_PATH if CONFIG_PATH.exists() else (CONFIG_EXAMPLE_PATH if not IS_ISOLATED else CONFIG_PATH)
     if src_path.exists():
         try:
             for raw_line in src_path.read_text(encoding="utf-8").splitlines():
@@ -129,9 +148,15 @@ def load_config() -> Dict[str, Any]:
         except Exception as e:
             logger.warning(f"Erreur lecture configuration {src_path}: {e}")
 
-    env_data_dir = os.environ.get("THEMETEO_DATA_DIR", "").strip()
-    if env_data_dir:
-        cfg["themeteo_data_dir"] = env_data_dir
+    for env_key, cfg_key in (
+        ("THEMETEO_DATA_DIR", "themeteo_data_dir"),
+        ("THEMETEO_RTCWAKE_STATUS_PATH", "rtcwake_status_path"),
+        ("THEMETEO_FREQ_STATUS_PATH", "frequencyconf_status_path"),
+        ("THEMETEO_TELEMETRY_BUSY_LOCK_PATH", "busy_lock_path"),
+    ):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            cfg[cfg_key] = env_val
 
     hb = int(cfg.get("heartbeat_interval_sec", 300))
     cfg["heartbeat_interval_sec"] = max(MIN_HEARTBEAT_SEC, min(MAX_HEARTBEAT_SEC, hb))
@@ -192,7 +217,22 @@ def _get_uptime_seconds() -> Optional[float]:
         return None
 
 
-def _read_busy_lock(lock_path: Path) -> Dict[str, Any]:
+def _configured_external_lock_paths(primary: Path) -> List[Path]:
+    paths: List[Path] = []
+    raw = os.environ.get("THEMETEO_BUSY_LOCK_PATHS", "").strip()
+    if raw:
+        for item in raw.split(":"):
+            p = item.strip()
+            if p:
+                cand = Path(p)
+                if cand not in paths:
+                    paths.append(cand)
+    if primary not in paths:
+        paths.append(primary)
+    return paths
+
+
+def _read_single_busy_lock(lock_path: Path) -> Dict[str, Any]:
     if not lock_path.exists():
         return {"active": False, "pid": None, "stage": None, "age_sec": None}
     try:
@@ -213,6 +253,14 @@ def _read_busy_lock(lock_path: Path) -> Dict[str, Any]:
         }
     except Exception:
         return {"active": False, "pid": None, "stage": None, "age_sec": None}
+
+
+def _read_busy_lock(lock_path: Path) -> Dict[str, Any]:
+    for cand in _configured_external_lock_paths(lock_path):
+        info = _read_single_busy_lock(cand)
+        if info.get("active"):
+            return info
+    return {"active": False, "pid": None, "stage": None, "age_sec": None}
 
 
 def _read_proc_stat_totals() -> Optional[Tuple[int, int]]:
@@ -610,24 +658,27 @@ def _collect_recent_runs(data_dir: Path, limit: int = MAX_RUNS_PER_PUSH) -> List
 def _collect_error_logs(data_dir: Path, limit: int = 20) -> List[Dict[str, Any]]:
     logs: List[Dict[str, Any]] = []
     try:
+        jcmd = ["journalctl"]
+        if not IS_ISOLATED:
+            jcmd.append("--user")
+        jcmd.extend([
+            "-u", "themeteo.service",
+            "-u", "themeteo-rtcwake.service",
+            "-u", "themeteo-telemetry.service",
+        ])
+        if IS_ISOLATED:
+            jcmd.extend([
+                "-u", "cpu-frequency.service",
+                "-u", "themeteo-updater.service",
+            ])
+        jcmd.extend([
+            "-p", "warning",
+            "-n", str(limit),
+            "--no-pager",
+            "-o", "json",
+        ])
         res = subprocess.run(
-            [
-                "journalctl",
-                "--user",
-                "-u",
-                "themeteo.service",
-                "-u",
-                "themeteo-rtcwake.service",
-                "-u",
-                "themeteo-telemetry.service",
-                "-p",
-                "warning",
-                "-n",
-                str(limit),
-                "--no-pager",
-                "-o",
-                "json",
-            ],
+            jcmd,
             capture_output=True,
             text=True,
             timeout=3.0,
@@ -896,43 +947,44 @@ def push_event_detailed(
     """
     Collecte un snapshot, le pousse vers Cloudflare Worker et retourne (ok, raw_msg, parsed_json).
     """
-    cfg = load_config()
-    snapshot = collect_snapshot(cfg=cfg, event_type=event_type, extra=extra, sample_sec=sample_sec)
-    _atomic_write_json(STATUS_PATH, snapshot, mode=0o644)
+    with _PUSH_LOCK:
+        cfg = load_config()
+        snapshot = collect_snapshot(cfg=cfg, event_type=event_type, extra=extra, sample_sec=sample_sec)
+        _atomic_write_json(STATUS_PATH, snapshot, mode=0o640 if IS_ISOLATED else 0o644)
 
-    api_url = cfg["api_url"]
-    token = cfg["ingest_api_token"]
-    if not api_url or not token:
-        return False, "not_configured", {}
+        api_url = cfg["api_url"]
+        token = cfg["ingest_api_token"]
+        if not api_url or not token:
+            return False, "not_configured", {}
 
-    ingest_url = f"{api_url}/api/ingest"
-    eff_timeout = timeout_sec if timeout_sec is not None else (
-        cfg["pre_sleep_timeout_sec"] if event_type == "pre_sleep" else cfg["http_timeout_sec"]
-    )
+        ingest_url = f"{api_url}/api/ingest"
+        eff_timeout = timeout_sec if timeout_sec is not None else (
+            cfg["pre_sleep_timeout_sec"] if event_type == "pre_sleep" else cfg["http_timeout_sec"]
+        )
 
-    outbox = _load_outbox()
-    if outbox:
-        batch = outbox + [snapshot]
-        ok, msg = _post_json(ingest_url, token, {"batch": batch}, eff_timeout)
-        if ok:
-            _save_outbox([])
-            try:
-                return True, msg, json.loads(msg) if msg else {}
-            except Exception:
-                return True, msg, {}
-    else:
-        ok, msg = _post_json(ingest_url, token, snapshot, eff_timeout)
-        if ok:
-            try:
-                return True, msg, json.loads(msg) if msg else {}
-            except Exception:
-                return True, msg, {}
+        outbox = _load_outbox()
+        if outbox:
+            batch = outbox + [snapshot]
+            ok, msg = _post_json(ingest_url, token, {"batch": batch}, eff_timeout)
+            if ok:
+                _save_outbox([])
+                try:
+                    return True, msg, json.loads(msg) if msg else {}
+                except Exception:
+                    return True, msg, {}
+        else:
+            ok, msg = _post_json(ingest_url, token, snapshot, eff_timeout)
+            if ok:
+                try:
+                    return True, msg, json.loads(msg) if msg else {}
+                except Exception:
+                    return True, msg, {}
 
-    if event_type in ("pre_sleep", "post_wake", "sleep_aborted", "boot"):
-        outbox.append(snapshot)
-        _save_outbox(outbox)
+        if event_type in ("pre_sleep", "post_wake", "sleep_aborted", "boot"):
+            outbox.append(snapshot)
+            _save_outbox(outbox)
 
-    return False, msg, {}
+        return False, msg, {}
 
 
 def push_event(
@@ -1065,6 +1117,111 @@ def _clock_boottime() -> float:
         return time.monotonic()
 
 
+_ALLOWED_IPC_EVENTS = {
+    "pre_sleep",
+    "post_wake",
+    "sleep_aborted",
+    "manual",
+    "boot",
+    "heartbeat",
+    "command_done",
+}
+
+
+def _handle_ipc_client(conn: socket.socket) -> None:
+    try:
+        conn.settimeout(5.0)
+        chunks = []
+        while True:
+            buf = conn.recv(8192)
+            if not buf:
+                break
+            chunks.append(buf)
+            if b"\n" in buf or sum(len(c) for c in chunks) > 32768:
+                break
+        raw = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+        if not raw:
+            return
+        req = json.loads(raw)
+        if not isinstance(req, dict):
+            conn.sendall(b'{"ok":false,"error":"invalid_payload"}\n')
+            return
+        cmd = str(req.get("cmd") or "")
+        if cmd == "status":
+            snap = _read_json_safe(STATUS_PATH)
+            if snap is None:
+                snap = collect_snapshot(event_type="ipc_status", sample_sec=0.1)
+            conn.sendall((json.dumps({"ok": True, "snapshot": snap}, ensure_ascii=False) + "\n").encode("utf-8"))
+        elif cmd == "push_event":
+            ev = str(req.get("event_type") or "manual")
+            if ev not in _ALLOWED_IPC_EVENTS:
+                conn.sendall(b'{"ok":false,"error":"invalid_event_type"}\n')
+                return
+            extra = req.get("extra") if isinstance(req.get("extra"), dict) else {}
+            tout = req.get("timeout_sec")
+            eff_tout = float(tout) if isinstance(tout, (int, float)) else None
+            ok, msg, _ = push_event_detailed(
+                event_type=ev,
+                extra=extra,
+                timeout_sec=eff_tout,
+                sample_sec=0.15,
+            )
+            conn.sendall((json.dumps({"ok": bool(ok), "msg": msg[:500]}, ensure_ascii=False) + "\n").encode("utf-8"))
+        else:
+            conn.sendall(b'{"ok":false,"error":"unknown_command"}\n')
+    except Exception as exc:
+        try:
+            conn.sendall((json.dumps({"ok": False, "error": str(exc)[:200]}) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _start_ipc_server(sock_path: Path, stop_event: threading.Event) -> Optional[threading.Thread]:
+    """Démarre le serveur Unix socket local (0660) pour rtcwake et themeteo-telemetry CLI."""
+    try:
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        if sock_path.exists():
+            sock_path.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o660)
+        srv.listen(8)
+        srv.settimeout(0.5)
+    except OSError as exc:
+        logger.warning(f"⚠️ Impossible de créer le socket IPC {sock_path} : {exc}")
+        return None
+
+    def _serve() -> None:
+        try:
+            while not stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                t = threading.Thread(target=_handle_ipc_client, args=(conn,), daemon=True)
+                t.start()
+        finally:
+            try:
+                srv.close()
+            except OSError:
+                pass
+            try:
+                sock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=_serve, name="telemetry-ipc", daemon=True)
+    thread.start()
+    return thread
+
+
 def run_daemon() -> None:
     try:
         os.nice(19)
@@ -1077,14 +1234,18 @@ def run_daemon() -> None:
     logger.info(f"🆔 Serveur           : {cfg['server_id']}")
     logger.info(f"⏱️  Cadence éveillée  : {cfg['heartbeat_interval_sec']}s (min 300s / max 600s)")
     logger.info(f"🌐 Endpoint Worker   : {cfg['api_url'] or '(non configuré — mode local status.json)'}")
+    logger.info(f"🔌 Socket IPC        : {SOCKET_PATH}")
     logger.info("==============================================================================")
 
     running = True
+    stop_event = threading.Event()
+    ipc_thread = _start_ipc_server(SOCKET_PATH, stop_event)
 
     def _sig_handler(sig, _frame):
         nonlocal running
         logger.info(f"🛑 Signal {sig} reçu, arrêt du démon telemetry.")
         running = False
+        stop_event.set()
 
     signal.signal(signal.SIGINT, _sig_handler)
     signal.signal(signal.SIGTERM, _sig_handler)
@@ -1125,15 +1286,19 @@ def run_daemon() -> None:
             if ok_done:
                 last_push_wall = time.time()
         if restart_self:
-            logger.info("🔄 Code telemetry mis à jour : redémarrage différé du service dans 1s...")
-            subprocess.Popen(
-                ["sh", "-c", "sleep 1 && systemctl --user restart themeteo-telemetry.service"],
-                start_new_session=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            if IS_ISOLATED:
+                logger.info("🔄 Code telemetry mis à jour : arrêt propre (systemd Restart=always relancera le service).")
+            else:
+                logger.info("🔄 Code telemetry mis à jour : redémarrage différé du service dans 1s...")
+                subprocess.Popen(
+                    ["sh", "-c", "sleep 1 && systemctl --user restart themeteo-telemetry.service"],
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
             running = False
+            stop_event.set()
 
     if pending_cmd:
         _handle_command_if_any(pending_cmd)
@@ -1224,6 +1389,10 @@ def run_daemon() -> None:
         except Exception as loop_ex:
             logger.error(f"⚠️ Erreur inattendue dans la boucle telemetry : {loop_ex}")
             _interruptible_sleep(5.0)
+
+    stop_event.set()
+    if ipc_thread is not None:
+        ipc_thread.join(timeout=1.5)
 
 
 if __name__ == "__main__":

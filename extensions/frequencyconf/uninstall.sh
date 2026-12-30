@@ -42,15 +42,17 @@ if [ -L "/usr/local/bin/frequencyconf" ] || [ -f "/usr/local/bin/frequencyconf" 
     echo "✓ CLI frequencyconf supprimé."
 fi
 
-# 4. Nettoyage des fichiers d'état temporaires
-if [ -f "$DIR/status.json" ]; then
-    sudo rm -f "$DIR/status.json" 2>/dev/null || true
-    echo "✓ Fichier d'état status.json nettoyé."
-fi
-if [ -f "$DIR/override.json" ]; then
-    sudo rm -f "$DIR/override.json" 2>/dev/null || true
-    echo "✓ Fichier override.json nettoyé."
-fi
+# 4. Nettoyage des fichiers d'état temporaires (isolé + legacy)
+for f in \
+    "$DIR/status.json" \
+    "$DIR/override.json" \
+    "/run/themeteo/freq/status.json" \
+    "/run/themeteo/freq-override/override.json"; do
+    if [ -f "$f" ]; then
+        sudo rm -f "$f" 2>/dev/null || true
+        echo "✓ Fichier nettoyé : $f"
+    fi
+done
 
 echo "=============================================================================="
 echo "✅ DÉSINSTALLATION DE FREQUENCYCONF TERMINÉE AVEC SUCCÈS !"

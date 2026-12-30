@@ -22,10 +22,30 @@ from pathlib import Path
 from datetime import datetime, time as dtime
 from typing import List, Tuple, Optional, Dict, Any
 
+def _resolve_path_env(env_key: str, isolated_default: Path, legacy_default: Path) -> Path:
+    raw = os.environ.get(env_key, "").strip()
+    if raw:
+        return Path(raw)
+    if os.environ.get("THEMETEO_ISOLATED") == "1" or isolated_default.exists():
+        return isolated_default
+    return legacy_default
+
+
 DIR = Path(__file__).resolve().parent
-CONFIG_PATH = DIR / "freq.conf"
-OVERRIDE_PATH = DIR / "override.json"
-STATUS_PATH = DIR / "status.json"
+CONFIG_PATH = _resolve_path_env("THEMETEO_FREQ_CONFIG", Path("/etc/themeteo/freq.conf"), DIR / "freq.conf")
+OVERRIDE_PATH = _resolve_path_env(
+    "THEMETEO_FREQ_OVERRIDE_PATH", Path("/run/themeteo/freq-override/override.json"), DIR / "override.json"
+)
+STATUS_PATH = _resolve_path_env(
+    "THEMETEO_FREQ_STATUS_PATH", Path("/run/themeteo/freq/status.json"), DIR / "status.json"
+)
+RTCWAKE_STATUS_PATH = _resolve_path_env(
+    "THEMETEO_RTCWAKE_STATUS_PATH",
+    Path("/run/themeteo/rtcwake/status.json"),
+    DIR.parent / "themeteo-rtcwake" / "status.json",
+)
+DESKTOP_IDLE_PATH = Path(os.environ.get("THEMETEO_DESKTOP_IDLE_PATH", "/run/themeteo/desktop/idle.json"))
+IS_ISOLATED = os.environ.get("THEMETEO_ISOLATED") == "1"
 
 SYSFS_CPU_FREQ_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_max_freq"
 SYSFS_CPU_INFO_MAX_PATTERN = "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq"
@@ -462,46 +482,57 @@ def set_acpi_platform_profile(profile: str) -> bool:
         return False
 
 
+def _read_desktop_idle_file(path: Path = DESKTOP_IDLE_PATH, max_age_sec: float = 20.0) -> Optional[float]:
+    """Lit le temps d'inactivité Mutter publié par desktop_idle_bridge.py si récent."""
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        ts = float(data.get("ts", 0.0))
+        if abs(time.time() - ts) > max_age_sec:
+            return None
+        return max(0.0, float(data["idle_seconds"]))
+    except Exception:
+        return None
+
+
 def get_user_idle_seconds(daemon_start_ts: float = 0.0) -> float:
     """
     Mesure adaptative de l'inactivité utilisateur (Desktop GNOME Wayland/X11 & Serveur Dédié SSH/Headless) :
-    1. Tente l'interrogation directe via Mutter D-Bus (Desktop GNOME).
-    2. Inspecte directement les terminaux interactifs /dev/pts/[0-9]* (st_atime clavier sur UID >= 1000) et loginctl.
-    3. Consulte également le status.json de themeteo-rtcwake.
-    4. Si serveur headless sans aucune session ouverte : renvoie le temps écoulé depuis le démarrage.
+    1. Lit /run/themeteo/desktop/idle.json (publié par le pont utilisateur sans privilège).
+    2. En mode legacy root uniquement, tente l'interrogation directe via Mutter D-Bus.
+    3. Inspecte les terminaux interactifs /dev/pts/[0-9]* et loginctl.
+    4. Consulte également le status.json de themeteo-rtcwake.
+    5. Si serveur headless sans aucune session ouverte : renvoie le temps écoulé depuis le démarrage.
     """
-    mutter_idle: Optional[float] = None
+    mutter_idle: Optional[float] = _read_desktop_idle_file()
 
-    # 1. Interrogation directe D-Bus (Mutter IdleMonitor sur Desktop GNOME)
-    try:
-        bus_paths = sorted(glob.glob("/run/user/[0-9]*/bus"), key=lambda p: 0 if "1000" in p else 1)
-        for b_path in bus_paths:
-            uid_str = Path(b_path).parent.name
-            if not uid_str.isdigit() or uid_str == "0":
-                continue
-            uid = int(uid_str)
-            env = os.environ.copy()
-            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={b_path}"
-            env["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
+    # 1. Interrogation directe D-Bus uniquement en mode legacy root non isolé
+    if mutter_idle is None and os.geteuid() == 0 and not IS_ISOLATED:
+        try:
+            bus_paths = sorted(glob.glob("/run/user/[0-9]*/bus"), key=lambda p: 0 if "1000" in p else 1)
+            for b_path in bus_paths:
+                uid_str = Path(b_path).parent.name
+                if not uid_str.isdigit() or uid_str == "0":
+                    continue
+                uid = int(uid_str)
+                env = os.environ.copy()
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={b_path}"
+                env["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
 
-            kwargs = {}
-            if os.geteuid() == 0:
-                kwargs["user"] = uid
-                kwargs["group"] = uid
+                res = subprocess.run([
+                    "gdbus", "call", "--session",
+                    "--dest", "org.gnome.Mutter.IdleMonitor",
+                    "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
+                    "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime"
+                ], capture_output=True, text=True, timeout=1.5, env=env, user=uid, group=uid)
 
-            res = subprocess.run([
-                "gdbus", "call", "--session",
-                "--dest", "org.gnome.Mutter.IdleMonitor",
-                "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
-                "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime"
-            ], capture_output=True, text=True, timeout=1.5, env=env, **kwargs)
-
-            if res.returncode == 0 and "uint64" in res.stdout:
-                ms_val = int(res.stdout.split("uint64")[1].replace(")", "").replace(",", "").strip())
-                mutter_idle = ms_val / 1000.0
-                break
-    except Exception:
-        pass
+                if res.returncode == 0 and "uint64" in res.stdout:
+                    ms_val = int(res.stdout.split("uint64")[1].replace(")", "").replace(",", "").strip())
+                    mutter_idle = ms_val / 1000.0
+                    break
+        except Exception:
+            pass
 
     # 2. Inspection directe des sessions terminales /dev/pts/[0-9]* et loginctl
     now_ts = time.time()
@@ -567,9 +598,8 @@ def get_user_idle_seconds(daemon_start_ts: float = 0.0) -> float:
 
     # 3. Fallback sur status.json de themeteo-rtcwake si une session humaine y est signalée
     try:
-        rtcwake_status = DIR.parent / "themeteo-rtcwake" / "status.json"
-        if rtcwake_status.exists():
-            with open(rtcwake_status, "r", encoding="utf-8") as f:
+        if RTCWAKE_STATUS_PATH.exists():
+            with open(RTCWAKE_STATUS_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
             ts = data.get("last_updated_ts")
             if ts and abs(now_ts - ts) < 90 and data.get("human_presence_detected"):
@@ -887,21 +917,39 @@ def write_status_file(
             "last_updated_ts": time.time()
         }
         tmp_status = STATUS_PATH.with_suffix(".tmp")
+        STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(tmp_status, "w", encoding="utf-8") as f:
             json.dump(status_data, f, indent=2)
         tmp_status.replace(STATUS_PATH)
         try:
-            os.chmod(STATUS_PATH, 0o666)
+            os.chmod(STATUS_PATH, 0o640 if IS_ISOLATED else 0o644)
         except Exception:
             pass
     except Exception:
         pass
 
 
+def has_writable_cpu_control() -> bool:
+    """Vérifie si au moins une interface matérielle CPU/RAPL/ACPI est accessible en écriture."""
+    candidates: List[str] = (
+        glob.glob(SYSFS_CPU_FREQ_PATTERN)
+        + glob.glob(SYSFS_EPP_PATTERN)
+        + glob.glob(SYSFS_CPB_PATTERN)
+        + glob.glob("/sys/class/hwmon/hwmon*/power1_cap")
+    )
+    for p in (PL1_PATH, PL2_PATH, SYSFS_GLOBAL_BOOST_PATH, SYSFS_INTEL_NO_TURBO_PATH, SYSFS_PLATFORM_PROFILE_PATH):
+        candidates.append(str(p))
+    return any(os.path.exists(p) and os.access(p, os.W_OK) for p in candidates)
+
+
 def run_daemon():
-    if os.geteuid() != 0:
-        logger.error("Ce script nécessite les privilèges ROOT pour piloter la puissance/fréquence CPU...")
-        print("Erreur : Lancez ce daemon en root.", file=sys.stderr)
+    if os.geteuid() != 0 and not has_writable_cpu_control():
+        logger.error(
+            "Aucune interface sysfs CPUFreq/RAPL accessible en écriture. "
+            "Vérifiez que l'utilisateur fait partie du groupe 'themeteo-power' et que "
+            "prepare_cpu_power_sysfs.py a été exécuté (ExecStartPre=+)."
+        )
+        print("Erreur : droits d'écriture sysfs CPU/RAPL manquants.", file=sys.stderr)
         sys.exit(1)
 
     cpu_hw = detect_cpu_hardware()

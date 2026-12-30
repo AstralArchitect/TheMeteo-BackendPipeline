@@ -1,16 +1,47 @@
 [Unit]
-Description=CPU Frequency Governor Daemon (Plages Horaires — TheMeteo Acoustique)
+Description=TheMeteo CPU Frequency Governor Daemon (isolé sans root ni réseau)
 After=multi-user.target
 
 [Service]
 Type=simple
-User=root
-Group=root
-
-# Exécution directe depuis le dossier autonome frequencyconf
-ExecStart=/usr/bin/python3 /home/matth/Documents/TheMeteo/frequencyconf/cpu_freq_daemon.py
+User=themeteo-freq
+Group=themeteo-freq
+SupplementaryGroups=themeteo themeteo-power themeteo-rapl
+UMask=0027
+Environment="PYTHONUNBUFFERED=1"
+Environment="THEMETEO_ISOLATED=1"
+Environment="THEMETEO_FREQ_CONFIG=/etc/themeteo/freq.conf"
+Environment="THEMETEO_FREQ_STATUS_PATH=/run/themeteo/freq/status.json"
+Environment="THEMETEO_FREQ_OVERRIDE_PATH=/run/themeteo/freq-override/override.json"
+Environment="THEMETEO_RTCWAKE_STATUS_PATH=/run/themeteo/rtcwake/status.json"
+Environment="THEMETEO_DESKTOP_IDLE_PATH=/run/themeteo/desktop/idle.json"
+ExecStartPre=+/usr/bin/python3 /usr/local/lib/themeteo/helpers/prepare_cpu_power_sysfs.py
+ExecStart=/usr/bin/python3 /usr/local/lib/themeteo/extensions/frequencyconf/cpu_freq_daemon.py
 Restart=always
 RestartSec=10
+
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=no
+ReadOnlyPaths=/sys
+ReadWritePaths=/run/themeteo/freq /run/themeteo/freq-override -/sys/devices/system/cpu -/sys/class/powercap/intel-rapl:0 -/sys/firmware/acpi/platform_profile -/sys/class/hwmon
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

@@ -26,7 +26,21 @@ REMOTE_CONTROL_VERSION = 1
 
 DIR = Path(__file__).resolve().parent
 REPO_DIR = DIR.parent.parent
-EXECUTED_COMMANDS_PATH = DIR / "executed_commands.json"
+IS_ISOLATED = os.environ.get("THEMETEO_ISOLATED") == "1"
+EXECUTED_COMMANDS_PATH = Path(
+    os.environ.get(
+        "THEMETEO_TELEMETRY_EXECUTED_PATH",
+        "/var/lib/themeteo/telemetry/executed_commands.json" if IS_ISOLATED else str(DIR / "executed_commands.json"),
+    )
+)
+GIT_INFO_PATH = Path(os.environ.get("THEMETEO_GIT_INFO_PATH", "/var/lib/themeteo/updater/git_info.json"))
+UPDATE_REQUEST_PATH = Path(
+    os.environ.get("THEMETEO_UPDATE_REQUEST_PATH", "/run/themeteo/telemetry/update-request.json")
+)
+UPDATE_RESULT_PATH = Path(
+    os.environ.get("THEMETEO_UPDATE_RESULT_PATH", "/run/themeteo/updater/result.json")
+)
+POLKIT_RULES_PATH = Path("/etc/polkit-1/rules.d/50-themeteo.rules")
 
 GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
@@ -70,8 +84,17 @@ def _run_cmd(
         return 127, "", str(e)
 
 
-def collect_git_info(repo_dir: Path = REPO_DIR) -> Dict[str, Any]:
-    """Collecte l'état Git réel et les 12 derniers commits du dépôt."""
+def collect_git_info(repo_dir: Path = REPO_DIR, git_info_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Lit git_info.json (mode isolé, zéro appel git) ou interroge le dépôt Git (mode legacy)."""
+    info_file = git_info_path if git_info_path is not None else GIT_INFO_PATH
+    if info_file.is_file():
+        try:
+            loaded = json.loads(info_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and "available" in loaded:
+                return loaded
+        except Exception:
+            pass
+
     info: Dict[str, Any] = {
         "available": False,
         "head_sha": None,
@@ -84,7 +107,7 @@ def collect_git_info(repo_dir: Path = REPO_DIR) -> Dict[str, Any]:
         "head_committed_utc": None,
         "recent_commits": [],
     }
-    if not (repo_dir / ".git").exists():
+    if IS_ISOLATED or not (repo_dir / ".git").exists():
         return info
 
     env = _non_interactive_git_env()
@@ -147,7 +170,9 @@ def collect_git_info(repo_dir: Path = REPO_DIR) -> Dict[str, Any]:
 
 
 def check_reboot_capability() -> bool:
-    """Vérifie sans bloquer si `sudo -n` autorise le reboot."""
+    """Vérifie sans bloquer si le reboot est autorisé via Polkit (isolé) ou sudoers (legacy)."""
+    if IS_ISOLATED:
+        return POLKIT_RULES_PATH.is_file()
     rc, out, _ = _run_cmd(["sudo", "-n", "-l"], timeout=2.0)
     if rc == 0 and ("reboot" in out or "ALL" in out):
         return True
@@ -196,10 +221,11 @@ def acquire_command_busy_lock(lock_path: Path, stage: str = "remote_command") ->
     payload = json.dumps({"pid": pid, "stage": stage, "ts": time.time()})
     tmp_path = lock_path.parent / f".themeteo_busy.lock.tmp.{pid}"
     try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path.write_text(f"{pid}\n{payload}\n", encoding="utf-8")
         tmp_path.replace(lock_path)
         try:
-            os.chmod(lock_path, 0o664)
+            os.chmod(lock_path, 0o640 if IS_ISOLATED else 0o664)
         except Exception:
             pass
         return True
@@ -295,12 +321,17 @@ def _record_executed_command(cmd_id: str, store_path: Path = EXECUTED_COMMANDS_P
     if cmd_id not in items:
         items.append(cmd_id)
     items = items[-100:]
+    store_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = store_path.with_name(f".{store_path.name}.tmp.{os.getpid()}")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(items, f, indent=2)
         f.flush()
         os.fsync(f.fileno())
     tmp.replace(store_path)
+    try:
+        os.chmod(store_path, 0o600)
+    except OSError:
+        pass
     try:
         os.sync()
     except Exception:
@@ -334,6 +365,7 @@ def execute_reboot(
 ) -> Tuple[bool, str]:
     """
     Exécute un REBOOT avec triple verrou anti-boucle infinie.
+    En mode isolé, utilise exclusivement `systemctl reboot` (Polkit, zéro sudo).
     """
     ack = ack_fn or ack_command
     cmd_id = str(cmd["cmd_id"])
@@ -366,7 +398,7 @@ def execute_reboot(
         reason = "Commande annulée ou expirée." if (code == 409 or data.get("cancelled")) else f"Claim D1 échoué ({code})"
         return False, reason
 
-    if force and reboot_runner is None:
+    if force and reboot_runner is None and not IS_ISOLATED:
         _run_cmd(["systemctl", "--user", "stop", "themeteo.service"], timeout=8.0)
 
     _record_executed_command(cmd_id, executed_store_path)
@@ -379,19 +411,24 @@ def execute_reboot(
         ack(api_url, token, server_id, cmd_id, "FAILED", result_message=f"Échec reboot : {err}")
         return False, err
 
+    reboot_candidates = (
+        (["systemctl", "reboot"],)
+        if IS_ISOLATED
+        else (
+            ["sudo", "-n", "/usr/bin/systemctl", "reboot"],
+            ["sudo", "-n", "/usr/sbin/reboot"],
+            ["systemctl", "reboot"],
+        )
+    )
     last_err = ""
-    for reboot_cmd in (
-        ["sudo", "-n", "/usr/bin/systemctl", "reboot"],
-        ["sudo", "-n", "/usr/sbin/reboot"],
-        ["systemctl", "reboot"],
-    ):
+    for reboot_cmd in reboot_candidates:
         rc, out, err = _run_cmd(reboot_cmd, timeout=10.0)
         if rc == 0:
             return True, f"Reboot déclenché via {' '.join(reboot_cmd)}"
         last_err = (err or out).strip()
 
     _remove_executed_command(cmd_id, executed_store_path)
-    fail_msg = f"Impossible de redémarrer (sudoers/permissions ?) : {last_err}"
+    fail_msg = f"Impossible de redémarrer (Polkit/permissions ?) : {last_err}"
     ack(api_url, token, server_id, cmd_id, "FAILED", result_message=fail_msg)
     return False, fail_msg
 
@@ -641,6 +678,125 @@ def _snapshot_telemetry_hashes(repo_dir: Path) -> Dict[str, bytes]:
     return out
 
 
+def _execute_git_action_isolated(
+    cmd: Dict[str, Any],
+    cfg: Dict[str, Any],
+    ack_fn: Optional[Callable[..., Tuple[bool, int, Dict[str, Any]]]] = None,
+    service_runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+    request_path: Path = UPDATE_REQUEST_PATH,
+    result_path: Path = UPDATE_RESULT_PATH,
+    poll_interval_sec: float = 2.0,
+    max_wait_sec: float = 1800.0,
+) -> Tuple[bool, bool, str]:
+    """Délègue GIT_PULL / GIT_ROLLBACK au service oneshot découplé `themeteo-updater.service`."""
+    ack = ack_fn or ack_command
+    cmd_id = str(cmd["cmd_id"])
+    action = str(cmd["action"]).upper()
+    target_ref = str(cmd.get("target_ref") or "").strip()
+    server_id = cfg["server_id"]
+    api_url = cfg["api_url"]
+    token = cfg["ingest_api_token"]
+
+    if action == "GIT_ROLLBACK" and not GIT_SHA_RE.match(target_ref):
+        msg = f"SHA de rollback invalide : {target_ref!r}"
+        ack(api_url, token, server_id, cmd_id, "FAILED", result_message=msg)
+        return False, False, msg
+
+    ok_claim, code, data = ack(
+        api_url,
+        token,
+        server_id,
+        cmd_id,
+        "EXECUTING",
+        result_message=f"Transmission de {action} à themeteo-updater.service...",
+    )
+    if not ok_claim:
+        reason = "Commande annulée ou expirée." if (code == 409 or data.get("cancelled")) else f"Claim D1 échoué ({code})"
+        return False, False, reason
+
+    def _srun(c: List[str]) -> Tuple[int, str, str]:
+        if service_runner is not None:
+            return service_runner(c)
+        return _run_cmd(c, timeout=15.0)
+
+    # Écriture de la requête minimale validée (aucun paramètre arbitraire transmis)
+    req_payload = {
+        "cmd_id": cmd_id,
+        "action": action,
+        "target_ref": target_ref if action == "GIT_ROLLBACK" else "",
+        "requested_ts": int(time.time()),
+    }
+    try:
+        request_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = request_path.with_name(f".{request_path.name}.tmp.{os.getpid()}")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(req_payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+        tmp.replace(request_path)
+        try:
+            os.chmod(request_path, 0o640)
+        except OSError:
+            pass
+    except OSError as exc:
+        msg = f"Impossible d'écrire la requête updater ({request_path}) : {exc}"
+        ack(api_url, token, server_id, cmd_id, "FAILED", result_message=msg)
+        return False, False, msg
+
+    rc_start, out_start, err_start = _srun(["systemctl", "start", "--no-block", "themeteo-updater.service"])
+    if rc_start != 0:
+        msg = f"Impossible de démarrer themeteo-updater.service (Polkit ?) : {(err_start or out_start).strip()}"
+        ack(api_url, token, server_id, cmd_id, "FAILED", result_message=msg)
+        return False, False, msg
+
+    deadline = time.monotonic() + max_wait_sec
+    saw_inactive_once = False
+    while time.monotonic() < deadline:
+        if result_path.is_file():
+            try:
+                res_data = json.loads(result_path.read_text(encoding="utf-8"))
+            except Exception:
+                res_data = {}
+            if isinstance(res_data, dict) and str(res_data.get("cmd_id")) == cmd_id:
+                status = str(res_data.get("status") or "FAILED").upper()
+                if status not in ("SUCCEEDED", "FAILED"):
+                    status = "FAILED"
+                msg = str(res_data.get("message") or status)
+                out_log = res_data.get("output_log")
+                old_c = res_data.get("old_commit")
+                new_c = res_data.get("new_commit")
+                tel_upd = bool(res_data.get("telemetry_updated", False))
+                ack(
+                    api_url,
+                    token,
+                    server_id,
+                    cmd_id,
+                    status,
+                    result_message=msg,
+                    output_log=out_log,
+                    old_commit=old_c,
+                    new_commit=new_c,
+                )
+                return status == "SUCCEEDED", tel_upd, msg
+
+        rc_act, out_act, _ = _srun(["systemctl", "is-active", "themeteo-updater.service"])
+        state = (out_act or "").strip()
+        if rc_act != 0 and state in ("inactive", "failed", "dead", ""):
+            if saw_inactive_once:
+                msg = f"themeteo-updater.service s'est arrêté sans produire de résultat (état={state or 'unknown'})."
+                ack(api_url, token, server_id, cmd_id, "FAILED", result_message=msg)
+                return False, False, msg
+            saw_inactive_once = True
+        else:
+            saw_inactive_once = False
+
+        if poll_interval_sec > 0:
+            time.sleep(poll_interval_sec)
+
+    msg = f"Timeout ({int(max_wait_sec)}s) en attente du résultat de themeteo-updater.service."
+    ack(api_url, token, server_id, cmd_id, "FAILED", result_message=msg)
+    return False, False, msg
+
+
 def execute_git_action(
     cmd: Dict[str, Any],
     cfg: Dict[str, Any],
@@ -651,9 +807,19 @@ def execute_git_action(
     healthcheck_wait_sec: float = 3.5,
 ) -> Tuple[bool, bool, str]:
     """
-    Exécute GIT_PULL ou GIT_ROLLBACK en transaction atomique 6 étapes.
+    Exécute GIT_PULL ou GIT_ROLLBACK :
+    - En mode isolé : délègue au service découplé `themeteo-updater.service` (zéro git/make/write code).
+    - En mode legacy : transaction Git atomique 6 étapes directe.
     Retourne (success, should_restart_telemetry_self, message).
     """
+    if IS_ISOLATED:
+        return _execute_git_action_isolated(
+            cmd=cmd,
+            cfg=cfg,
+            ack_fn=ack_fn,
+            service_runner=service_runner,
+        )
+
     ack = ack_fn or ack_command
     cmd_id = str(cmd["cmd_id"])
     action = str(cmd["action"])
