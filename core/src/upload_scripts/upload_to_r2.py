@@ -461,6 +461,21 @@ def run_r2_upload(
                 "bin_key": "arome_short_term.bin",
                 "json_key": "arome_short_term_metadata.json"
             })
+        ram_arome_alt_bin = ram_base / "arome_alt.bin"
+        ram_arome_alt_json = ram_base / "arome_alt_metadata.json"
+        disk_arome_alt_bin = data_dir / "arome_alt.bin"
+        disk_arome_alt_json = data_dir / "arome_alt_metadata.json"
+        arome_alt_bin = ram_arome_alt_bin if ram_arome_alt_bin.exists() else disk_arome_alt_bin
+        arome_alt_json = ram_arome_alt_json if ram_arome_alt_json.exists() else disk_arome_alt_json
+        if (only_products and "arome_alt" in only_products) or (only_products is None and arome_alt_bin.exists()):
+            products.append({
+                "name": "arome_alt",
+                "tag": "AROME Altitude (LOW 0.025° + HIGH 0.1°, Émagramme + Aero)",
+                "bin": arome_alt_bin,
+                "json": arome_alt_json,
+                "bin_key": "arome_alt.bin",
+                "json_key": "arome_alt_metadata.json"
+            })
         if (only_products and "arpege_short_term" in only_products) or (only_products is None and arpege_bin.exists()):
             products.append({
                 "name": "arpege_short_term",

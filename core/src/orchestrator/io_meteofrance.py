@@ -191,3 +191,94 @@ def download_arpege(
 
     print(f"✓ [ARPEGE 0.1°] Téléchargement terminé en {time.time() - t0:.1f}s ({target_run})", flush=True)
     return ArpegeDownloadResult(skipped=False, target_run=target_run, raw_dir=raw_dir)
+
+
+@dataclass
+class AromeAltBuildResult:
+    skipped: bool = False
+    skip_reason: str = ""
+    target_run: Optional[str] = None
+    target_bin: Optional[Path] = None
+    target_meta: Optional[Path] = None
+    use_disk_bin: bool = False
+
+
+def stream_download_and_build_arome_alt(
+    cfg: PipelineConfig,
+    state: StateStore,
+    stop_event: threading.Event,
+    logger: Optional[logging.Logger] = None,
+) -> AromeAltBuildResult:
+    """
+    Sonde le dernier run AROME 0.025° complet (SP2/HP1/HP2/IP1/IP2/IP4), vérifie s'il est
+    plus récent que l'état local, puis streame directement vers arome_alt.bin (RAM tmpfs si
+    >= 6 Go libres, sinon repli disque data/.tmp_arome_alt/).
+    """
+    from src.AROME_ALT.create_arome_alt import build_final_arome_alt_bin
+    from src.download_scripts.download_arome_alt import detect_latest_arome_alt_s3_run
+    from src.orchestrator.memory_guard import can_overlap_arome_download
+    from src.watcher.upstream_checker import is_strictly_newer_run
+
+    if stop_event.is_set():
+        return AromeAltBuildResult(skipped=True, skip_reason="Arrêt demandé.")
+
+    det_run, det_runs_list = detect_latest_arome_alt_s3_run(logger=logger)
+    target_run = det_run
+    requested = cfg.arome_alt_run_time if cfg.arome_alt_run_time is not None else cfg.run_time
+    if requested is not None:
+        t_str = str(requested).lower().strip().rstrip("z")
+        if "t" in t_str:
+            target_run = str(requested).replace(".", ":")
+        elif t_str.isdigit():
+            run_h = int(t_str)
+            matching = [r for r in det_runs_list if f"T{run_h:02d}:" in r]
+            target_run = (
+                matching[-1]
+                if matching
+                else f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}T{run_h:02d}:00:00Z"
+            )
+        else:
+            matching = [r for r in det_runs_list if t_str in r.lower()]
+            target_run = matching[-1] if matching else str(requested)
+
+    latest_local = state.get().get("arome_alt_latest_run")
+    if not cfg.force and latest_local and not is_strictly_newer_run(target_run, latest_local):
+        return AromeAltBuildResult(
+            skipped=True,
+            skip_reason=f"Le run détecté ({target_run}) a DÉJÀ été traité et validé localement ({latest_local}). Skip.",
+        )
+
+    ram_ok, free_gb = can_overlap_arome_download(cfg.ram_dir, required_gb=6.0)
+    if ram_ok:
+        target_bin = cfg.ram_bin_arome_alt
+        target_meta = cfg.ram_meta_arome_alt
+        use_disk = False
+    else:
+        tmp_dir = cfg.output_dir / ".tmp_arome_alt"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        target_bin = tmp_dir / "arome_alt.bin"
+        target_meta = tmp_dir / "arome_alt_metadata.json"
+        use_disk = True
+        print(
+            f"💾 [AROME_ALT] tmpfs libre={free_gb:.1f} Go (< 6.0 Go) : streaming vers disque ({target_bin}).",
+            flush=True,
+        )
+
+    res = build_final_arome_alt_bin(
+        output_bin=target_bin,
+        output_meta=target_meta,
+        target_run=target_run,
+        threads=min(max(1, cfg.threads), 6),
+        stop_event=stop_event,
+        logger=logger,
+    )
+    runtime = res.get("runtime") or target_run
+    state.record_parsed_run("arome_alt", runtime)
+    return AromeAltBuildResult(
+        skipped=False,
+        target_run=runtime,
+        target_bin=target_bin,
+        target_meta=target_meta,
+        use_disk_bin=use_disk,
+    )
+

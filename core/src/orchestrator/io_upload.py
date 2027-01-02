@@ -135,6 +135,37 @@ def upload_arome(cfg: PipelineConfig, state: StateStore, runtime: Optional[str])
     )
 
 
+def upload_arome_alt(
+    cfg: PipelineConfig,
+    state: StateStore,
+    runtime: Optional[str],
+    bin_path: Optional[Path] = None,
+    meta_path: Optional[Path] = None,
+) -> None:
+    target_bin = Path(bin_path) if bin_path is not None else cfg.ram_bin_arome_alt
+    target_meta = Path(meta_path) if meta_path is not None else cfg.ram_meta_arome_alt
+    products = [
+        {
+            "name": "arome_alt",
+            "tag": "AROME Altitude (LOW 0.025° + HIGH 0.1°, Émagramme + Aero)",
+            "bin": target_bin,
+            "json": target_meta,
+            "bin_key": "arome_alt.bin",
+            "json_key": "arome_alt_metadata.json",
+        }
+    ]
+    updates: Dict[str, Any] = {"arome_alt_latest_run": runtime} if runtime else {}
+    _upload_and_finalize(
+        products=products,
+        state_updates=updates,
+        cleanup_paths=[target_bin, target_meta, cfg.output_dir / ".tmp_arome_alt"],
+        cfg=cfg,
+        state=state,
+        error_label="AROME Altitude",
+        only_products=["arome_alt"],
+    )
+
+
 def upload_arpege(cfg: PipelineConfig, state: StateStore, runtime: Optional[str]) -> None:
     products = [
         {

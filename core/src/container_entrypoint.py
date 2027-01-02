@@ -28,7 +28,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-ALL_MODELS: Tuple[str, ...] = ("arpege", "arome", "ifs-short", "ifs-medium", "aifs")
+ALL_MODELS: Tuple[str, ...] = ("arpege", "arome", "arome-alt", "ifs-short", "ifs-medium", "aifs")
 
 MODEL_RUNTIME_SPECS: Dict[str, Dict[str, Tuple[str, ...]]] = {
     "arpege": {
@@ -60,6 +60,20 @@ MODEL_RUNTIME_SPECS: Dict[str, Dict[str, Tuple[str, ...]]] = {
             "src.AROME.parse_arome",
             "src.AROME.create_final_arome",
             "src.download_scripts.download_arome",
+        ),
+    },
+    "arome-alt": {
+        "state_keys": ("arome_alt_latest_run", "arome_alt_parsed_run", "arome_alt_parsed_at_utc"),
+        "rw_artifacts": (),
+        "ro_artifacts": (),
+        "cache_artifacts": (),
+        "default_imports": (
+            "numpy",
+            "requests",
+            "boto3",
+            "google.protobuf",
+            "src.AROME_ALT.create_arome_alt",
+            "src.download_scripts.download_arome_alt",
         ),
     },
     "ifs-short": {
@@ -192,6 +206,7 @@ def build_orchestrator_flags(active_models: Sequence[str]) -> Dict[str, bool]:
     return {
         "no_arpege": "arpege" not in active,
         "no_arome": "arome" not in active,
+        "no_arome_alt": "arome-alt" not in active,
         "no_ifs_0p1": no_ifs_0p1,
         "no_ifs_medium_0p1": no_ifs_medium_0p1,
         "no_aifs": "aifs" not in active,

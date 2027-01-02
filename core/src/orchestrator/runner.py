@@ -66,6 +66,7 @@ class DynamicPipelineOrchestrator:
         source: str = "ecmwf",
         threads: int = 10,
         no_arome: bool = False,
+        no_arome_alt: bool = False,
         no_arpege: bool = False,
         no_ifs: bool = False,
         no_ifs_0p1: bool = False,
@@ -78,6 +79,7 @@ class DynamicPipelineOrchestrator:
         dedicated_server: bool = False,
         keep_bin: bool = False,
         force: bool = False,
+        arome_alt_run_time: Optional[Union[int, str]] = None,
         arpege_run_time: Optional[Union[int, str]] = None,
         ifs_run_time: Optional[Union[int, str]] = None,
         ifs_0p1_run_time: Optional[Union[int, str]] = None,
@@ -89,6 +91,7 @@ class DynamicPipelineOrchestrator:
             source=source,
             threads=threads,
             no_arome=no_arome,
+            no_arome_alt=no_arome_alt,
             no_arpege=no_arpege,
             no_ifs=no_ifs,
             no_ifs_0p1=no_ifs_0p1,
@@ -101,6 +104,7 @@ class DynamicPipelineOrchestrator:
             dedicated_server=dedicated_server,
             keep_bin=keep_bin,
             force=force,
+            arome_alt_run_time=arome_alt_run_time,
             arpege_run_time=arpege_run_time,
             ifs_run_time=ifs_run_time,
             ifs_0p1_run_time=ifs_0p1_run_time,
@@ -172,7 +176,7 @@ class DynamicPipelineOrchestrator:
     # CYCLE 1 : COURT TERME (IFS SHORT 0.1° + ARPEGE 0.1° + AROME)
     # =========================================================================
     def _run_cycle_1_short_term(self) -> None:
-        if self.cfg.no_ifs_0p1 and self.cfg.no_arpege and self.cfg.no_arome:
+        if self.cfg.no_ifs_0p1 and self.cfg.no_arpege and self.cfg.no_arome and self.cfg.no_arome_alt:
             return
 
         print("\n" + "=" * 88, flush=True)
@@ -395,6 +399,33 @@ class DynamicPipelineOrchestrator:
 
         gc.collect()
 
+        # 7. AROME_ALT (séquentiel après Cycle 1 : RAM libérée, zéro impact sur arome_short_term.bin)
+        if not self.cfg.no_arome_alt and not self.stop_event.is_set():
+            t0 = time.time()
+            try:
+                alt_res = io_meteofrance.stream_download_and_build_arome_alt(
+                    self.cfg, self.state, self.stop_event, logger=dl_logger
+                )
+                if alt_res.skipped:
+                    print(f"\n💤 [AROME_ALT] {alt_res.skip_reason}", file=sys.__stdout__, flush=True)
+                    self._record("AROME Altitude (LOW 0.025° + HIGH 0.1°)", StepStatus.SKIPPED, time.time() - t0, alt_res.skip_reason)
+                else:
+                    self._record("Stream & Build C AROME Altitude", StepStatus.COMPLETED, time.time() - t0)
+                    t_up = time.time()
+                    io_upload.upload_arome_alt(
+                        self.cfg,
+                        self.state,
+                        alt_res.target_run,
+                        bin_path=alt_res.target_bin,
+                        meta_path=alt_res.target_meta,
+                    )
+                    self._record("Upload R2 AROME Altitude", StepStatus.COMPLETED, time.time() - t_up)
+            except Exception as ex:
+                self._record("AROME Altitude (LOW 0.025° + HIGH 0.1°)", StepStatus.FAILED, time.time() - t0, str(ex))
+                self._trigger_emergency_stop(f"Erreur AROME Altitude : {ex}", error=ex)
+            finally:
+                gc.collect()
+
     # =========================================================================
     # CYCLE 2 : MOYEN & LONG TERME (STRICTEMENT SÉQUENTIEL EN RAM)
     # =========================================================================
@@ -505,6 +536,8 @@ class DynamicPipelineOrchestrator:
             for p in (
                 self.cfg.ram_bin_arome,
                 self.cfg.ram_meta_arome,
+                self.cfg.ram_bin_arome_alt,
+                self.cfg.ram_meta_arome_alt,
                 self.cfg.ram_bin_arpege,
                 self.cfg.ram_meta_arpege,
                 self.cfg.ram_bin_ifs_0p1,
@@ -529,6 +562,7 @@ class DynamicPipelineOrchestrator:
             self.cfg.ram_ifs_short_dir,
             self.cfg.ram_ifs_med_0p1_dir,
             self.cfg.ram_aifs_dir,
+            self.cfg.output_dir / ".tmp_arome_alt",
             self.cfg.output_dir / ".tmp_ifs_medium_0p1",
         ):
             cleanup_ram_path(d)

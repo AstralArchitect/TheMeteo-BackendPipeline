@@ -162,6 +162,78 @@ int tm_arpege_short_process_run(
 );
 
 /**
+ * Ecrivain persistant mmap + OpenMP pour le binaire O(1) arome_alt.bin
+ * (section LOW 0.025° 12 niveaux AGL + section HIGH 0.1° 9 niveaux PL, 52 pas horaires).
+ */
+typedef struct TmAromeAltWriter TmAromeAltWriter;
+
+typedef enum {
+    TM_AROME_ALT_PKG_SP2 = 0,
+    TM_AROME_ALT_PKG_HP1 = 1,
+    TM_AROME_ALT_PKG_HP2 = 2,
+    TM_AROME_ALT_PKG_IP1 = 3,
+    TM_AROME_ALT_PKG_IP2 = 4,
+    TM_AROME_ALT_PKG_IP4 = 5
+} TmAromeAltPkgId;
+
+typedef struct {
+    double init_ms;
+    double decode_ms;
+    double scatter_ms;
+    double total_ms;
+    int32_t n_messages_ingested;
+    int32_t n_messages_skipped;
+    int32_t has_orog;
+    int64_t low_offset_bytes;
+    int32_t low_meteo_bytes;
+    int32_t low_aero_bytes;
+    int32_t low_point_bytes;
+    int64_t high_offset_bytes;
+    int32_t high_meteo_bytes;
+    int32_t high_aero_bytes;
+    int32_t high_point_bytes;
+    int64_t total_bin_bytes;
+    float t_min;
+    float t_max;
+} TmAromeAltStats;
+
+TmAromeAltWriter* tm_arome_alt_open(
+    const char* out_bin_path,
+    uint32_t run_ts_utc,
+    int32_t run_hour,
+    int32_t n_threads
+);
+
+int tm_arome_alt_ingest_grib_msg(
+    TmAromeAltWriter* writer,
+    int32_t pkg_id,
+    const uint8_t* msg_buf,
+    size_t msg_len
+);
+
+int tm_arome_alt_ingest_grib_file(
+    TmAromeAltWriter* writer,
+    int32_t pkg_id,
+    const char* grib_path,
+    int32_t unlink_after
+);
+
+int tm_arome_alt_begin_low_block(
+    TmAromeAltWriter* writer,
+    int32_t slot_start,
+    int32_t slot_count
+);
+
+int tm_arome_alt_flush_low_block(
+    TmAromeAltWriter* writer
+);
+
+int tm_arome_alt_close(
+    TmAromeAltWriter* writer,
+    TmAromeAltStats* out_stats
+);
+
+/**
  * Retourne un libelle lisible pour un code d'erreur TmErrorCode.
  */
 const char* tm_strerror(int err_code);

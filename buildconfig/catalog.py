@@ -79,6 +79,28 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "src.download_scripts.download_arome",
         ),
     },
+    "arome-alt": {
+        "label": "AROME Altitude 0.025°/0.1° (C mmap, OVH S3 SP2/HP1/HP2/IP1/IP2/IP4)",
+        "group": "short",
+        "extra_packages": (),
+        "files": (
+            "core/src/AROME_ALT/",
+            "core/src/download_scripts/download_arome_alt.py",
+        ),
+        "vcpu": 4,
+        "ram_gb": 8,
+        "tmpfs_gb": 6,
+        "timeout_s": 1800,
+        "secrets": (),
+        "import_checks": (
+            "numpy",
+            "requests",
+            "boto3",
+            "google.protobuf",
+            "src.AROME_ALT.create_arome_alt",
+            "src.download_scripts.download_arome_alt",
+        ),
+    },
     "ifs-short": {
         "label": "IFS Short 0.1° maillage variable + downscale 0.25°",
         "group": "short",

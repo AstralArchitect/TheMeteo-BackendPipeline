@@ -1,6 +1,6 @@
 """Bridge Python ctypes vers le coeur C optimise libthemeteo.so (Short Term & Mid Term separes)."""
 
-from .core import TmArpegeRunStats, TmStepStats
+from .core import TmAromeAltStats, TmArpegeRunStats, TmStepStats
 from .mid_term import MID_TERM_POINT_DTYPE, BaseMidTermParser, create_mid_term_parser
 from .serializer import (
     TM_LAYOUT_LAT_LON_STEP,
@@ -12,6 +12,7 @@ from .serializer import (
 )
 from .short_term import (
     SHORT_TERM_POINT_DTYPE,
+    AromeAltCWriter,
     BaseShortTermParser,
     IfsShortCParser,
     create_short_term_parser,
@@ -20,10 +21,12 @@ from .short_term import (
 )
 
 __all__ = [
+    "TmAromeAltStats",
     "TmArpegeRunStats",
     "TmStepStats",
     "SHORT_TERM_POINT_DTYPE",
     "MID_TERM_POINT_DTYPE",
+    "AromeAltCWriter",
     "BaseShortTermParser",
     "BaseMidTermParser",
     "IfsShortCParser",

@@ -13,7 +13,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0e\x61viation.proto\x12\x11themeteo.aviation\"`\n\x1b\x41viationSurfacePointPayload\x12\x0e\n\x06header\x18\x01 \x01(\x0c\x12\x1d\n\x15runway_precip_history\x18\x02 \x01(\x0c\x12\x12\n\nhourly_sfc\x18\x03 \x01(\x0c\"C\n\x1b\x41viationProfilePointPayload\x12\x0e\n\x06header\x18\x01 \x01(\x0c\x12\x14\n\x0cprofile_cube\x18\x02 \x01(\x0c\x42\x41\n&fr.matthstudio.themeteo.aviation.protoB\x15TheMeteoAviationProtoP\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0e\x61viation.proto\x12\x11themeteo.aviation\"`\n\x1b\x41viationSurfacePointPayload\x12\x0e\n\x06header\x18\x01 \x01(\x0c\x12\x1d\n\x15runway_precip_history\x18\x02 \x01(\x0c\x12\x12\n\nhourly_sfc\x18\x03 \x01(\x0c\"C\n\x1b\x41viationProfilePointPayload\x12\x0e\n\x06header\x18\x01 \x01(\x0c\x12\x14\n\x0cprofile_cube\x18\x02 \x01(\x0c\"*\n\x15\x41ltProfileAeroPayload\x12\x11\n\taero_cube\x18\x01 \x01(\x0c\x42\x41\n&fr.matthstudio.themeteo.aviation.protoB\x15TheMeteoAviationProtoP\x01\x62\x06proto3')
 
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, globals())
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'aviation_pb2', globals())
@@ -25,4 +25,6 @@ if _descriptor._USE_C_DESCRIPTORS == False:
   _AVIATIONSURFACEPOINTPAYLOAD._serialized_end=133
   _AVIATIONPROFILEPOINTPAYLOAD._serialized_start=135
   _AVIATIONPROFILEPOINTPAYLOAD._serialized_end=202
+  _ALTPROFILEAEROPAYLOAD._serialized_start=204
+  _ALTPROFILEAEROPAYLOAD._serialized_end=246
 # @@protoc_insertion_point(module_scope)

@@ -29,6 +29,13 @@ def main():
     parser.add_argument("--output-dir", type=str, default="data", help="Répertoire de données (défaut: data)")
     parser.add_argument("--time", type=int, default=None, choices=[0, 6, 12, 18], help="Heure du run UTC (0, 6, 12, 18)")
     parser.add_argument(
+        "--arome-alt-time",
+        dest="arome_alt_time",
+        type=str,
+        default=None,
+        help="Run cible AROME Altitude (ISO 8601 ou heure UTC)",
+    )
+    parser.add_argument(
         "--arpege-time",
         dest="arpege_time",
         type=str,
@@ -68,6 +75,7 @@ def main():
     )
     parser.add_argument("--threads", type=int, default=10, help="Threads de téléchargement par modèle (défaut: 10)")
     parser.add_argument("--no-arome", action="store_true", help="Désactiver AROME (France 0.025°)")
+    parser.add_argument("--no-arome-alt", action="store_true", help="Désactiver AROME Altitude (LOW 0.025° + HIGH 0.1°)")
     parser.add_argument("--no-arpege", action="store_true", help="Désactiver ARPEGE (Europe 0.1°)")
     parser.add_argument(
         "--no-ifs",
@@ -115,6 +123,7 @@ def main():
         source=args.source,
         threads=args.threads,
         no_arome=args.no_arome,
+        no_arome_alt=args.no_arome_alt,
         no_arpege=args.no_arpege,
         no_ifs=args.no_ifs,
         no_ifs_0p1=args.no_ifs_0p1,
@@ -127,6 +136,7 @@ def main():
         dedicated_server=args.dedicated_server,
         keep_bin=args.keep_bin,
         force=args.force,
+        arome_alt_run_time=args.arome_alt_time,
         arpege_run_time=args.arpege_time,
         ifs_run_time=args.aifs_time,
         ifs_0p1_run_time=args.ifs_0p1_time,

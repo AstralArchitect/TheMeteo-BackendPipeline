@@ -77,6 +77,7 @@ def get_latest_local_state(state_file: Path = Path("data/.pipeline_state.json"))
             pass
     return {
         "arome_latest_run": None,
+        "arome_alt_latest_run": None,
         "arpege_latest_run": None,
         "ifs_latest_run": None,
         "ifs_0p1_latest_run": None,
@@ -527,29 +528,42 @@ def is_strictly_newer_run(upstream_run: Optional[str], local_run: Optional[str])
     return upstream_run != local_run
 
 
+def check_arome_alt_upstream(timeout: float = 6.0) -> Tuple[Optional[str], bool, str]:
+    """Sonde Météo-France S3 pour le dernier run AROME 0.025° complet pour AROME_ALT."""
+    try:
+        from src.download_scripts.download_arome_alt import detect_latest_arome_alt_s3_run
+        run_iso, _ = detect_latest_arome_alt_s3_run()
+        return run_iso, True, f"Run AROME_ALT complet détecté : {run_iso}"
+    except Exception as exc:
+        return None, False, f"AROME_ALT S3 indisponible : {exc}"
+
+
 def should_trigger_pipeline(
     state_file: Path = Path("data/.pipeline_state.json"),
     check_arome: bool = True,
+    check_arome_alt: bool = True,
     check_arpege: bool = True,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     Fonction pivot appelée par le Daemon :
-    Compare l'état amont (S3 AROME, S3 ARPEGE 0.1°, ECMWF IFS 0.1° Short/Medium, AIFS) avec le dernier run traité localement.
+    Compare l'état amont (S3 AROME, S3 AROME_ALT, S3 ARPEGE 0.1°, ECMWF IFS 0.1° Short/Medium, AIFS) avec le dernier run traité localement.
     Retourne : (do_trigger, report_dict)
     """
     local_state = get_latest_local_state(state_file)
     arome_latest, arome_ok, arome_msg = check_arome_upstream() if check_arome else (None, False, "AROME désactivé")
+    arome_alt_latest, arome_alt_ok, arome_alt_msg = check_arome_alt_upstream() if check_arome_alt else (None, False, "AROME_ALT désactivé")
     arpege_latest, arpege_ok, arpege_msg = check_arpege_upstream() if check_arpege else (None, False, "ARPEGE désactivé")
     ifs_0p1_short_latest, ifs_0p1_med_latest, ecmwf_0p1_msg = check_ecmwf_0p1_upstream()
     aifs_latest, aifs_msg = check_aifs_upstream()
 
     arome_is_new = (check_arome and arome_ok and is_strictly_newer_run(arome_latest, local_state.get("arome_latest_run")))
+    arome_alt_is_new = (check_arome_alt and arome_alt_ok and is_strictly_newer_run(arome_alt_latest, local_state.get("arome_alt_latest_run")))
     arpege_is_new = (check_arpege and arpege_ok and is_strictly_newer_run(arpege_latest, local_state.get("arpege_latest_run")))
     ifs_0p1_is_new = is_strictly_newer_run(ifs_0p1_short_latest, local_state.get("ifs_0p1_latest_run"))
     ifs_medium_0p1_is_new = is_strictly_newer_run(ifs_0p1_med_latest, local_state.get("ifs_medium_0p1_latest_run"))
     aifs_is_new = is_strictly_newer_run(aifs_latest, local_state.get("aifs_latest_run"))
 
-    needs_trigger = arome_is_new or arpege_is_new or ifs_0p1_is_new or ifs_medium_0p1_is_new or aifs_is_new
+    needs_trigger = arome_is_new or arome_alt_is_new or arpege_is_new or ifs_0p1_is_new or ifs_medium_0p1_is_new or aifs_is_new
 
     report = {
         "needs_trigger": needs_trigger,
@@ -557,6 +571,10 @@ def should_trigger_pipeline(
         "arome_local": local_state.get("arome_latest_run"),
         "arome_is_new": arome_is_new,
         "arome_status": arome_msg,
+        "arome_alt_upstream": arome_alt_latest,
+        "arome_alt_local": local_state.get("arome_alt_latest_run"),
+        "arome_alt_is_new": arome_alt_is_new,
+        "arome_alt_status": arome_alt_msg,
         "arpege_upstream": arpege_latest,
         "arpege_local": local_state.get("arpege_latest_run"),
         "arpege_is_new": arpege_is_new,

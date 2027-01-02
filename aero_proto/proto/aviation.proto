@@ -105,3 +105,26 @@ message AviationProfilePointPayload {
     //  -  3 PL  (IP1+IP2+IP4, wind_scale=2.0 kt) : [700, 600, 500] hPa
     bytes profile_cube = 2;
 }
+
+
+// =============================================================================
+// 3. PROFIL VERTICAL ALTITUDE — BLOC AVIATION (arome_alt.bin)
+//    Placé en 2e position (juste après AltProfileMeteoPayload) dans chaque point.
+//    Remplace arome_aviation_prof.bin (T, RH, U, V, CC sont déjà dans Msg 1).
+//    Taille strictement fixe = accès HTTP Range O(1) garanti.
+// =============================================================================
+
+message AltProfileAeroPayload {
+    // Cube aplati [n_hours][n_levels][3 octets] en ordre time-major (n_hours = 52).
+    // Mêmes niveaux et même ordre [h][l] que AltProfileMeteoPayload.profile_cube.
+    // Disposition d'un niveau (3 octets) :
+    //  0  uint8  clwc_q      (eau liquide nuageuse : 0.0001 * q^2 g/kg -> 0..6.45, 255=NaN)
+    //  1  uint8  tke_q       (turbulence TKE : 0.0005 * q^2 m²/s² -> 0..32.3, 255=NaN)
+    //  2  uint8  hydro_4b4b  (bits 0..3: classe rain_mr 0..15 ; bits 4..7: classe snow_mr 0..15)
+    //
+    // Tailles wire exactes pour n_hours = 52 :
+    //  - LOW  (12 niv. AGL) : 3 + (52 * 12 * 3) = 1 875 octets
+    //  - HIGH ( 9 niv. PL ) : 3 + (52 *  9 * 3) = 1 407 octets
+    bytes aero_cube = 1;
+}
+

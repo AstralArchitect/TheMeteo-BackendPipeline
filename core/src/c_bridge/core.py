@@ -99,6 +99,51 @@ class TmArpegeRunStats(ctypes.Structure):
         }
 
 
+class TmAromeAltStats(ctypes.Structure):
+    _fields_ = [
+        ("init_ms", ctypes.c_double),
+        ("decode_ms", ctypes.c_double),
+        ("scatter_ms", ctypes.c_double),
+        ("total_ms", ctypes.c_double),
+        ("n_messages_ingested", ctypes.c_int32),
+        ("n_messages_skipped", ctypes.c_int32),
+        ("has_orog", ctypes.c_int32),
+        ("low_offset_bytes", ctypes.c_int64),
+        ("low_meteo_bytes", ctypes.c_int32),
+        ("low_aero_bytes", ctypes.c_int32),
+        ("low_point_bytes", ctypes.c_int32),
+        ("high_offset_bytes", ctypes.c_int64),
+        ("high_meteo_bytes", ctypes.c_int32),
+        ("high_aero_bytes", ctypes.c_int32),
+        ("high_point_bytes", ctypes.c_int32),
+        ("total_bin_bytes", ctypes.c_int64),
+        ("t_min", ctypes.c_float),
+        ("t_max", ctypes.c_float),
+    ]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "init_ms": float(self.init_ms),
+            "decode_ms": float(self.decode_ms),
+            "scatter_ms": float(self.scatter_ms),
+            "total_ms": float(self.total_ms),
+            "n_messages_ingested": int(self.n_messages_ingested),
+            "n_messages_skipped": int(self.n_messages_skipped),
+            "has_orog": bool(self.has_orog),
+            "low_offset_bytes": int(self.low_offset_bytes),
+            "low_meteo_bytes": int(self.low_meteo_bytes),
+            "low_aero_bytes": int(self.low_aero_bytes),
+            "low_point_bytes": int(self.low_point_bytes),
+            "high_offset_bytes": int(self.high_offset_bytes),
+            "high_meteo_bytes": int(self.high_meteo_bytes),
+            "high_aero_bytes": int(self.high_aero_bytes),
+            "high_point_bytes": int(self.high_point_bytes),
+            "total_bin_bytes": int(self.total_bin_bytes),
+            "t_min": float(self.t_min),
+            "t_max": float(self.t_max),
+        }
+
+
 def get_c_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
     if so_path is None:
         so_path = Path(__file__).resolve().parents[2] / "c_core" / "libthemeteo.so"
@@ -144,6 +189,48 @@ def get_c_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
         ctypes.POINTER(TmArpegeRunStats),
     ]
     lib.tm_arpege_short_process_run.restype = ctypes.c_int
+
+    lib.tm_arome_alt_open.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.tm_arome_alt_open.restype = ctypes.c_void_p
+
+    lib.tm_arome_alt_ingest_grib_msg.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.tm_arome_alt_ingest_grib_msg.restype = ctypes.c_int
+
+    lib.tm_arome_alt_ingest_grib_file.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+    ]
+    lib.tm_arome_alt_ingest_grib_file.restype = ctypes.c_int
+
+    lib.tm_arome_alt_begin_low_block.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.tm_arome_alt_begin_low_block.restype = ctypes.c_int
+
+    lib.tm_arome_alt_flush_low_block.argtypes = [
+        ctypes.c_void_p,
+    ]
+    lib.tm_arome_alt_flush_low_block.restype = ctypes.c_int
+
+    lib.tm_arome_alt_close.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(TmAromeAltStats),
+    ]
+    lib.tm_arome_alt_close.restype = ctypes.c_int
 
     lib.tm_strerror.argtypes = [ctypes.c_int]
     lib.tm_strerror.restype = ctypes.c_char_p

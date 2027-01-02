@@ -33,8 +33,8 @@ endif
 
 ARCH_FLAGS ?= -march=native
 CFLAGS = -O3 $(ARCH_FLAGS) -flto -fno-semantic-interposition -ffast-math -fno-finite-math-only -fno-math-errno -fopenmp -shared -fPIC -Wall -Wextra -std=c11 \
-         -Iinclude -Isrc/core -Isrc/short_term -Isrc/short_term/ifs -Isrc/short_term/arpege -Isrc/mid_term -Isrc/mid_term/ifs $(EXTRA_INC)
-LDFLAGS = -flto -fno-semantic-interposition $(EXTRA_LIB) -leccodes -laec -lm
+         -Iinclude -Isrc/core -Isrc/short_term -Isrc/short_term/ifs -Isrc/short_term/arpege -Isrc/short_term/arome_alt -Isrc/mid_term -Isrc/mid_term/ifs $(EXTRA_INC)
+LDFLAGS = -flto -fno-semantic-interposition -pthread $(EXTRA_LIB) -leccodes -laec -lm
 
 SRCS = \
 	src/core/context.c \
@@ -50,6 +50,7 @@ SRCS = \
 	src/short_term/ifs/ifs_short.c \
 	src/short_term/arpege/arpege_short_grib.c \
 	src/short_term/arpege/arpege_short.c \
+	src/short_term/arome_alt/arome_alt.c \
 	src/mid_term/mid_term_common.c \
 	src/mid_term/mid_term_wmo.c \
 	src/mid_term/mid_term_interp.c \
@@ -69,6 +70,7 @@ HEADERS = \
 	src/short_term/short_term_common.h \
 	src/short_term/ifs/ifs_short_internal.h \
 	src/short_term/arpege/arpege_short_internal.h \
+	src/short_term/arome_alt/arome_alt_internal.h \
 	src/mid_term/mid_term_common.h \
 	src/mid_term/ifs/ifs_mid_internal.h
 
